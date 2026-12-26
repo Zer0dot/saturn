@@ -191,6 +191,14 @@ async fn every_part_kind_in_every_role_shifts_paths_like_the_wire() {
         ContentPart::ReasoningContent("unpaired".into()),
         ContentPart::from_custom(json!({"type":"reasoning.text","text":"gateway"}), None),
         ContentPart::from_custom(json!({"type":"server_tool_use"}), None),
+        ContentPart::from_custom(
+            json!({"type":"anthropic_text_block", "block":{"type":"text", "citations":[{}]}}),
+            None,
+        ),
+        ContentPart::from_custom(
+            json!({"type":"openai_resp_item", "item":{"type":"message"}}),
+            None,
+        ),
     ];
     let mut messages = vec![];
     for kind in kinds {
@@ -228,5 +236,50 @@ async fn every_part_kind_in_every_role_shifts_paths_like_the_wire() {
         }
     }
     // An extra signature unpairs one row, an extra summary unpairs both.
-    assert_eq!(signed_blocks, 8 * 6 - 3);
+    assert_eq!(signed_blocks, 10 * 6 - 3);
+}
+
+#[test]
+fn encrypted_reasoning_is_left_out_with_its_copies_and_nothing_else() {
+    let responses = |parts: Vec<ContentPart>| {
+        let end = StreamEnd {
+            captured_content: Some(MessageContent::from_parts(parts)),
+            ..Default::default()
+        };
+        captured_message(end, Some(ProviderName::OpenAI), AdapterKind::OpenAIResp)
+    };
+    let item = |id: &str, encrypted: &str| {
+        let item = json!({"type":"reasoning", "id":id, "encrypted_content":encrypted});
+        ContentPart::from_custom(item, None)
+    };
+    let said = json!({"type":"openai_resp_item", "item":{"type":"message", "id":"msg_1"}});
+    let said = [
+        ContentPart::from_custom(said, None),
+        ContentPart::Text("said".into()),
+    ];
+    let row = |thought: &[ContentPart]| responses([thought, &said].concat());
+    let old = |values: &[&str]| {
+        let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+        let thoughts = values.iter().cloned().map(ContentPart::ThoughtSignature);
+        responses(thoughts.chain([tool(values.clone())]).collect())
+    };
+    let other = captured(vec![ContentPart::ThoughtSignature("a".into())]);
+
+    let refused = [row(&[item("rs_1", "a")]), old(&["b", "c"])];
+    let digests = encrypted_digests(&ChatRequest::new(refused.to_vec()));
+    assert_eq!(digests.len(), 3);
+    let mut rows = refused.to_vec();
+    rows.extend([row(&[item("rs_2", "d")]), old(&["b", "d"]), other.clone()]);
+    exclude_thinking(&mut rows, &digests);
+    let kept = [
+        row(&[]),
+        old(&[]),
+        row(&[item("rs_2", "d")]),
+        old(&["d"]),
+        other,
+    ];
+    assert_eq!(
+        serde_json::to_value(&rows).unwrap(),
+        serde_json::to_value(kept).unwrap()
+    );
 }

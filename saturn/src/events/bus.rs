@@ -419,11 +419,8 @@ mod tests {
             let row = AppendedHistoryRow {
                 seq: 7,
                 created_at: 1,
-                message_id: None,
-                msg_type: None,
                 origin: crate::history_projection::HistoryOrigin::Agent,
-                task_labels: Default::default(),
-                integration_ids: Vec::new(),
+                ..Default::default()
             };
             bus.emit_history("a", &ChatMessage::assistant("draft"), "self", &row);
             let rows = queued(&late);

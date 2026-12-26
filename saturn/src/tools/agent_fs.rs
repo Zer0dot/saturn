@@ -912,6 +912,33 @@ pub(crate) fn write_upload(root: &Path, path: &Path, bytes: &[u8]) -> std::io::R
     file.write_all(bytes)
 }
 
+/// Called only inside a worker filesystem scope. Content collisions preserve
+/// the original object and select the full digest; unsafe names fail closed.
+pub(crate) fn store_upload(root: &Path, bytes: &[u8], extension: &str) -> std::io::Result<String> {
+    use sha2::Digest as _;
+    let digest = hex::encode(sha2::Sha256::digest(bytes));
+    for stem in [&digest[..16], digest.as_str()] {
+        let filename = format!("{stem}.{extension}");
+        let path = root.join(&filename);
+        match read_upload(root, &path) {
+            Ok(existing) if existing == bytes => return Ok(filename),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        write_upload(root, Path::new(&filename), bytes)?;
+        // Recheck the securely opened inode, never a canonicalized core path.
+        if read_upload(root, &path)? == bytes {
+            return Ok(filename);
+        }
+        return Err(std::io::Error::other("stored upload contents changed"));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "upload digest name contains different bytes",
+    ))
+}
+
 pub async fn validate_domain(config: &crate::config::BashConfig) -> Result<(), String> {
     let ns = super::agent_ns::require_from_bash_config(config)?;
     #[cfg(target_os = "linux")]

@@ -659,20 +659,21 @@ pub fn emit_message_sent_with_payload(bus: &EventBus, msg: &crate::db::Message, 
     );
 }
 
-/// An `AgentHistoryUpdated` entry stamped with the persisted row identity
-/// (clients dedup on `seq`); None when it is not a JSON object.
+/// An `AgentHistoryUpdated` entry, media by name, stamped with the persisted
+/// row identity (clients dedup on `seq`); None when it is not a JSON object.
 pub fn history_entry_json(
     message: &genai::chat::ChatMessage,
     from_label: &str,
     row: &crate::db::AppendedHistoryRow,
 ) -> Option<serde_json::Value> {
-    let value = match serde_json::to_value(message) {
+    let mut value = match serde_json::to_value(message) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "ChatMessage serialization failed; skipping agent.history_updated emit");
             return None;
         }
     };
+    crate::prefix::media::show_by_name(&mut value);
     stamp_history_entry(value, from_label, row)
 }
 
@@ -760,11 +761,8 @@ mod tests {
         crate::db::AppendedHistoryRow {
             seq,
             created_at,
-            message_id: None,
-            msg_type: None,
             origin: crate::history_projection::HistoryOrigin::Runtime,
-            task_labels: Default::default(),
-            integration_ids: Vec::new(),
+            ..Default::default()
         }
     }
 

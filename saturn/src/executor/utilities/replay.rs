@@ -1,6 +1,11 @@
 //! Normalize persisted messages for provider replay.
 
+use crate::agent_processes::is_note_text;
 use crate::executor::message_builder::build_tool_results_message;
+use crate::prefix::notice::escape_tags;
+use crate::prefix::Wire;
+use crate::provider_keys::ProviderName;
+use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolResponse};
 
 /// `Some(new_id)` iff `id` breaks Anthropic's `^[a-zA-Z0-9_-]+$`. The rewrite
@@ -18,57 +23,92 @@ fn sanitize_call_id(id: &str) -> Option<String> {
     Some(format!("id_{}", hex::encode(&digest[..16])))
 }
 
-/// Rewrites tool_call ids Anthropic rejects in place; returns the count.
-pub(super) fn sanitize_tool_call_ids_for_provider(
-    messages: &mut [ChatMessage],
-    target_is_anthropic: bool,
-) -> usize {
-    if !target_is_anthropic {
-        return 0;
+/// Rewrites the tool call ids that Anthropic rejects.
+pub(super) fn sanitize_call_ids(message: &mut ChatMessage, model: &str) {
+    if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
+        return;
     }
-    let mut rewrites = 0usize;
-    for msg in messages.iter_mut() {
-        for part in msg.content.iter_mut() {
-            match part {
-                ContentPart::ToolCall(tc) => {
-                    if let Some(new_id) = sanitize_call_id(&tc.call_id) {
-                        tc.call_id = new_id;
-                        rewrites += 1;
-                    }
-                }
-                ContentPart::ToolResponse(tr) => {
-                    if let Some(new_id) = sanitize_call_id(&tr.call_id) {
-                        tr.call_id = new_id;
-                        rewrites += 1;
-                    }
-                }
-                _ => {}
+    for part in message.content.iter_mut() {
+        let id = match part {
+            ContentPart::ToolCall(call) => &mut call.call_id,
+            ContentPart::ToolResponse(response) => &mut response.call_id,
+            _ => continue,
+        };
+        if let Some(sanitized) = sanitize_call_id(id) {
+            *id = sanitized;
+        }
+    }
+}
+
+/// A runtime row as its own user message, since adapters lift system messages
+/// out of the conversation. Provider errors are only for the user to see.
+fn notice(row: ChatMessage) -> Option<ChatMessage> {
+    let text = row.content.into_joined_texts()?;
+    if text.is_empty() || text.starts_with("[Provider error: ") {
+        return None;
+    }
+    let text = escape_tags(&text, true).unwrap_or(text);
+    if text.starts_with(Wire::NOTICE_TAG) {
+        return Some(ChatMessage::user(text));
+    }
+    Some(ChatMessage::user(format!("{} {text}", Wire::NOTICE_TAG)))
+}
+
+/// Keeps what others wrote from passing for a notice: some wires and
+/// providers join messages, so that a notice starts a line like any other.
+fn escape_user_text(message: &mut ChatMessage) {
+    if message.role != ChatRole::User {
+        return;
+    }
+    for (index, part) in message.content.iter_mut().enumerate() {
+        if let ContentPart::Text(text) = part {
+            // Older versions stored a process note as a message of its own.
+            let is_notice = index == 0 && is_note_text(text);
+            if let Some(escaped) = escape_tags(text, is_notice) {
+                *text = escaped;
             }
         }
     }
-    rewrites
+}
+
+/// One row after the standing prompt as it is sent; `None` = never sent.
+/// Depends on nothing but the row and its destination, so a row is sent the
+/// same way in every request.
+pub(crate) fn replay_message(
+    message: ChatMessage,
+    provider: Option<ProviderName>,
+    model: &str,
+) -> Option<ChatMessage> {
+    if message.role == ChatRole::System {
+        return notice(message);
+    }
+    let mut message = replay_reasoning(message, provider, model)?;
+    escape_user_text(&mut message);
+    sanitize_call_ids(&mut message, model);
+    join_texts(&mut message, model);
+    Some(message)
+}
+
+/// The OpenAI adapters join text parts only while no cache marker is set.
+fn join_texts(message: &mut ChatMessage, model: &str) {
+    let text = message.role == ChatRole::User && message.content.is_text_only();
+    if text && is_openai(model) {
+        message.content = message.content.joined_texts().unwrap_or_default().into();
+    }
+}
+
+fn is_openai(model: &str) -> bool {
+    use AdapterKind::{OpenAI, OpenAIResp};
+    matches!(AdapterKind::from_model(model), Ok(OpenAI | OpenAIResp))
 }
 
 /// Anthropic replays proven native blocks; DeepSeek and Moonshot echo reasoning.
 /// Other adapters retain their opaque state but omit the reasoning text field.
-pub(super) fn normalize_replayed_reasoning(
-    messages: Vec<ChatMessage>,
-    provider: Option<crate::provider_keys::ProviderName>,
-    model: &str,
-) -> Vec<ChatMessage> {
-    messages
-        .into_iter()
-        .filter_map(|message| replay_message(message, provider, model))
-        .collect()
-}
-
-/// One message as `normalize_replayed_reasoning` replays it; `None` = dropped.
-pub(in crate::executor) fn replay_message(
+fn replay_reasoning(
     message: ChatMessage,
-    provider: Option<crate::provider_keys::ProviderName>,
+    provider: Option<ProviderName>,
     model: &str,
 ) -> Option<ChatMessage> {
-    use crate::provider_keys::ProviderName;
     let mut message = crate::reasoning::prepare_replay(message, provider, model);
     if message.content.parts().is_empty() {
         return None;
@@ -232,25 +272,31 @@ pub(super) fn normalize_tool_rounds(messages: &mut Vec<ChatMessage>) -> ToolRoun
     repairs
 }
 
-/// Merges adjacent user-role messages (a silent-merge interrupt lands one
-/// right after another; some providers 400 on that). Tool turns are
-/// untouched. Returns the merge count.
-pub(in crate::executor) fn coalesce_consecutive_user_messages(
-    messages: &mut Vec<ChatMessage>,
-) -> usize {
-    let before = messages.len();
-    // Vec passes the later message first. Move its parts into the first
-    // turn (retaining that turn's options) and compact the vector once.
+/// Whether `model`'s wire is known to take user messages in a row, as it does
+/// where a tool result is a user message as well.
+fn takes_user_runs(model: &str) -> bool {
+    use AdapterKind::{Anthropic, Gemini};
+    // Compatible servers share OpenAI's adapters, but not its model ids.
+    let id = model.rsplit("::").next().unwrap_or(model);
+    matches!(AdapterKind::from_model(model), Ok(Anthropic | Gemini))
+        || is_openai(model) && is_openai(id)
+}
+
+/// Merges runs of user messages for a wire that may demand alternating roles,
+/// which rewrites the last message sent when another follows it unanswered.
+pub(super) fn merge_user_runs(messages: &mut Vec<ChatMessage>, model: &str) {
+    if takes_user_runs(model) {
+        return;
+    }
     messages.dedup_by(|later, first| {
-        if first.role != ChatRole::User || later.role != ChatRole::User {
-            return false;
+        let run = first.role == ChatRole::User && later.role == ChatRole::User;
+        if run {
+            let parts = std::mem::take(&mut later.content).into_parts();
+            first.content.extend(parts);
+            join_texts(first, model);
         }
-        first
-            .content
-            .extend(std::mem::take(&mut later.content).into_parts());
-        true
+        run
     });
-    before - messages.len()
 }
 
 #[cfg(test)]

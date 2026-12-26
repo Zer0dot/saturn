@@ -7,12 +7,12 @@ use super::{read, write, ApiError, AppState};
 use crate::config::{ModelContextOverride, ResolvedTiers};
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::prefix::NoticeKind;
 use crate::skills::scout;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, put};
 use axum::Json;
-use genai::chat::ChatMessage;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
@@ -135,9 +135,10 @@ async fn put_scout_interval(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Shared so the append and the dedup check cannot drift.
+/// A running turn reads it too, but keeps the prompt it started with.
 const SYSTEM_PROMPT_CHANGED_NOTICE: &str =
-    "Your instructions were updated — re-read your system prompt and follow it.";
+    "Your instructions were updated. Your system prompt states the new ones from the first \
+     turn that starts after this notice; follow them from then on.";
 
 async fn get_system_prompt(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let value = db::get_setting(&state.pool, "system_prompt_addendum").await?;
@@ -168,46 +169,23 @@ async fn put_system_prompt(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Appends a passive `system` history notice (no inbox message, so the agent
-/// is not made dispatch-ready). Errors are logged, not propagated.
+/// A passive notice: no inbox message, so it starts no turn. Skipped when the
+/// last thing in the agent's history or its queue already says the same.
 pub(crate) async fn post_system_prompt_changed_notice(state: &AppState, agent_id: &str) {
-    // Skip only when the latest row is this notice; other system rows still append.
-    match db::latest_history_entry(&state.pool, agent_id).await {
-        Ok(Some((message_json, from_label))) if from_label.as_deref() == Some("system") => {
-            if history_message_is_sysprompt_notice(&message_json) {
-                return;
-            }
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!(agent_id = %agent_id, error = %e, "Failed to read latest history for sysprompt-notice dedup; appending anyway");
-        }
+    let kind = NoticeKind::Instructions;
+    let told: Result<Option<bool>, _> = sqlx::query_scalar(
+        "SELECT COALESCE(
+           (SELECT kind FROM pending_notices WHERE agent_id = ?1 ORDER BY seq DESC LIMIT 1),
+           (SELECT json_extract(notice, '$.kind') FROM agent_history
+            WHERE agent_id = ?1 ORDER BY seq DESC LIMIT 1)) = ?2",
+    )
+    .bind(agent_id)
+    .bind(kind.as_str())
+    .fetch_one(&state.pool)
+    .await;
+    if !matches!(told, Ok(Some(true))) {
+        super::agents::post_notice(state, agent_id, kind, SYSTEM_PROMPT_CHANGED_NOTICE).await;
     }
-
-    let msg = ChatMessage::user(SYSTEM_PROMPT_CHANGED_NOTICE);
-    let row = match db::append_history_message(&state.pool, agent_id, &msg, None, Some("system"))
-        .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            tracing::warn!(agent_id = %agent_id, error = %e, "Failed to append system-prompt-changed notice to history");
-            return;
-        }
-    };
-    state.events.emit_history(agent_id, &msg, "system", &row);
-}
-
-/// Compares deserialized text, not raw JSON, so serialization quirks can't
-/// break dedup.
-fn history_message_is_sysprompt_notice(message_json: &str) -> bool {
-    use genai::chat::ContentPart;
-    let Ok(msg) = serde_json::from_str::<ChatMessage>(message_json) else {
-        return false;
-    };
-    msg.content
-        .parts()
-        .iter()
-        .any(|part| matches!(part, ContentPart::Text(t) if t == SYSTEM_PROMPT_CHANGED_NOTICE))
 }
 
 /// The `db::TIER_KEYS` row of a tier name.

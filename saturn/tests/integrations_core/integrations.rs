@@ -149,6 +149,27 @@ async fn http_integration_full_crud_round_trip() {
     api.get(&uri).await.is(StatusCode::NOT_FOUND);
 }
 
+/// An MCP integration's name is part of its tools' names.
+#[tokio::test]
+async fn renaming_an_mcp_integration_follows_the_rules_for_creating_one() {
+    let (api, pool) = Api::authed().await;
+    let agent = create_test_agent(&pool, "Test", None).await;
+    let config = json!({"command": "unused", "args": []});
+    seed_attached(&pool, "mcp", &agent.id, "taken", config.clone()).await;
+    let row = seed_attached(&pool, "mcp", &agent.id, "old name", config).await;
+    let uri = format!("/api/v1/agents/{}/integrations/{}", agent.id, row.id);
+    let long = "x".repeat(33);
+    for name in ["taken", "two words", "caf\u{e9}", "", &long] {
+        let refused = api.put(&uri, json!({ "name": name })).await;
+        let refused = refused.is(StatusCode::BAD_REQUEST);
+        assert_eq!(refused["code"], "invalid_name", "{name:?}: {refused}");
+    }
+    for name in ["old name", "notes-2"] {
+        let renamed = api.put(&uri, json!({ "name": name })).await.ok();
+        assert_eq!(renamed["name"], name);
+    }
+}
+
 #[tokio::test]
 async fn http_create_with_bearer_no_token_is_pending() {
     let (api, pool) = Api::authed().await;

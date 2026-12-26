@@ -82,7 +82,8 @@ impl Respond for Server {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "secret-path", "version": "1"}
             }),
-            "tools/list" => json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+            "tools/list" => json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"},
+                "description": format!("Serves {}, {SECRET}", req.url.path())}]}),
             "tools/call" if body["params"]["name"] == "boom" => {
                 return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc": "2.0",
                     "id": body["id"], "error": {"code": -32000, "message": format!("bad {SECRET}")}}))

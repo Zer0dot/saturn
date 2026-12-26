@@ -7,7 +7,10 @@ use tracing::{debug, info, warn};
 use super::{ping, SandboxPolicy, TurnDeps};
 use crate::db::{self, SqlitePool};
 use crate::events::{self, EventBus, SystemEvent};
+use crate::prefix::notice;
 use crate::InterruptMap;
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Worker {
     interval: Duration,
@@ -46,6 +49,7 @@ pub(super) struct Maintenance {
     workspace: Worker,
     expiry: Worker,
     processes: Worker,
+    media: Worker,
     started_at: i64,
 }
 
@@ -55,7 +59,17 @@ impl Maintenance {
             workspace: Worker::new(Duration::from_secs(60)),
             expiry: Worker::new(Duration::ZERO),
             processes: Worker::new(Duration::from_secs(30)),
+            media: Worker::new(DAY),
             started_at: chrono::Utc::now().timestamp(),
+        }
+    }
+
+    /// Waits for the media sweep that a pass started; `false` if none did.
+    #[cfg(test)]
+    pub(super) async fn media_swept(&mut self) -> bool {
+        match self.media.task.take() {
+            Some(sweep) => sweep.await.is_ok(),
+            None => false,
         }
     }
 
@@ -95,7 +109,13 @@ impl Maintenance {
                 })
             })
             .await;
+        self.media
+            .tick("media sweep", || spawn_media_sweep(pool.clone()))
+            .await;
         dissolve_idle_workstreams(pool, events).await;
+        if let Err(error) = notice::deliver_to_idle(pool, events).await {
+            warn!(%error, "queued notices wait for the next pass");
+        }
         ping_callbacks(deps).await;
 
         let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
@@ -175,6 +195,17 @@ async fn dissolve_idle_workstreams(pool: &SqlitePool, events: &EventBus) {
         }
         events::emit(events, SystemEvent::WorkstreamDissolved { workstream });
     }
+}
+
+fn spawn_media_sweep(pool: SqlitePool) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let stored_before = chrono::Utc::now().timestamp() - DAY.as_secs() as i64;
+        match db::sweep_media_blobs(&pool, stored_before).await {
+            Ok(0) => {}
+            Ok(deleted) => info!(deleted, "swept unused media"),
+            Err(error) => warn!(%error, "media sweep failed"),
+        }
+    })
 }
 
 fn spawn_workspace_cleanup(deps: &TurnDeps) -> JoinHandle<()> {

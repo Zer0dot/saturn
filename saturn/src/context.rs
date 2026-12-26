@@ -5,16 +5,20 @@ pub(crate) mod ingress;
 mod transcript;
 mod working_history;
 
+#[doc(hidden)]
+pub use transcript::panic_on_unsound_requests;
 pub(crate) use transcript::{Cost, Transcript};
 
+use self::calibration::TokenRatio;
 use crate::config::Destination;
 use crate::db;
 use crate::events::{self, EventBus, SystemEvent};
-use crate::executor::llm_retry::{retry_operation, RetryError, RetryScope};
+use crate::executor::llm_retry::{retry_operation, RetryScope};
 use crate::interrupt::InterruptCause;
+use crate::prefix::media::{replace_media, Blobs, MediaNote, Weight, NOT_SENT};
 use crate::reasoning::{exclude_thinking, native_thinking_digests, omit_foreign};
 use crate::util::truncate;
-use genai::chat::{ChatMessage, ChatRequest, ChatRole};
+use genai::chat::{Binary, ChatMessage, ChatRequest, ChatRole, ContentPart};
 use genai::Client;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -107,9 +111,68 @@ impl TokenMemo {
     }
 }
 
+/// Name, type and, where it is known, path of the file that `binary` came from.
+fn file_of(binary: &Binary) -> String {
+    let name = binary.name.as_deref().unwrap_or("unnamed");
+    let file = format!("{name} ({})", binary.content_type);
+    match MediaNote::of(binary).and_then(|note| note.path) {
+        Some(path) => format!("{file} at {path}"),
+        None => file,
+    }
+}
+
+/// `message` with what `text` makes of its file in the place of each media part
+/// and its label.
+fn name_media(message: &ChatMessage, text: impl Fn(&str) -> String) -> Cow<'_, ChatMessage> {
+    if message.content.binaries().is_empty() {
+        return Cow::Borrowed(message);
+    }
+    let mut message = message.clone();
+    replace_media(&mut message, |binary| {
+        ContentPart::Text(text(&file_of(&binary)))
+    });
+    Cow::Owned(message)
+}
+
+/// Stands for media that a compaction dropped. Row views need its ` at `.
+fn dropped(binary: &Binary) -> String {
+    let file = file_of(binary);
+    let name = binary.name.as_deref().unwrap_or("unnamed");
+    let path = MediaNote::of(binary).and_then(|note| note.path);
+    let (at, hint) = match path {
+        Some(_) => (String::new(), "; open it if you need it"),
+        None => (format!(" at {name}"), ""),
+    };
+    format!("[File: {file}{at}{NOT_SENT}file again after a compaction{hint}]")
+}
+
+/// Names answered media, but for the newest within `room` provider tokens and
+/// half of the limits. Returns the tokens of what stays.
+fn drop_old_media(messages: &mut [ChatMessage], blobs: &Blobs, room: usize) -> usize {
+    let answered = ingress::last_reply(messages);
+    let new = blobs.weigh(&messages[answered..]).tokens;
+    let mut kept = 0;
+    for at in (0..answered).rev() {
+        if messages[at].content.binaries().is_empty() {
+            continue;
+        }
+        let media = blobs.weigh(&messages[at..]);
+        let fits = media.parts <= Weight::MAX_PARTS / 2
+            && media.bytes <= Weight::MAX_BYTES / 2
+            && media.tokens <= new + room;
+        if fits {
+            kept = media.tokens - new;
+        } else {
+            let text = |binary| ContentPart::Text(dropped(&binary));
+            replace_media(&mut messages[at], text);
+        }
+    }
+    kept
+}
+
 /// Text of a message for token counting.
 fn message_to_text(msg: &ChatMessage) -> String {
-    use genai::chat::ContentPart;
+    let msg = name_media(msg, |file| format!("[File: {file}]"));
     let mut text = String::new();
     for (index, part) in msg
         .content
@@ -126,11 +189,6 @@ fn message_to_text(msg: &ChatMessage) -> String {
             ContentPart::ToolResponse(tr) => {
                 Some(Cow::Owned(format!("tool_response: {}", tr.content)))
             }
-            ContentPart::Binary(binary) => Some(Cow::Owned(format!(
-                "[File: {} ({})]",
-                binary.name.as_deref().unwrap_or("unnamed"),
-                binary.content_type
-            ))),
             _ => None,
         })
         .enumerate()
@@ -146,7 +204,6 @@ fn message_to_text(msg: &ChatMessage) -> String {
 /// The texts a message is counted by: its own, then any opaque protocol state,
 /// which weighs on the context but never enters summary text.
 fn counted_texts(msg: &ChatMessage) -> impl Iterator<Item = Cow<'_, str>> {
-    use genai::chat::ContentPart;
     let opaque = msg.content.parts().iter().filter_map(|part| match part {
         ContentPart::ThoughtSignature(sig) => Some(Cow::Borrowed(sig.as_str())),
         ContentPart::Custom(custom) => Some(Cow::Owned(custom.data.to_string())),
@@ -223,6 +280,7 @@ async fn off_workers<T: Send + 'static>(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RequestAccounting {
     pub history_tokens: usize,
+    pub media_tokens: usize,
     pub tool_schema_tokens: usize,
     pub native_tool_tokens: usize,
     /// Serialized request size, tool schemas included.
@@ -231,7 +289,7 @@ pub(crate) struct RequestAccounting {
 
 impl RequestAccounting {
     pub fn total_tokens(&self) -> usize {
-        self.history_tokens + self.tool_schema_tokens
+        self.history_tokens + self.media_tokens + self.tool_schema_tokens
     }
 }
 
@@ -311,6 +369,17 @@ fn project_signed_rows(history: &mut [ChatMessage]) -> Vec<usize> {
     signed_rows
 }
 
+async fn read_history(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<(db::HistorySnapshot, Blobs), CompactionError> {
+    let snapshot = db::get_history_snapshot(pool, agent_id).await?;
+    let snapshot = snapshot.ok_or(CompactionError::AgentMissing)?;
+    let media = Blobs::default().unread(&snapshot.messages);
+    let blobs = Blobs::read(pool, &media).await?;
+    Ok((snapshot, blobs))
+}
+
 /// Where a summary request goes. Its prompt and options fit only that
 /// destination, so each attempt checks that `now` still names it.
 pub(crate) struct SummaryRoute<'a> {
@@ -331,6 +400,7 @@ pub(crate) async fn compact_history_with_reconciliation(
     model: &str,
     client: &Client,
     events: &EventBus,
+    ratio: &TokenRatio,
     tail_tokens: usize,
     input_budget: Option<usize>,
     archive: Option<ingress::Archive<'_>>,
@@ -346,23 +416,14 @@ pub(crate) async fn compact_history_with_reconciliation(
     if let Some(cause) = scope.interrupt(*interrupt_rx.borrow()) {
         return Err(CompactionError::Interrupted { cause });
     }
-    let snapshot = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
-        db::get_history_snapshot(pool, agent_id)
-    })
-    .await?
-    .ok_or(CompactionError::AgentMissing)?;
+    let read = || read_history(pool, agent_id);
+    let read = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, read);
+    let (snapshot, blobs) = read.await?;
     let ingress_budget = input_budget.unwrap_or(200_000);
-    let mut bounded_history = reference_history_with_retry(
-        pool,
-        events,
-        agent_id,
-        &snapshot.messages,
-        archive,
-        retry,
-        interrupt_rx,
-        scope,
-    )
-    .await?;
+    let mut bounded_history = snapshot.messages.clone();
+    let room = ratio.real(tail_tokens / 2);
+    let kept = ratio.counted(drop_old_media(&mut bounded_history, &blobs, room));
+    let tail_tokens = tail_tokens.saturating_sub(kept);
     let signed_rows = project_signed_rows(&mut bounded_history);
     let aggregate_projected =
         ingress::bound_messages(&mut bounded_history, ingress_budget, archive)?;
@@ -538,13 +599,6 @@ pub(crate) async fn compact_history_with_reconciliation(
         format_summary_message(pretail_tokens, &summary_text)
     };
 
-    let _finalization = match interrupt_map {
-        Some(map) => crate::interrupt::lock_finalization(map, agent_id).await,
-        None => None,
-    };
-    if let Some(cause) = scope.interrupt(*interrupt_rx.borrow()) {
-        return Err(CompactionError::Interrupted { cause });
-    }
     let mode = if aggregate_projected || split == history.len() {
         db::HistoryCompactionMode::WholeReplace
     } else {
@@ -558,57 +612,26 @@ pub(crate) async fn compact_history_with_reconciliation(
                 })?;
         db::HistoryCompactionMode::PrefixKeepTail { tail_start_seq }
     };
-    let preserved_appends = db::commit_history_compaction_with_tail(
+    let committed = commit_compaction(
         pool,
+        agent_id,
+        events,
         &snapshot.revision,
         &summary_message,
         mode,
         &working.messages[split..],
-    )
-    .await
-    .map_err(|error| match error {
-        db::HistoryCommitError::Database(error) => CompactionError::Database(error),
-        db::HistoryCommitError::AgentMissing => CompactionError::AgentMissing,
-        db::HistoryCommitError::Conflict {
-            expected_rows,
-            actual_rows,
-        } => CompactionError::HistoryChanged {
-            expected_rows,
-            actual_rows,
-        },
-    })?;
-    drop(_finalization);
-    let mut new_history =
-        retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
-            db::get_history_snapshot(pool, agent_id)
-        })
-        .await?
-        .ok_or(CompactionError::AgentMissing)?
-        .messages;
-    new_history = reference_history_with_retry(
-        pool,
-        events,
-        agent_id,
-        &new_history,
-        archive,
-        retry,
         interrupt_rx,
-        scope,
+        interrupt_map,
+        retry,
     )
     .await?;
-    let exclusions = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
-        db::thinking_exclusions(pool, agent_id)
-    })
-    .await?;
-    exclude_thinking(&mut new_history, &exclusions);
-    ingress::bound_messages(&mut new_history, ingress_budget, archive)?;
     info!(
         agent_id = %agent_id,
         summarized_input_tokens = pretail_tokens,
         summarizer_request_tokens,
         summary_tokens = message_tokens(&summary_message),
         summary_kind = if pretail.is_empty() { "projection_marker" } else { "llm_summary" },
-        preserved_appends,
+        preserved_appends = committed.1,
         "Compaction token accounting"
     );
     events::emit(
@@ -618,30 +641,115 @@ pub(crate) async fn compact_history_with_reconciliation(
             summary_len: summary_text.len(),
         },
     );
-
-    Ok((new_history, preserved_appends))
+    Ok(committed)
 }
 
-/// Clone the working view so a failed read/projection never leaves a partial edit.
+/// What the record of a cut history has to fit beside, within `budget`.
+#[derive(Clone, Copy)]
+pub(crate) struct Cut<'a> {
+    pub(crate) standing: &'a ChatMessage,
+    pub(crate) tools: &'a ingress::RequestTools,
+    pub(crate) budget: usize,
+}
+
+/// Stores one bounded record in the place of a history that a compaction could
+/// not make fit.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn reference_history_with_retry(
+pub(crate) async fn cut_history(
     pool: &SqlitePool,
-    events: &EventBus,
     agent_id: &str,
-    messages: &[ChatMessage],
-    archive: Option<ingress::Archive<'_>>,
-    retry: &mut crate::executor::llm_retry::RetryState,
+    events: &EventBus,
+    cut: Cut<'_>,
+    archive: ingress::Archive<'_>,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
-    scope: RetryScope,
-) -> Result<Vec<ChatMessage>, RetryError<CompactionError>> {
-    retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
-        let mut projected = messages.to_vec();
-        async move {
-            ingress::reference_automatic_history(pool, agent_id, &mut projected, archive).await?;
-            Ok::<_, CompactionError>(projected)
-        }
+    interrupt_map: &crate::InterruptMap,
+    retry: &mut crate::executor::llm_retry::RetryState,
+) -> Result<(Vec<ChatMessage>, usize), CompactionError> {
+    let scope = RetryScope::Compaction;
+    let read = || read_history(pool, agent_id);
+    let read = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, read);
+    let (snapshot, blobs) = read.await?;
+    let mut messages = vec![cut.standing.clone()];
+    messages.extend(snapshot.messages);
+    drop_old_media(&mut messages, &blobs, 0);
+    ingress::recover_request(&mut messages, cut.tools, cut.budget, archive)?;
+    let record = messages.remove(1);
+    let committed = commit_compaction(
+        pool,
+        agent_id,
+        events,
+        &snapshot.revision,
+        &record,
+        db::HistoryCompactionMode::WholeReplace,
+        &[],
+        interrupt_rx,
+        Some(interrupt_map),
+        retry,
+    )
+    .await?;
+    let summary_len = message_to_text(&record).len();
+    info!(agent_id = %agent_id, summary_len, "Cut history to a bounded record");
+    events::emit(
+        events,
+        SystemEvent::CompactionCompleted {
+            agent_id: agent_id.to_string(),
+            summary_len,
+        },
+    );
+    Ok(committed)
+}
+
+/// Commits `summary` and the `tail` that `mode` keeps, unless the history was
+/// rewritten since `revision`. Returns the new history and how many rows came
+/// after that revision.
+#[allow(clippy::too_many_arguments)]
+async fn commit_compaction(
+    pool: &SqlitePool,
+    agent_id: &str,
+    events: &EventBus,
+    revision: &db::HistoryRevision,
+    summary: &ChatMessage,
+    mode: db::HistoryCompactionMode,
+    tail: &[ChatMessage],
+    interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
+    interrupt_map: Option<&crate::InterruptMap>,
+    retry: &mut crate::executor::llm_retry::RetryState,
+) -> Result<(Vec<ChatMessage>, usize), CompactionError> {
+    let scope = RetryScope::Compaction;
+    let finalization = match interrupt_map {
+        Some(map) => crate::interrupt::lock_finalization(map, agent_id).await,
+        None => None,
+    };
+    if let Some(cause) = scope.interrupt(*interrupt_rx.borrow()) {
+        return Err(CompactionError::Interrupted { cause });
+    }
+    let preserved_appends =
+        db::commit_history_compaction_with_tail(pool, revision, summary, mode, tail)
+            .await
+            .map_err(|error| match error {
+                db::HistoryCommitError::Database(error) => CompactionError::Database(error),
+                db::HistoryCommitError::AgentMissing => CompactionError::AgentMissing,
+                db::HistoryCommitError::Conflict {
+                    expected_rows,
+                    actual_rows,
+                } => CompactionError::HistoryChanged {
+                    expected_rows,
+                    actual_rows,
+                },
+            })?;
+    drop(finalization);
+    let mut history = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
+        db::get_history_snapshot(pool, agent_id)
     })
-    .await
+    .await?
+    .ok_or(CompactionError::AgentMissing)?
+    .messages;
+    let exclusions = retry_operation(pool, events, agent_id, retry, interrupt_rx, scope, || {
+        db::thinking_exclusions(pool, agent_id)
+    })
+    .await?;
+    exclude_thinking(&mut history, &exclusions);
+    Ok((history, preserved_appends))
 }
 
 /// [`compact_history`] that archives oversized input under `archive_dir`.
@@ -664,6 +772,7 @@ pub async fn compact_history_in_workspace(
         model,
         client,
         events,
+        &TokenRatio::default(),
         tail_tokens,
         None,
         Some(ingress::Archive::Workspace(archive_dir)),
@@ -695,6 +804,7 @@ pub async fn compact_history(
         model,
         client,
         events,
+        &TokenRatio::default(),
         tail_tokens,
         None,
         None,
@@ -845,7 +955,7 @@ impl<E: Into<CompactionError>> From<crate::executor::llm_retry::RetryError<E>> f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genai::chat::{ContentPart, MessageContent};
+    use genai::chat::MessageContent;
 
     fn signed_answer(signature: &str) -> ChatMessage {
         crate::reasoning::captured_message(
@@ -997,6 +1107,7 @@ mod tests {
             "anthropic::claude-opus-4-8",
             &client,
             &events,
+            &TokenRatio::default(),
             50,
             Some(20_000),
             Some(ingress::Archive::Workspace(archive.path())),
@@ -1193,6 +1304,104 @@ mod tests {
         drop(shut);
     }
 
+    #[test]
+    fn a_compaction_names_each_file_once_with_its_path() {
+        let note = |path: Option<&str>| MediaNote {
+            sent_to: Some("model".into()),
+            path: path.map(Into::into),
+            ..Default::default()
+        };
+        let file = |name: &str, path| {
+            let binary = Binary::from_base64("image/png", "aGk=", Some(name.into()));
+            let label = crate::prefix::media::label(Some(name), "image/png");
+            crate::prefix::media::row_parts(binary, label, &note(path))
+        };
+        let parts = [file("a.png", Some("/up/a.png")), file("b.png", None)].concat();
+        let row = ChatMessage::user(MessageContent::from_parts(parts));
+        let at = "a.png (image/png) at /up/a.png";
+        assert_eq!(
+            message_to_text(&row),
+            format!("[File: {at}]\n[File: b.png (image/png)]")
+        );
+        let source = ingress::compaction_source(std::slice::from_ref(&row)).unwrap();
+        assert!(source.contains(&format!("text archive: {at}]")), "{source}");
+        assert_eq!(source.matches("image/png").count(), 2, "{source}");
+
+        let call = genai::chat::ToolCall {
+            call_id: "call".into(),
+            fn_name: "look".into(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        };
+        let [_, image] = file("a.png", Some("/up/a.png"));
+        let parts = vec![ContentPart::ToolCall(call), image];
+        let rows = [ChatMessage::assistant(MessageContent::from_parts(parts))];
+        let text = message_to_text(&working_history::prepare(&rows, 1_000, false).messages[0]);
+        assert!(text.contains(&format!("tool file: {at}; body")), "{text}");
+
+        let mut rows = [row, ChatMessage::assistant("seen")];
+        drop_old_media(&mut rows, &Blobs::default(), 0);
+        let mut stored = serde_json::json!(rows[0]);
+        let text = "Saturn did not send this file again after a compaction";
+        assert_eq!(
+            stored["content"],
+            serde_json::json!([
+                {"Text": format!("[File: {at} — {text}; open it if you need it]")},
+                {"Text": format!("[File: b.png (image/png) at b.png — {text}]")},
+            ])
+        );
+        crate::prefix::media::show_by_name(&mut stored);
+        assert_eq!(
+            stored["content"],
+            serde_json::json!([
+                {"Text": "[File: a.png (image/png)]"},
+                {"Text": "[File: b.png (image/png)]"},
+            ])
+        );
+    }
+
+    #[test]
+    fn only_answered_media_is_dropped_and_the_oldest_first() {
+        // Weighs `size` thousand tokens and a half.
+        let sound = |size: usize| {
+            use base64::Engine as _;
+            let bytes = vec![7; (size * 1_000 + 500) * 500];
+            let bytes = base64::prelude::BASE64_STANDARD.encode(bytes);
+            let sound = ContentPart::from_binary_base64("audio/wav", bytes, None);
+            ChatMessage::user(sound)
+        };
+        let rows = [
+            sound(1),
+            sound(2),
+            ChatMessage::assistant("heard"),
+            sound(3),
+            ChatMessage::assistant("heard"),
+            sound(4),
+            ChatMessage::user("and this?"),
+        ];
+        for (room, kept, left) in [
+            (0, 0, [5].as_slice()),
+            (3_499, 2_500, &[1, 5]),
+            (3_500, 3_500, &[3, 5]),
+            (6_000, 6_000, &[1, 3, 5]),
+            (100_000, 7_500, &[0, 1, 3, 5]),
+        ] {
+            let mut rows = rows.to_vec();
+            assert_eq!(drop_old_media(&mut rows, &Blobs::default(), room), kept);
+            let holds = |at: &usize| !rows[*at].content.binaries().is_empty();
+            let held: Vec<usize> = (0..rows.len()).filter(holds).collect();
+            assert_eq!(held, left, "{room}");
+        }
+        // Together they are over 12 MB.
+        let mut large = [sound(10), sound(10), ChatMessage::assistant("heard")];
+        let kept = drop_old_media(&mut large, &Blobs::default(), usize::MAX / 2);
+        assert_eq!(kept, 10_500);
+        let mut many: Vec<_> = (0..30).map(|_| sound(0)).collect();
+        many.push(ChatMessage::assistant("heard"));
+        drop_old_media(&mut many, &Blobs::default(), usize::MAX / 2);
+        assert_eq!(Blobs::default().weigh(&many).parts, Weight::MAX_PARTS / 2);
+    }
+
     /// `message_to_text` also renders the summarizer prompt.
     #[test]
     fn opaque_protocol_state_counts_but_never_reaches_summary_text() {
@@ -1217,32 +1426,5 @@ mod tests {
                 "{why} weight must reach the compaction trigger"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn priority_during_turn_history_projection_never_requires_truncation() {
-        let pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
-        let (events, _) = EventBus::channel(1);
-        let (_tx, mut rx) = watch::channel(Some(InterruptCause::PriorityMessage));
-        let result = reference_history_with_retry(
-            &pool,
-            &events,
-            "agent",
-            &[],
-            None,
-            &mut Default::default(),
-            &mut rx,
-            RetryScope::Turn,
-        )
-        .await
-        .map_err(crate::executor::ExecutorError::from);
-        let error = result.unwrap_err();
-        assert_eq!(crate::dispatcher::halt_message_for_error(&error), None);
-        assert!(matches!(
-            error,
-            crate::executor::ExecutorError::Interrupted {
-                cause: InterruptCause::PriorityMessage
-            }
-        ));
     }
 }

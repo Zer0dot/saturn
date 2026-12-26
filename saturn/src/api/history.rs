@@ -1,14 +1,13 @@
 use super::{ensure_agent_exists, validate_pagination, ApiError, AppState};
 use crate::db::{self, HistoryOrder};
+use crate::history_projection::deliver_files;
+use crate::prefix::media::show_by_name;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
-use base64::Engine as _;
-use genai::chat::{Binary, BinarySource};
-use serde_json::{json, Value};
-use std::path::Path as FsPath;
+use serde_json::Value;
 
 mod sync;
 
@@ -64,9 +63,10 @@ async fn get_history(
 
 async fn prepare_entries(
     state: &AppState,
-    entries: Vec<Value>,
+    mut entries: Vec<Value>,
     strict: bool,
 ) -> Result<Vec<Value>, ApiError> {
+    entries.iter_mut().for_each(show_by_name);
     if !entries.iter().any(history_entry_has_binary) {
         return Ok(entries);
     }
@@ -112,91 +112,20 @@ fn project_history_attachments(
     strict: bool,
 ) -> std::io::Result<Vec<Value>> {
     for entry in &mut entries {
-        let Some(content) = entry.get_mut("content") else {
-            continue;
-        };
-        let parts = match content {
-            Value::Array(parts) => parts.as_mut_slice(),
-            part => std::slice::from_mut(part),
-        };
-        let mut delivered = false;
-        for part in parts {
-            match project_part(part, uploads_dir, max_bytes) {
-                Ok(projected) => delivered |= projected,
-                Err(error) if strict => return Err(error),
-                Err(_) => (),
-            }
-        }
-        if delivered && entry.get("from").and_then(Value::as_str) == Some("self") {
-            entry["from"] = Value::String("self:delivered".to_string());
+        let projected = deliver_files(entry, uploads_dir, max_bytes);
+        if strict {
+            projected?;
         }
     }
     Ok(entries)
 }
 
-fn project_part(part: &mut Value, uploads_dir: &str, max_bytes: usize) -> std::io::Result<bool> {
-    let binary = part.as_object().and_then(|object| {
-        object
-            .get("Binary")
-            .or_else(|| object.get("binary"))
-            .and_then(|raw| serde_json::from_value::<Binary>(raw.clone()).ok())
-    });
-    let Some(binary) = binary else {
-        return Ok(false);
-    };
-    let Some((filename, mime)) = materialize_binary(&binary, uploads_dir, max_bytes)? else {
-        return Ok(false);
-    };
-    *part = json!({"Text": format!("[File: {filename} ({mime})]")});
-    Ok(true)
-}
-
-fn materialize_binary(
-    binary: &Binary,
-    uploads_dir: &str,
-    max_bytes: usize,
-) -> std::io::Result<Option<(String, String)>> {
-    let BinarySource::Base64(encoded) = &binary.source else {
-        return Ok(None);
-    };
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) else {
-        return Ok(None);
-    };
-    if bytes.len() > max_bytes {
-        return Ok(None);
-    }
-
-    let is_pdf = is_pdf_bytes(&bytes);
-    let (mime, extension) = if is_pdf {
-        ("application/pdf", "pdf")
-    } else {
-        // The files endpoint derives Content-Type from the extension. Do not
-        // let a legacy/provider-supplied name mint active same-origin HTML,
-        // SVG, or another executable type. Unknown bytes remain downloadable.
-        ("application/octet-stream", "bin")
-    };
-    // The caller entered the worker view before any filesystem operation.
-    // Storage uses pinned regular inodes, not check-then-reopen paths.
-    let filename = super::uploads::store_upload(FsPath::new(uploads_dir), &bytes, extension)?;
-    Ok(Some((filename, mime.to_string())))
-}
-
-fn is_pdf_bytes(bytes: &[u8]) -> bool {
-    let header_end = bytes.len().min(1024);
-    let header = bytes[..header_end].windows(8).any(|window| {
-        window[0..5] == *b"%PDF-"
-            && window[5].is_ascii_digit()
-            && window[6] == b'.'
-            && window[7].is_ascii_digit()
-    });
-    let trailer_start = bytes.len().saturating_sub(1024);
-    header && bytes[trailer_start..].windows(5).any(|w| w == b"%%EOF")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use genai::chat::{ChatMessage, ContentPart, MessageContent};
+    use base64::Engine as _;
+    use genai::chat::{Binary, ChatMessage, ContentPart, MessageContent};
+    use serde_json::json;
 
     fn encoded(content_type: &str, bytes: &[u8], name: &str) -> Binary {
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -248,28 +177,6 @@ mod tests {
     }
 
     #[test]
-    fn projection_rejects_oversize_and_url_sources() {
-        let temp = tempfile::tempdir().unwrap();
-        let base64_binary = encoded("application/octet-stream", b"too large", "file.bin");
-        let url_binary = Binary::from_url(
-            "application/pdf",
-            "https://example.invalid/private.pdf",
-            Some("private.pdf".to_string()),
-        );
-        assert!(
-            materialize_binary(&base64_binary, temp.path().to_str().unwrap(), 1)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            materialize_binary(&url_binary, temp.path().to_str().unwrap(), 1024)
-                .unwrap()
-                .is_none()
-        );
-        assert!(temp.path().read_dir().unwrap().next().is_none());
-    }
-
-    #[test]
     fn projection_ignores_binary_shaped_nested_tool_data() {
         let temp = tempfile::tempdir().unwrap();
         let binary = encoded(
@@ -293,22 +200,5 @@ mod tests {
         .unwrap();
         assert_eq!(projected, vec![entry]);
         assert!(temp.path().read_dir().unwrap().next().is_none());
-    }
-
-    #[test]
-    fn unverified_types_cannot_create_active_downloads() {
-        let temp = tempfile::tempdir().unwrap();
-        for (content_type, name) in [
-            ("application/pdf", "fake.pdf"),
-            ("text/html", "active.html"),
-            ("image/svg+xml", "active.svg"),
-        ] {
-            let binary = encoded(content_type, b"not verified media", name);
-            let (filename, mime) = materialize_binary(&binary, temp.path().to_str().unwrap(), 1024)
-                .unwrap()
-                .unwrap();
-            assert!(filename.ends_with(".bin"), "{filename}");
-            assert_eq!(mime, "application/octet-stream");
-        }
     }
 }

@@ -90,7 +90,7 @@ impl ExecutorContext {
         messages: Vec<Message>,
     ) -> Result<Vec<BatchItem>, ExecutorError> {
         let mut items = Vec::with_capacity(messages.len());
-        let input_budget = self.input_budget();
+        let window = self.context_config.max_tokens;
         for message in messages {
             let (sender_title, from_label) =
                 resolve_sender_labels(&self.pool, &message.sender).await?;
@@ -109,7 +109,7 @@ impl ExecutorContext {
                 .and(agent.spawn_callback_id.as_deref());
             let mut bounded = message.clone();
             bounded.payload =
-                context::ingress::bound_text(&message.payload, input_budget, Some(self.archive()))?;
+                context::ingress::bound_text(&message.payload, window, Some(self.archive()))?;
             let user_parts = build_user_content(
                 &bounded,
                 &sender_title,
@@ -168,8 +168,6 @@ impl ExecutorContext {
         {
             Ok((compacted, _)) => {
                 info!(agent_id = %agent_id, "Compaction successful");
-                // The prompt prefix changes anyway; refresh the frozen SKILLS.
-                crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, agent_id);
                 Ok(Some(compacted))
             }
             Err(context::CompactionError::Interrupted { cause }) => {
@@ -240,6 +238,28 @@ mod tests {
         ] {
             let labels = resolve_sender_labels(&pool, &sender).await.unwrap();
             assert_eq!(labels, (title.to_string(), label), "{sender:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_is_bounded_by_the_window_and_not_by_the_ratio() {
+        let pool = crate::test_support::pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let agent = crate::test_support::agent(&pool, "Reader").await;
+        let mut executor = ExecutorContext::for_tests(pool.clone(), Default::default());
+        executor.context_config.max_tokens = 100_000;
+        executor.token_ratio = context::calibration::TokenRatio::new(3.0);
+        executor.workspace_dir = Some(dir.path().into());
+        for (bytes, whole) in [(24_000, true), (1_000_000, false)] {
+            let (sender, payload) = (MessageSender::System, "x".repeat(bytes));
+            let message = db::NewMessage::new(&sender, &agent.id, &payload);
+            let message = db::create_message(&pool, message).await.unwrap();
+            let batch = executor.setup_messages(&agent, vec![message]).await;
+            let [ContentPart::Text(text)] = &batch.unwrap()[0].user_parts[..] else {
+                panic!("one text part");
+            };
+            assert_eq!(text.contains(&payload), whole, "{bytes}");
+            assert!(text.len() < 25_000, "{}", text.len());
         }
     }
 }

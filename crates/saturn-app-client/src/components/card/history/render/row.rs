@@ -90,7 +90,11 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                     IntegrationEmbeds { integration_ids: integration_ids.clone(), lookup: integration_lookup }
                 },
                 DisplayItem::SystemMsg(entry) => rsx! {
-                    SystemDivider { entry: entry.clone() }
+                    SystemDivider {
+                        entry: entry.clone(),
+                        expanded: is_expanded,
+                        on_toggle: toggle_self,
+                    }
                 },
                 DisplayItem::AgentMsg(entry, agent_name) => rsx! {
                     AgentMessageChip {

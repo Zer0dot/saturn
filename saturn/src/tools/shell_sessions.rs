@@ -5,6 +5,7 @@ use super::{
     ToolContext,
 };
 use crate::{
+    agent_processes::{self, Shell},
     db,
     events::{self, EventBus},
 };
@@ -73,27 +74,24 @@ impl std::fmt::Debug for ShellRuntime {
     }
 }
 impl ShellRuntime {
-    fn running(&self, owner: &str) -> Vec<Arc<Session>> {
+    fn sessions(&self, owner: &str) -> Vec<Arc<Session>> {
         let live = self.0.live.lock().unwrap();
         live.get(owner)
             .into_iter()
             .flatten()
             .filter_map(std::sync::Weak::upgrade)
-            .filter(|s| !s.done.load(Ordering::SeqCst))
             .collect()
     }
-    pub(crate) fn prompt(&self, owner: &str) -> Vec<String> {
-        self.running(owner)
-            .into_iter()
-            .filter(|s| s.managed.load(Ordering::SeqCst))
-            .map(|s| s.prompt_state())
-            .collect()
-    }
-    /// Leader pids of the owner's running shell sessions.
-    pub(crate) fn live_leaders(&self, owner: &str) -> Vec<u32> {
-        self.running(owner)
+    /// The owner's shell sessions, those that ended but are not pruned included.
+    pub(crate) fn shells(&self, owner: &str) -> Vec<Shell> {
+        self.sessions(owner)
             .iter()
-            .filter_map(|s| s.leader)
+            .map(|s| Shell {
+                handle: s.id.clone(),
+                leader: s.leader,
+                running: !s.done.load(Ordering::SeqCst),
+                managed: s.managed.load(Ordering::SeqCst),
+            })
             .collect()
     }
     pub(crate) fn manager(&self) -> Arc<Manager> {
@@ -144,6 +142,7 @@ impl Session {
         self.changed.notify_one();
         let session = self.clone();
         tokio::spawn(async move {
+            agent_processes::remember_shell(&session.pool, &session.owner, &session.id).await;
             session.push().await;
         });
     }
@@ -162,7 +161,8 @@ impl Session {
         }
         let mut snapshot = self.snapshot();
         bound_preview(&mut snapshot, 28000);
-        let payload = format!("Shell completion: {}\n{}\nUse shell_read only if more output is needed; do not poll running handles.", self.id, snapshot);
+        let report = agent_processes::SHELL_REPORT;
+        let payload = format!("{report}{}\n{}\nUse shell_read only if more output is needed; do not poll running handles.", self.id, snapshot);
         match db::create_message(
             &self.pool,
             db::NewMessage {
@@ -272,13 +272,6 @@ impl Session {
     }
     pub async fn close_stdin(&self) {
         *self.stdin.lock().await = None;
-    }
-    pub fn prompt_state(&self) -> String {
-        format!(
-            "handle={} running={}",
-            self.id,
-            !self.done.load(Ordering::SeqCst)
-        )
     }
     pub async fn write(&self, input: &str) -> Result<(), String> {
         if input.len() > PREVIEW {

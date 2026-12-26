@@ -1,6 +1,7 @@
 use super::super::setup::BatchItem;
 use super::super::ExecutorContext;
 use crate::db::{self, MessageSender};
+use crate::prefix::NoticeKind;
 use genai::chat::{ChatMessage, ContentPart};
 
 const NOTE: &str = "Your background processes still running";
@@ -113,6 +114,9 @@ async fn note_is_a_runtime_row_written_on_change_and_keeps_the_prefix_stable() {
     assert_eq!(notes.len(), 1, "{entries:?}");
     assert_eq!(notes[0]["from"], "system");
     assert_eq!(notes[0]["origin"], "runtime");
+    assert_eq!(notes[0]["role"], "System");
+    let tagged = db::latest_notice(&pool, &agent.id, NoticeKind::Processes).await;
+    assert!(tagged.unwrap().is_some());
     assert!(notes[0].get("message_id").is_none_or(|id| id.is_null()));
     let inbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE to_agent = ?")
         .bind(&agent.id)
@@ -132,22 +136,18 @@ async fn note_is_a_runtime_row_written_on_change_and_keeps_the_prefix_stable() {
 }
 
 #[tokio::test]
-async fn a_fork_neither_inherits_the_parents_note_nor_notes_an_exit() {
+async fn a_fork_inherits_the_parents_note_and_notes_no_exit() {
     let pool = crate::test_support::pool().await;
     let parent = crate::test_support::agent(&pool, "Parent").await;
     db::append_history_message(&pool, &parent.id, &ChatMessage::user("hi"), None, None)
         .await
         .unwrap();
     let note = format!("[runtime] {NOTE} (1): 7 `sleep 300`.");
-    db::append_history_message(
-        &pool,
-        &parent.id,
-        &ChatMessage::user(note.as_str()),
-        None,
-        Some("system"),
-    )
-    .await
-    .unwrap();
+    for note in [ChatMessage::user(&note), ChatMessage::system(&note)] {
+        db::append_history_message(&pool, &parent.id, &note, None, Some("system"))
+            .await
+            .unwrap();
+    }
     let snapshot = db::get_latest_history_rowid(&pool, &parent.id)
         .await
         .unwrap();
@@ -158,8 +158,8 @@ async fn a_fork_neither_inherits_the_parents_note_nor_notes_an_exit() {
     .unwrap();
     let inherited = db::get_history_messages(&pool, &fork.id).await.unwrap();
     assert!(texts(&inherited).contains("hi"), "{inherited:?}");
-    assert!(!texts(&inherited).contains(NOTE), "{inherited:?}");
+    assert!(texts(&inherited).contains(NOTE), "{inherited:?}");
     let executor = ExecutorContext::for_tests(pool.clone(), Default::default());
     let (first, _) = turn(&executor, &fork, "go").await;
-    assert!(!texts(&first).contains("[runtime]"), "{first:?}");
+    assert!(!texts(&first).contains("have all exited"), "{first:?}");
 }

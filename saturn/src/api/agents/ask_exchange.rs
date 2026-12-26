@@ -116,7 +116,7 @@ pub(super) async fn ask_agent_as_user(
         &body.question,
         &body.options,
         body.expected_wait_secs.unwrap_or(ping).max(ping),
-        snapshot.as_deref(),
+        snapshot,
     )
     .await?;
     crate::trigger_fork::emit_question_round(

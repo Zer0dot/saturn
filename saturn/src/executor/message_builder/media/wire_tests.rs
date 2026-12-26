@@ -87,7 +87,7 @@ async fn audio_only_gpt_variants_send_initial_and_replay_source_references_on_wi
         let reference = replayed.content.parts()[0].as_text().unwrap();
         assert!(reference.contains(path_text), "{model}");
         let _ = send(&client, model, vec![replayed]).await;
-        let tool = prepare_binaries_for_provider(
+        let tool = prepared(
             attach(Path::new(&source)),
             model,
             uploads.path().to_str().unwrap(),
@@ -157,7 +157,7 @@ async fn gif_wire_respects_adapter_and_frame_policy_with_real_references() {
 
     let external = tempfile::tempdir().unwrap();
     let source = source_file(external.path(), "tool.gif", STATIC_GIF);
-    let tool_out = prepare_binaries_for_provider(
+    let tool_out = prepared(
         attach(Path::new(&source)),
         "gemini::gemini-2.5-pro",
         uploads.path().to_str().unwrap(),
@@ -407,7 +407,7 @@ fn unnamed_native_pdf_gets_a_filename_for_openai_file_parts() {
         user: Default::default(),
     };
     let part = binary("application/pdf", PDF, None);
-    let out = prepare_binaries_for_provider(vec![part], target, "/unused", &[]);
+    let out = prepared(vec![part], target, "/unused", &[]);
     let binary = out[0].as_binary().expect("reported file reads natively");
     assert_eq!(binary.name.as_deref(), Some("document.pdf"));
 }
@@ -516,7 +516,7 @@ async fn constellation_responses_wire_keeps_native_bytes_and_real_references() {
         ("openai_resp::gpt-6-solar", false),
         ("openai::gpt-6-sol", false),
     ] {
-        let tool = prepare_binaries_for_provider(
+        let tool = prepared(
             attach(Path::new(&source)),
             model,
             uploads.path().to_str().unwrap(),
@@ -546,8 +546,9 @@ async fn responses_midi_initial_and_replay_never_send_file_data() {
         b"MThd\0\0\0\x06\0\x01\0\x01\0\x60MTrk\0\0\0\x04\0\xff\x2f\0",
     );
     let uploads_dir = uploads.path().to_str().unwrap();
-    let (history, sent) = split_binary_message(attach(&path), model, uploads_dir, &[], &[]);
-    let mut replay = vec![history];
+    let row = row(attach(&path), model, uploads_dir, &[]);
+    let sent = sent(&row);
+    let mut replay = vec![row];
     normalize_replayed_binaries_for_provider(&mut replay, model, uploads_dir);
     let (server, client) = mock_provider(ResponseTemplate::new(400)).await;
     for message in [sent, replay.remove(0)] {

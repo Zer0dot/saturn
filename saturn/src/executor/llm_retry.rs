@@ -3,6 +3,7 @@
 use crate::db::{self, SqlitePool};
 use crate::events::{self, EventBus, SystemEvent};
 use crate::interrupt::InterruptCause;
+use crate::prefix::{Notice, NoticeKind};
 use rand::Rng;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -59,6 +60,12 @@ pub fn is_retryable(error: &genai::Error) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether the provider refused what the request holds, by status alone.
+pub(super) fn is_refused(error: &genai::Error) -> bool {
+    let status = unwrap_stream(error).status();
+    matches!(status.map(|status| status.as_u16()), Some(400 | 413))
 }
 
 fn transient_text(text: &str) -> bool {
@@ -203,6 +210,7 @@ pub const MAX_AUTOMATIC_RETRIES: u32 = 3;
 /// Records a provider failure as a `system` history row + SSE so the user
 /// sees why a reply stopped or paused. Callers gate `retrying: true` to one
 /// notice per reconnecting episode; give-up notices are unconditional.
+/// Stored at once, even during a turn: no provider is ever sent this row.
 pub async fn note_api_error(
     pool: &SqlitePool,
     events_tx: &EventBus,
@@ -216,7 +224,16 @@ pub async fn note_api_error(
         format!("[Provider error: {detail}. The turn could not be completed.]")
     };
     let row = genai::chat::ChatMessage::system(text);
-    match db::append_history_message(pool, agent_id, &row, None, Some("system")).await {
+    let notice = Notice {
+        kind: NoticeKind::ProviderError,
+        value: Default::default(),
+    };
+    let meta = db::RowMeta {
+        from_label: Some("system"),
+        notice: Some(notice),
+        ..Default::default()
+    };
+    match db::append_history_row(pool, agent_id, &row, &[], meta).await {
         Ok(appended) => events_tx.emit_history(agent_id, &row, "system", &appended),
         Err(e) => warn!(agent_id, error = %e, "failed to persist provider-error notice"),
     }
@@ -248,6 +265,8 @@ pub fn backoff_delay(attempt: u32) -> Duration {
 pub struct RetryState {
     pub attempt: u32,
     pub entered_reconnecting: bool,
+    /// A provider answered since the turn loop last looked.
+    pub answered: bool,
 }
 
 impl RetryState {
@@ -260,7 +279,10 @@ impl RetryState {
         agent_id: &str,
         event: &genai::chat::ChatStreamEvent,
     ) {
-        if !matches!(event, genai::chat::ChatStreamEvent::Start) {
+        use genai::chat::ChatStreamEvent::{Heartbeat, Start};
+        // A refusal can still follow a heartbeat.
+        self.answered |= !matches!(event, Start | Heartbeat);
+        if !matches!(event, Start) {
             self.progress(pool, events, agent_id).await;
         }
     }
@@ -486,6 +508,8 @@ mod tests {
         let live = &crate::test_support::queued(&tap)[0];
         assert_eq!(live["type"], "agent_history_updated");
         assert_eq!(live["entry"], *last, "the live row is the stored one");
+        let tagged = db::latest_notice(&pool, &agent.id, NoticeKind::ProviderError).await;
+        assert!(tagged.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -515,7 +539,7 @@ mod tests {
             state
                 .observe_stream(&pool, &tx, &agent.id, &ChatStreamEvent::Start)
                 .await;
-            assert!(state.entered_reconnecting);
+            assert!(state.entered_reconnecting && !state.answered);
             assert_eq!(
                 db::get_agent_status(&pool, &agent.id).await.unwrap(),
                 Some(db::AgentStatus::Reconnecting)
@@ -524,7 +548,7 @@ mod tests {
                 content: "ready".into(),
             });
             state.observe_stream(&pool, &tx, &agent.id, &chunk).await;
-            assert!(!state.entered_reconnecting);
+            assert!(!state.entered_reconnecting && state.answered);
             assert_eq!(
                 db::get_agent_status(&pool, &agent.id).await.unwrap(),
                 Some(db::AgentStatus::Executing)

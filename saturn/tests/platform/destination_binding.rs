@@ -375,9 +375,14 @@ const ALL: [&str; 3] = ["opaque", "readable", "said"];
 
 #[tokio::test]
 async fn a_new_api_key_gets_no_state_of_the_old_one() {
-    for (provider, model, host) in [
-        (OpenAI, GPT, "api.openai.com"),
-        (Gemini, FLASH, "generativelanguage.googleapis.com"),
+    for (provider, model, host, kept) in [
+        (OpenAI, GPT, "api.openai.com", &ALL[..]),
+        (
+            Gemini,
+            FLASH,
+            "generativelanguage.googleapis.com",
+            &OPAQUE[..],
+        ),
     ] {
         let world = World::new().await;
         let agent = world.agent("a").await;
@@ -389,13 +394,13 @@ async fn a_new_api_key_gets_no_state_of_the_old_one() {
         let second = world.ask(&agent, model, b).await;
         assert_eq!(
             (second.repeats(a), second.repeats(b)),
-            (TEXT.into(), OPAQUE.into())
+            (TEXT.into(), kept.into())
         );
         world.set_key(provider, "sk-a");
         let back = world.ask(&agent, model, a).await;
         assert_eq!(
             (back.repeats(a), back.repeats(b)),
-            (OPAQUE.into(), TEXT.into())
+            (kept.into(), TEXT.into())
         );
     }
 }
@@ -438,7 +443,7 @@ async fn a_new_key_keeps_state_that_no_account_owns() {
     let sent = world
         .ask(&agent, "openai_resp::qwen", ("gate.test", "sk-new"))
         .await;
-    assert_eq!(sent.repeats(GATE), OPAQUE);
+    assert_eq!(sent.repeats(GATE), ALL);
 }
 
 #[tokio::test]
@@ -495,18 +500,18 @@ async fn codex_state_follows_the_account_and_never_reaches_the_api_key() {
     let sent = world.ask(&agent, GPT, codex("at-2")).await;
     assert_eq!(
         sent.repeats(codex("at-1")),
-        OPAQUE,
+        ALL,
         "a refresh keeps the account"
     );
 
     let sent = world.ask(&agent, BARE_GPT, OPENAI_A).await;
-    assert_eq!(sent.repeats(OPENAI_A), OPAQUE);
+    assert_eq!(sent.repeats(OPENAI_A), ALL);
     assert_eq!(sent.repeats(codex("at-1")), TEXT);
     assert_eq!(sent.repeats(codex("at-2")), TEXT);
     assert!(!sent.session);
 
     let sent = world.ask(&agent, GPT, codex("at-2")).await;
-    assert_eq!(sent.repeats(codex("at-1")), OPAQUE);
+    assert_eq!(sent.repeats(codex("at-1")), ALL);
     assert_eq!(sent.repeats(OPENAI_A), TEXT);
 
     let account = Some("acct-2");
@@ -535,7 +540,7 @@ async fn a_gateway_that_speaks_a_providers_wire_is_another_destination() {
             "anthropic",
             &ALL[..],
         ),
-        (OpenAI, GPT, "api.openai.com", "openai_resp", &OPAQUE[..]),
+        (OpenAI, GPT, "api.openai.com", "openai_resp", &ALL[..]),
         (
             Gemini,
             FLASH,
@@ -592,7 +597,7 @@ async fn a_fork_or_copy_elsewhere_leaves_the_state_behind() {
     world.ask(&agent, GPT, OPENAI_A).await;
     for (model, to, kept) in [
         ("openai_resp::qwen", GATE, &TEXT[..]),
-        (GPT, OPENAI_A, &OPAQUE[..]),
+        (GPT, OPENAI_A, &ALL[..]),
     ] {
         let copy = db::duplicate_persistent_agent(pool, &agent, model, None).await;
         let sent = world.ask(&copy.unwrap(), model, to).await;
@@ -630,14 +635,10 @@ async fn a_change_between_two_attempts_rebuilds_the_request() {
         sent.iter().map(Sent::to).collect::<Vec<_>>(),
         [OPENAI_A, OPENAI_B]
     );
-    assert_eq!(sent[0].repeats(OPENAI_A), OPAQUE);
+    assert_eq!(sent[0].repeats(OPENAI_A), ALL);
     assert_eq!(sent[1].repeats(OPENAI_A), TEXT);
     let sent = world.ask(&agent, GPT, OPENAI_B).await;
-    assert_eq!(
-        sent.repeats(OPENAI_B),
-        OPAQUE,
-        "the answer is the new key's"
-    );
+    assert_eq!(sent.repeats(OPENAI_B), ALL, "the answer is the new key's");
 
     let agent = world.agent("slug").await;
     let codex = ("chatgpt.com", "at-1");
@@ -657,13 +658,13 @@ async fn a_change_between_two_attempts_rebuilds_the_request() {
         sent.iter().map(Sent::to).collect::<Vec<_>>(),
         [codex, other]
     );
-    assert_eq!(sent[0].repeats(codex), OPAQUE);
+    assert_eq!(sent[0].repeats(codex), ALL);
     assert_eq!(sent[1].repeats(codex), TEXT, "another account");
 
     world.fail_next(|state| take_over(state, GPT));
     let sent = world.turn(&agent, GPT).await;
     assert_eq!(sent.iter().map(Sent::to).collect::<Vec<_>>(), [other, GATE]);
-    assert_eq!(sent[0].repeats(other), OPAQUE);
+    assert_eq!(sent[0].repeats(other), ALL);
     assert!(sent[0].session && sent[0].body.get("prompt_cache_key").is_some());
     assert_eq!(sent[1].repeats(other), TEXT);
     assert!(!sent[1].session && sent[1].body.get("prompt_cache_key").is_none());
@@ -695,7 +696,7 @@ async fn a_change_while_a_request_leaves_is_for_the_next_request() {
         keys.set(OpenAI, "sk-b".into());
     });
     let sent = world.ask(&agent, GPT, OPENAI_A).await;
-    assert_eq!(sent.repeats(OPENAI_A), OPAQUE);
+    assert_eq!(sent.repeats(OPENAI_A), ALL);
     let sent = world.ask(&agent, GPT, OPENAI_B).await;
     assert_eq!(
         sent.repeats(OPENAI_A),
@@ -705,7 +706,7 @@ async fn a_change_while_a_request_leaves_is_for_the_next_request() {
 
     world.on_routing(|state| take_over(state, GPT));
     let sent = world.ask(&agent, GPT, OPENAI_B).await;
-    assert_eq!(sent.repeats(OPENAI_B), OPAQUE);
+    assert_eq!(sent.repeats(OPENAI_B), ALL);
     let sent = world.ask(&agent, GPT, GATE).await;
     assert_eq!(sent.repeats(OPENAI_B), TEXT);
 }
@@ -865,7 +866,7 @@ async fn a_token_refresh_between_two_attempts_resends_the_same_bytes() {
     let paid: Vec<_> = sent.iter().map(Sent::to).collect();
     assert_eq!(paid, [("chatgpt.com", "at-1"), ("chatgpt.com", "at-2")]);
     assert_eq!(sent[0].body.to_string(), sent[1].body.to_string());
-    assert_eq!(sent[1].repeats(("chatgpt.com", "at-1")), OPAQUE);
+    assert_eq!(sent[1].repeats(("chatgpt.com", "at-1")), ALL);
 }
 
 #[tokio::test]
@@ -885,12 +886,12 @@ async fn a_restart_keeps_every_binding() {
     let sent = world.ask(&agent, GPT, codex).await;
     assert_eq!(
         (sent.repeats(codex), sent.repeats(OPENAI_A)),
-        (OPAQUE.into(), TEXT.into())
+        (ALL.into(), TEXT.into())
     );
     let sent = world.ask(&agent, BARE_GPT, OPENAI_A).await;
     assert_eq!(
         (sent.repeats(codex), sent.repeats(OPENAI_A)),
-        (TEXT.into(), OPAQUE.into())
+        (TEXT.into(), ALL.into())
     );
 
     let mut config = (*world.state.config).clone();

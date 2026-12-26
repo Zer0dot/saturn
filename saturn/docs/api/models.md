@@ -89,7 +89,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `auto_terminate_after_callback` | bool | True on forks |
 | `spawn_callback_id` | string or null | Its resolution terminates the agent |
 | `ephemeral_parent_id` | string or null | Set on forks: the persistent target. Forks cannot be restored or asked, and are hidden from search |
-| `ephemeral_history_snapshot_rowid` | i64 or null | Inherited-history bound for trigger and skill forks |
+| `ephemeral_history_snapshot_rowid` | i64 or null | Inherited-history bound for trigger and skill forks; `0` = the fork owns copies of the inherited rows |
 | `error_message` | string or null | Set while `errored` |
 | `is_skill_scout` | bool | |
 | `skill_scout_model`, `tool_scout_model`, `approval_scout_model` | string or null | Model, tier, `@chat`, or null (canvas setting) |
@@ -125,7 +125,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | Field | Type | Notes |
 |---|---|---|
 | `role` | string | `System`, `User`, `Assistant`, `Tool` (genai `ChatRole`, PascalCase) |
-| `content` | string or part[] | Parts are single-key objects: `Text`, `ToolCall`, `ToolResponse`, `ReasoningContent`. Reasoning state only the provider can read (signatures, encrypted or redacted blocks) is never included |
+| `content` | string or part[] | Parts are single-key objects: `Text`, `ToolCall`, `ToolResponse`, `ReasoningContent`. Reasoning state only the provider can read (signatures, encrypted or redacted blocks) is never included. A `use_tool` call that runs `tool:<name>` shows as a `ToolCall` of `<name>` with its arguments |
 | `seq` | i64 | Per-agent order and dedup key; sparse, never reused, survives backup |
 | `created_at` | i64 | Can tie |
 | `origin` | string | `user`, `agent`, `runtime`, `schedule`, `watcher`, `webhook`, `compaction`, `tool_round_limit`, `unknown` |
@@ -137,9 +137,27 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 - Tool calls may carry `task_description` (normalized, ≤64 graphemes) from the optional `_task_description` argument.
 - Provider failures add a `system` notice saying whether Saturn retries; discard partial previews of a retried call.
 - Output-limit cutoff: the fragment is kept, a `system` notice (user role) is added, and the turn continues once; incomplete tool calls get `{}` arguments and an error asking for a smaller resend. A fork's answer still truncated ends with `[Reply cut off at the output limit.]`.
-- Content-filtered reply: the text is kept, the same notice is added and the turn ends.
+- Content-filtered reply: the text is kept, a `system` notice that names the filter is added and the turn ends. A fork's answer ends with `[Reply cut off by the provider's content filter.]`.
 - A tool call whose arguments are not a complete JSON object never runs, whatever the stop reason: it is stored with `{}` arguments and an error result. Empty or `null` arguments are a valid no-argument call.
 - Compaction summaries are model context with `origin: "compaction"`, not conversation prose.
+
+### Runtime notices
+
+Rows with `role: "System"`, `from: "system"`, `origin: "runtime"` and no `message_id`. The model gets each as a user message that starts with `[runtime] `; the row has no such tag. Rows from older versions may start with `[runtime]` or `[SYSTEM NOTICE]`: strip both for display.
+
+| Notice | Tells | Written |
+|---|---|---|
+| Identity | New name or role, restore, what a duplicate or promoted fork is | With the change |
+| Instructions | The global or the agent's own instructions changed | With the change |
+| Skill, pin, scout, workstream | Skill attached or detached, tool pinned or unpinned, what a scout did, workstream dissolved | With the change |
+| Integration tools | Tools that came (with input schema), changed or went since the prompt was stored | Before the next message, or after the tool round that changed them |
+| GitHub access | Account and repositories the agent's token now covers | Before the next message |
+| Environment | Mounts, uploads path and platform now | Before the next message |
+| Background processes | What still runs, and handles lost in a restart | Before the next message |
+| Continue | Go on with the message being answered | After a compaction within a turn, or when an answered message runs again |
+| Provider error | Why a call failed and whether Saturn retries | At once; the model never gets it |
+
+- Names, commands and what integrations say are quoted there on one line, with invisible characters and tags escaped.
 
 ## Callback
 
@@ -214,7 +232,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 |---|---|---|
 | `server_target` | string | stdio command, or server URL with `{credential:NAME}` placeholders kept |
 | `server_kind` | string | `stdio`, `http` (Streamable HTTP), `sse` |
-| `available_tools` | string[] | Snapshot from the handshake; exposed as `mcp_<name>_<tool>` |
+| `available_tools` | string[] | Snapshot from the last handshake; exposed as `mcp_<name>_<tool>` |
 | `status` | string | `pending_credentials`, `needs_authorization`, `connecting`, `connected`, `disconnected`, `error` |
 | `credential_status` | string | `missing`, `n_a` |
 | `last_error` | string or null | |

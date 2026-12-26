@@ -116,20 +116,14 @@ impl ExecutorContext {
         let (history, _) = self
             .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
-        let trigger = self.compaction_trigger(self.input_budget());
-        if let (_, Some(token_count)) =
-            context::count_history_tokens_reaching(history, trigger).await
-        {
+        let due = self.due_for_compaction(&agent.id, history, retry, interrupt_rx);
+        if let (_, Some(token_count)) = due.await? {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
             match self
                 .compact_with_retry(&agent.id, token_count, Some(interrupt_rx), retry)
                 .await
             {
-                Ok(_) => {
-                    info!(agent_id = %agent.id, "Post-turn compaction successful");
-                    // Prefix rewritten — refresh the frozen SKILLS section next turn.
-                    crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, &agent.id);
-                }
+                Ok(_) => info!(agent_id = %agent.id, "Post-turn compaction successful"),
                 Err(context::CompactionError::Interrupted { .. }) => {}
                 // The answer and input are already committed/consumed. Surface
                 // exhaustion without restarting the turn or an uncertain commit.
@@ -247,6 +241,8 @@ async fn last_assistant_text(
 
 /// Appended to an answer whose reply still ended at the output limit.
 const CUT_SHORT_MARKER: &str = "[Reply cut off at the output limit.]";
+/// Appended to an answer that a content filter ended.
+const FILTERED_MARKER: &str = "[Reply cut off by the provider's content filter.]";
 
 /// Joins the newest `rows` (newest first) back through truncation notices and
 /// cut-off tool results into one answer.
@@ -254,11 +250,18 @@ fn turn_answer(rows: &[(String, Option<String>)]) -> Option<String> {
     let rows: Vec<(Option<ChatMessage>, Option<&str>)> = rows
         .iter()
         .map(|(json, label)| (serde_json::from_str(json).ok(), label.as_deref()))
+        .filter(|(msg, _)| !msg.as_ref().is_some_and(is_notice))
         .collect();
     let mut rows = rows.iter().peekable();
-    let mut cut_short = false;
-    while rows.next_if(|row| is_truncation_notice(row)).is_some() {
-        cut_short = true;
+    let mut marker = None;
+    while let Some((notice, _)) = rows.next_if(|row| is_truncation_notice(row)) {
+        let text = notice.as_ref().and_then(|msg| msg.content.first_text());
+        let filtered = text == Some(super::utilities::FILTERED_TURN_NOTICE);
+        marker.get_or_insert(if filtered {
+            FILTERED_MARKER
+        } else {
+            CUT_SHORT_MARKER
+        });
     }
     let mut via_cut_call = rows.next_if(|row| is_cut_off_result(row)).is_some();
     let mut segments = Vec::new();
@@ -284,10 +287,13 @@ fn turn_answer(rows: &[(String, Option<String>)]) -> Option<String> {
         return None;
     }
     segments.reverse();
-    if cut_short {
-        segments.push(CUT_SHORT_MARKER.to_string());
-    }
+    segments.extend(marker.map(str::to_string));
     Some(segments.join("\n"))
+}
+
+/// A runtime notice or provider error, which no reply contains.
+fn is_notice(msg: &ChatMessage) -> bool {
+    msg.role == ChatRole::System
 }
 
 fn is_truncation_notice((msg, label): &&(Option<ChatMessage>, Option<&str>)) -> bool {
@@ -446,6 +452,9 @@ mod tests {
     async fn the_answer_is_the_agents_own_last_reply_and_its_continuations() {
         let cut = CUT_SHORT_MARKER;
         let [call, error] = cut_call("before the call");
+        let filtered = super::super::utilities::FILTERED_TURN_NOTICE;
+        let filtered = (ChatMessage::user(filtered), "system");
+        let renamed = (ChatMessage::system("renamed"), "system");
         let cases = [
             (
                 vec![said("  blue  ")],
@@ -461,6 +470,16 @@ mod tests {
                 vec![said("A"), notice()],
                 Some(format!("A\n{cut}")),
                 "still cut",
+            ),
+            (
+                vec![said("A"), filtered],
+                Some(format!("A\n{FILTERED_MARKER}")),
+                "filtered",
+            ),
+            (
+                vec![call.clone(), error.clone(), renamed, said("after it")],
+                Some("before the call\nafter it".into()),
+                "a notice between a cut call and its continuation",
             ),
             (
                 vec![said("A"), notice(), said("B"), notice()],

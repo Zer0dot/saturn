@@ -1,10 +1,12 @@
 //! `attach_integration` tool — attach an agent to an existing integration
 //! (HTTP / MCP / schedule / webhook); kind-aware:
 //! - **http**: needs `config.tool_name`; checked vs builtins + agent's other HTTP tools.
-//! - **mcp**: namespaced `mcp_<title>_<tool>`; checked vs the agent's other MCP titles;
-//!   no re-register — tools surface next turn.
+//! - **mcp**: namespaced `mcp_<title>_<tool>`; checked vs the agent's other MCP
+//!   titles and tools; no re-register.
 //! - **schedule**/**webhook**: no namespace — just joins the trigger's fanout list.
 
+use super::create_mcp_integration::{clashing_tool_names, tool_names};
+use super::tool_package::callable_now;
 use super::{Args, ToolContext, ToolOut, ToolResult};
 use crate::{
     db,
@@ -16,9 +18,9 @@ use serde_json::{json, Value};
 pub fn tool() -> Tool {
     Tool::new("attach_integration")
         .with_description(
-            "Attach yourself to an existing integration so its tools (HTTP) or its trigger \
-             messages (schedule / webhook) reach you, or so its MCP tool catalog becomes \
-             callable in your next turn (prefixed `mcp_<name>_`). Use `search_integrations` \
+            "Attach yourself to an existing integration so its trigger messages (schedule / \
+             webhook) reach you, or to call its tools (HTTP; MCP: `mcp_<name>_<tool>`) \
+             through `use_tool`. Use `search_integrations` \
              first to discover what's available. Works for all four integration kinds \
              (http / mcp / schedule / webhook).",
         )
@@ -40,7 +42,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
         ctx.agent_id,
         args.req_str("integration_id")?,
         ctx.events,
-        ctx.mcp,
         IntegrationActor::Agent(ctx.agent_id.to_owned()),
     )
     .await
@@ -53,10 +54,9 @@ pub(crate) async fn attach(
     agent_id: &str,
     integration_id: &str,
     events: &EventBus,
-    mcp: &crate::mcp::McpSupervisor,
     by: IntegrationActor,
 ) -> ToolResult {
-    connect(pool, agent_id, integration_id, events, mcp, by)
+    connect(pool, agent_id, integration_id, events, by)
         .await
         .into()
 }
@@ -66,7 +66,6 @@ async fn connect(
     agent_id: &str,
     integration_id: &str,
     events: &EventBus,
-    mcp: &crate::mcp::McpSupervisor,
     by: IntegrationActor,
 ) -> ToolOut {
     let integration = db::get_integration(pool, integration_id)
@@ -101,10 +100,9 @@ async fn connect(
                 "integration_id": integration_id,
                 "tool_name": tool_name,
                 "message": format!(
-                    "Connected to HTTP integration '{}'. The tool '{}' is available immediately — \
-                     you can call it in this same turn (the executor refreshes the tool catalog \
-                     after integration-mutating tools).",
-                    integration.title, tool_name
+                    "Connected to HTTP integration '{}'. {}",
+                    integration.title,
+                    callable_now(tool_name)
                 ),
             })
         }
@@ -123,9 +121,7 @@ async fn connect(
                 )
                 .into());
             }
-            let clashes =
-                super::create_mcp_integration::clashing_tool_names(mcp, &existing, &integration)
-                    .await;
+            let clashes = clashing_tool_names(&existing, &integration);
             if !clashes.is_empty() {
                 return Err(format!(
                     "Attaching '{}' would give two MCP integrations the same tool name ({}). \
@@ -137,24 +133,17 @@ async fn connect(
             }
             // Surface status: tools ready now, or upstream still collecting credentials.
             let status = integration.config.opt_str("status").unwrap_or("unknown");
-            let tool_names: Vec<String> = integration
-                .config
-                .str_list("available_tools")
-                .iter()
-                .map(|t| format!("mcp_{}_{}", integration.title, t))
-                .collect();
+            let tool_names = tool_names(&integration);
             let note = match status {
                 "connected" => format!(
-                    "Connected to MCP integration '{}'. {} tool(s) available immediately — \
-                     you can call `mcp_{}_<tool>` in this same turn (the executor refreshes \
-                     the tool catalog after integration-mutating tools).",
+                    "Connected to MCP integration '{}', {} tool(s). {}",
                     integration.title,
                     tool_names.len(),
-                    integration.title
+                    callable_now(&format!("mcp_{}_<tool>", integration.title))
                 ),
                 "pending_credentials" => format!(
                     "Attached to MCP integration '{}', but the upstream creator hasn't finished \
-                     collecting credentials yet. Tools will appear once the integration's status \
+                     collecting credentials yet. Its tools are announced once its status \
                      flips to 'connected' (you may need to wait for the creator's user to answer \
                      the credential prompts).",
                     integration.title
@@ -229,10 +218,9 @@ mod tests {
         .await
         .unwrap();
         let (events, mut receiver) = EventBus::channel(8);
-        let mcp = crate::mcp::McpSupervisor::new(pool.clone(), Default::default());
         let by = IntegrationActor::Agent(agent.id.clone());
         assert!(matches!(
-            attach(&pool, &agent.id, &integration.id, &events, &mcp, by.clone()).await,
+            attach(&pool, &agent.id, &integration.id, &events, by.clone()).await,
             ToolResult::Success(_)
         ));
         let event = receiver.try_recv().unwrap();
@@ -241,7 +229,7 @@ mod tests {
             if id == integration.id && agent_id == agent.id && kind == "webhook" && fields_changed == ["attachments"] && actor == agent.id)
         );
         assert!(matches!(
-            attach(&pool, &agent.id, &integration.id, &events, &mcp, by).await,
+            attach(&pool, &agent.id, &integration.id, &events, by).await,
             ToolResult::Success(_)
         ));
         assert!(receiver.try_recv().is_err());

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::components::shell::question_answer::withheld_options;
 use crate::helpers::files::{parse_file_refs, upload_url};
+use crate::helpers::format::untagged;
 use crate::models::{GithubCanGrant, HistoryEntry, HistoryOrigin, PendingQuestion};
 
 pub(super) fn compacting(node: &crate::models::AgentNode) -> Option<CompactingInfo> {
@@ -250,7 +251,7 @@ fn system_activity(id: &str, origin: HistoryOrigin, body: &str) -> TranscriptEnt
     TranscriptEntry::Activity(ActivityBlock {
         // Same block/event keys as persisted projection, including on reload.
         id: format!("activity-{id}"),
-        events: vec![note(id, label, label, body)],
+        events: vec![note(id, label, label, untagged(body))],
     })
 }
 
@@ -337,7 +338,7 @@ pub(super) fn history_entries_named(
             let detail = if entry.origin == Some(HistoryOrigin::Compaction) {
                 "Earlier context was compacted. The internal summary is not shown.".to_owned()
             } else {
-                body
+                untagged(&body).to_owned()
             };
             if !detail.is_empty() {
                 activity(&mut output, note(&id, label, label, &detail));
@@ -1029,6 +1030,26 @@ mod tests {
         assert!(
             matches!(&block.events[1].detail, ActivityDetail::Tool{name,status,..} if name=="bash" && status=="Completed")
         );
+    }
+
+    #[test]
+    fn a_notice_is_shown_without_its_tags() {
+        for tag in ["", "[runtime] ", "[SYSTEM NOTICE] "] {
+            let shown = project_row(row(
+                Some("runtime"),
+                "System",
+                Some("system"),
+                &format!("{tag}Your tools changed: [runtime] is quoted."),
+            ));
+            let TranscriptEntry::Activity(block) = shown else {
+                panic!("a notice is an activity")
+            };
+            assert!(
+                matches!(&block.events[0].detail, ActivityDetail::System { detail, .. }
+                    if detail == "Your tools changed: [runtime] is quoted."),
+                "{tag:?}"
+            );
+        }
     }
 
     #[test]

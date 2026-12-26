@@ -12,12 +12,71 @@ pub async fn thinking_exclusions(
     Ok(rows.into_iter().collect())
 }
 
+/// Excludes `digests` for good. Returns how many were not yet; the next
+/// request then differs from the last one.
 pub async fn record_thinking_drops(
     pool: &SqlitePool,
     agent_id: &str,
     digests: &BTreeSet<String>,
 ) -> Result<usize, sqlx::Error> {
-    record(pool, agent_id, digests).await
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let new = record(&mut *tx, agent_id, digests).await?;
+    if new > 0 {
+        super::prefix::clear_sent_on(&mut tx, agent_id).await?;
+    }
+    tx.commit().await?;
+    Ok(new)
+}
+
+/// Whether every reasoning item in `ids` was stored before `epoch` began.
+/// Within the same second nobody can tell, so there it was not.
+pub async fn is_older_than_epoch(
+    pool: &SqlitePool,
+    epoch: i64,
+    ids: &[String],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM agent_prefix p
+           JOIN agent_history h ON h.agent_id = p.agent_id AND h.created_at >= p.created_at
+           JOIN json_each(?) id ON instr(h.message_json, '\"' || id.value || '\"')
+         WHERE p.epoch = ?)",
+    )
+    .bind(Json(ids))
+    .bind(epoch)
+    .fetch_one(pool)
+    .await
+}
+
+/// Binds to `binding` the reasoning that `agent_id` reads, a fork's parent rows
+/// included, if it came by `protocol` before replies named their destination.
+pub async fn adopt_reasoning(
+    pool: &SqlitePool,
+    agent_id: &str,
+    protocol: &serde_json::Value,
+    binding: &str,
+) -> Result<(), sqlx::Error> {
+    // Unlike a parse in Rust, `json_set` keeps every other byte of a row.
+    sqlx::query(
+        "UPDATE agent_history SET message_json = json_set(message_json, old.marker || '.binding', ?1)
+         FROM (SELECT h.seq AS row, part.fullkey || '.Custom.data' AS marker
+           FROM agents a JOIN agent_history h ON h.agent_id IN (a.id, a.ephemeral_parent_id)
+           JOIN json_each(CASE WHEN instr(h.message_json, ?2) AND json_valid(h.message_json)
+             THEN h.message_json END, '$.content') part
+           WHERE a.id = ?3 AND (h.agent_id = a.id OR h.seq <= a.ephemeral_history_snapshot_rowid)
+             AND json_extract(h.message_json, marker || '.type') = ?2
+             AND json_type(h.message_json, marker || '.binding') IS NULL
+             AND json_extract(h.message_json, marker || '.protocol.provider') IS ?4
+             AND json_extract(h.message_json, marker || '.protocol.adapter') IS ?5) old
+         WHERE seq = old.row",
+    )
+    .bind(binding)
+    .bind(crate::reasoning::PROVENANCE)
+    .bind(agent_id)
+    .bind(protocol["provider"].as_str())
+    .bind(protocol["adapter"].as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn record<'e>(
@@ -85,6 +144,7 @@ mod tests {
     use super::*;
     use crate::{db, test_support};
     use genai::chat::ChatMessage;
+    use serde_json::{json, Value};
 
     async fn say(pool: &SqlitePool, id: &str) -> i64 {
         db::append_history_message(
@@ -191,6 +251,110 @@ mod tests {
         assert_eq!(drops(&pool, &parent.id, &["a", "b", "c"]).await, 2);
     }
 
+    async fn epoch(pool: &SqlitePool, id: &str) -> i64 {
+        use crate::prefix::{ensure, Baked, Rendered, ToolSet};
+        let render = |_| async {
+            let tools = ToolSet::new(Vec::new(), Default::default(), Default::default());
+            Ok::<_, crate::executor::ExecutorError>(Rendered {
+                system: "prompt".into(),
+                tools: tools.unwrap(),
+                baked: Baked::new(),
+            })
+        };
+        ensure(pool, id, render).await.unwrap().epoch
+    }
+
+    #[tokio::test]
+    async fn an_item_is_older_than_an_epoch_that_began_after_it() {
+        let pool = &test_support::pool().await;
+        let id = test_support::agent(pool, "removed").await.id;
+        for item in ["rs_1", "rs_12"] {
+            let item = json!({"type":"reasoning", "id":item});
+            let item = genai::chat::ContentPart::from_custom(item, None);
+            let row = ChatMessage::assistant(vec![item]);
+            db::append_history_message(pool, &id, &row, None, Some("self"))
+                .await
+                .unwrap();
+        }
+        let age = "UPDATE agent_history SET created_at = created_at - 60
+                   WHERE instr(message_json, '\"rs_1\"')";
+        sqlx::query(age).execute(pool).await.unwrap();
+        let epoch = epoch(pool, &id).await;
+        let same_second = "UPDATE agent_prefix SET created_at =
+                           (SELECT MAX(created_at) FROM agent_history)";
+        sqlx::query(same_second).execute(pool).await.unwrap();
+        for (items, older) in [
+            (&["rs_1"][..], true),
+            (&["rs_12"], false),
+            (&["rs_1", "rs_12"], false),
+        ] {
+            let items: Vec<_> = items.iter().map(|id| id.to_string()).collect();
+            let is_older = is_older_than_epoch(pool, epoch, &items).await;
+            assert_eq!(is_older.unwrap(), older, "{items:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn old_reasoning_is_adopted_in_the_rows_that_an_agent_reads() {
+        use crate::{provider_keys::ProviderName, reasoning::PROVENANCE};
+        let pool = &test_support::pool().await;
+        let protocol = |model| crate::reasoning::protocol(Some(ProviderName::OpenAI), model);
+        let (own, other) = (protocol("openai_resp::gpt-5.6"), protocol("gpt-4o"));
+        // No Rust parse keeps this float; the labels are not of the message.
+        let row = |protocol: &Value, binding: Option<Value>| {
+            let mut marker = json!({"type":PROVENANCE, "protocol":protocol});
+            if let Some(binding) = binding {
+                marker["binding"] = binding;
+            }
+            let call = json!({"fn_arguments":{"text":"\u{1}\u{e9}", "ratio":"RATIO"}});
+            let content = json!([{"ToolCall":call}, {"Custom":{"data":marker}}]);
+            let row = json!({"role":"Assistant", "content":content, "labels":{"a":"b"}});
+            row.to_string()
+                .replace("\"RATIO\"", "0.30000000000000000999")
+        };
+        let put = async |id: &str, json: &str| {
+            let seq = say(pool, id).await;
+            let sql = "UPDATE agent_history SET message_json = ? WHERE seq = ?";
+            let put = sqlx::query(sql).bind(json).bind(seq).execute(pool);
+            put.await.unwrap();
+            seq
+        };
+        let rows = async |id: &str| -> Vec<String> {
+            let sql = "SELECT message_json FROM agent_history WHERE agent_id = ? ORDER BY seq";
+            let rows = sqlx::query_scalar(sql).bind(id).fetch_all(pool);
+            rows.await.unwrap()
+        };
+        let old = row(&own, None);
+        let bound = |to: &str| row(&own, Some(json!(to)));
+
+        let parent = test_support::agent(pool, "parent").await.id;
+        let stranger = test_support::agent(pool, "stranger").await.id;
+        let seen = Some(put(&parent, &old).await);
+        let fork = db::create_ephemeral_agent(
+            pool, "fork", None, None, None, None, None, None, &parent, seen,
+        );
+        let fork = fork.await.unwrap().id;
+        put(&parent, &old).await;
+        put(&stranger, &old).await;
+        let kept = [
+            row(&other, None),
+            row(&own, Some(Value::Null)),
+            bound("elsewhere"),
+            format!("{{broken {PROVENANCE}"),
+            json!({"role":"User", "content":PROVENANCE}).to_string(),
+        ];
+        for json in kept.iter().chain([&old]) {
+            put(&fork, json).await;
+        }
+
+        adopt_reasoning(pool, &fork, &own, "here").await.unwrap();
+        assert_eq!(rows(&fork).await, [&kept[..], &[bound("here")]].concat());
+        assert_eq!(rows(&parent).await, [bound("here"), old.clone()]);
+        adopt_reasoning(pool, &parent, &own, "there").await.unwrap();
+        assert_eq!(rows(&parent).await, [bound("here"), bound("there")]);
+        assert_eq!(rows(&stranger).await, [old]);
+    }
+
     fn signed(signature: &str) -> ChatMessage {
         use crate::provider_keys::ProviderName;
         use genai::adapter::AdapterKind;
@@ -263,7 +427,7 @@ mod tests {
         let messages = db::get_history_messages(&pool, &id).await.unwrap();
         assert_eq!(
             serde_json::to_value(messages).unwrap(),
-            serde_json::json!([summary, first, last])
+            json!([summary, first, last])
         );
     }
 

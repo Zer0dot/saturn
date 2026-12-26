@@ -339,6 +339,7 @@ pub fn anthropic_needs_adaptive_shim(model: &str) -> bool {
         || model.contains("mythos")
         || model.contains("sonnet-5")
         || model.contains("opus-5")
+        || model.contains("haiku-5")
 }
 
 /// Models whose classifiers can decline (200 + `stop_reason:"refusal"`); they
@@ -474,6 +475,7 @@ mod tests {
             ("claude-opus-4-8", EFFORTS_ALL),
             ("claude-fable-5", EFFORTS_NO_OFF),
             ("claude-haiku-4-5", EFFORTS_STANDARD),
+            ("claude-haiku-5-5", EFFORTS_NO_OFF),
             ("kimi-k2.6", EFFORTS_STANDARD),
             ("openai::kimi-k3", EFFORTS_STANDARD_NO_OFF),
             ("openai_resp::gpt-5.5", EFFORTS_ALL),
@@ -515,6 +517,8 @@ mod tests {
             ("claude-fable-5", true, true),
             ("claude-mythos-5", true, true),
             ("claude-sonnet-5", true, false),
+            ("claude-haiku-5-5", true, false),
+            ("claude-haiku-4-5", false, false),
             ("claude-opus-4-5", false, false),
             ("claude-opus-4-8", false, false),
             ("kimi-k3", false, false),
@@ -540,6 +544,7 @@ mod tests {
             ("claude-opus-4-9", "high", 0),
             ("claude-opus-5-2", "high", 0),
             ("claude-opus-4-1", "high", 24_000),
+            ("claude-haiku-5-5", "high", 0),
             ("claude-haiku-4-5", "high", 24_000),
             ("claude-haiku-4-5", "medium", 8_000),
             ("claude-haiku-4-5", "low", 1_024),

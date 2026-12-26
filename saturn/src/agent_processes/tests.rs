@@ -136,6 +136,71 @@ fn note_is_absent_without_processes_and_compact_with_them() {
     assert!(note.contains("+1 more"), "{note}");
     assert!(note.contains("30 min idle"), "{note}");
     assert!(!note.contains('\n'));
+
+    use crate::prefix::notice::tests::{assert_harmless, FORGED};
+    let mut forger = p(9, false);
+    forger.command = FORGED.into();
+    assert_harmless(&format_note(&[forger], 1800).unwrap());
+}
+
+/// The next turn's note, stored as that turn stores it.
+async fn noted(pool: &SqlitePool, id: &str, shells: &[Shell]) -> Option<String> {
+    let note = changed_note(pool, id, shells, 1800).await?;
+    let row = genai::chat::ChatMessage::user(note.as_str());
+    let stored = db::append_history_message(pool, id, &row, None, Some("system"));
+    stored.await.unwrap();
+    Some(note)
+}
+
+#[tokio::test]
+async fn a_shell_handle_is_named_while_it_runs_and_once_when_it_is_lost() {
+    let pool = crate::test_support::pool().await;
+    let id = crate::test_support::agent(&pool, "a").await.id;
+    let shell = |handle: &str, running| Shell {
+        handle: handle.into(),
+        leader: None,
+        running,
+        managed: true,
+    };
+    let foreground = Shell {
+        managed: false,
+        ..shell("foreground", true)
+    };
+    assert_eq!(noted(&pool, &id, &[foreground]).await, None);
+
+    for handle in ["ended", "lost"] {
+        remember_shell(&pool, &id, handle).await;
+    }
+    let both = [shell("ended", true), shell("lost", true)];
+    let running = noted(&pool, &id, &both).await.unwrap();
+    assert!(running.ends_with("Running shell handles: ended, lost."));
+    assert!(is_note_text(&running), "{running}");
+    assert_eq!(noted(&pool, &id, &both).await, None, "no news");
+    let summary = genai::chat::ChatMessage::user("summary");
+    db::replace_history_with_summary(&pool, &id, &summary)
+        .await
+        .unwrap();
+    let restated = noted(&pool, &id, &both).await;
+    assert_eq!(restated.as_ref(), Some(&running), "after a compaction");
+
+    // It ended, but its report is still on the way.
+    let one = noted(&pool, &id, &[shell("ended", false), shell("lost", true)]).await;
+    assert!(one.unwrap().ends_with("Running shell handles: lost."));
+    let report = format!("{SHELL_REPORT}ended\n{{}}");
+    let report = db::NewMessage::new(&db::MessageSender::System, &id, &report);
+    db::create_message(&pool, report).await.unwrap();
+
+    let after_restart = noted(&pool, &id, &[]).await;
+    assert_eq!(
+        after_restart,
+        Some(format!("{NOTE_EXITED}{NOTE_LOST}lost."))
+    );
+    assert_eq!(noted(&pool, &id, &[]).await, None);
+    assert!(given_shells(&pool, &id).await.is_empty());
+
+    remember_shell(&pool, &id, "late").await;
+    reap_terminated(&pool, &id).await;
+    assert!(given_shells(&pool, &id).await.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -255,6 +320,25 @@ mod live {
         until(pool, agent, 100, |listed| !listed.is_empty())
             .await
             .expect("process never attributed");
+    }
+
+    #[tokio::test]
+    async fn a_running_shell_is_noted_by_its_handle_and_not_by_its_pid() {
+        let (pool, id) = rig().await;
+        let mut spawned = Spawned::default();
+        let leader = spawned.add(shell("sleep 300", &marker(&pool, &id).await.unwrap()));
+        wait_for(&pool, &id).await;
+        for (running, by_handle) in [(true, true), (false, false)] {
+            let session = Shell {
+                handle: "the-handle".into(),
+                leader: Some(leader),
+                running,
+                managed: true,
+            };
+            let note = changed_note(&pool, &id, &[session], 1800).await.unwrap();
+            assert_eq!(note.contains("the-handle"), by_handle, "{note}");
+            assert_eq!(note.contains(&leader.to_string()), !by_handle, "{note}");
+        }
     }
 
     #[tokio::test]

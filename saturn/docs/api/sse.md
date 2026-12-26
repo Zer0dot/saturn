@@ -37,7 +37,7 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 | `agent.stream_chunk` | `agent_id, content` | Live text preview, every 4 provider chunks or 80 bytes |
 | `agent.reasoning_chunk` | `agent_id, content` | Live reasoning preview, same batching; final reasoning arrives in history |
 | `agent.stream_end` | `agent_id` | Stream done; the full `agent.history_updated` follows |
-| `agent.history_updated` | `agent_id, entry` (`HistoryEntry`) | Authoritative row; same `seq`/`created_at` as REST. Binary content as `[File: …]` placeholders |
+| `agent.history_updated` | `agent_id, entry` (`HistoryEntry`) | Authoritative row; same `seq`/`created_at` as REST. Binary content as `[File: …]` placeholders. [Runtime notices](models.md#runtime-notices) come here too. No event says that a live fork's rows were [renumbered](http.md#history) |
 
 ### Subscriptions
 

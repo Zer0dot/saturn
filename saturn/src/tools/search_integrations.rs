@@ -14,7 +14,7 @@ pub fn tool() -> Tool {
              Surfaces HTTP integrations (single tool each), MCP integrations (multi-tool catalog \
              via stdio MCP server), schedules (recurring triggers), and webhooks (inbound POST \
              triggers). For MCP integrations, `available_tools` lists what the server exposes; \
-             attaching makes them callable as `mcp_<name>_<tool>` next turn. Scope-filtered: you \
+             attach to call them (`mcp_<name>_<tool>`) through `use_tool`. Scope-filtered: you \
              see integrations marked `shared` plus your own.",
         )
         .with_schema(json!({

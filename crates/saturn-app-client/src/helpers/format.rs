@@ -136,6 +136,18 @@ pub fn truncate_text(text: &str, max_len: usize) -> String {
     }
 }
 
+/// A runtime notice without the tags that mark it for the model.
+pub fn untagged(notice: &str) -> &str {
+    let mut text = notice.trim();
+    while let Some(rest) = ["[runtime]", "[SYSTEM NOTICE]"]
+        .iter()
+        .find_map(|tag| text.strip_prefix(tag))
+    {
+        text = rest.trim_start();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +176,18 @@ mod tests {
     #[test]
     fn last_event_label_never_is_lowercase() {
         assert_eq!(last_event_label(None), "never");
+    }
+
+    #[test]
+    fn untagged_strips_only_leading_tags() {
+        for (text, expected) in [
+            ("[runtime] Your tools changed.", "Your tools changed."),
+            ("[SYSTEM NOTICE] Renamed.", "Renamed."),
+            ("[runtime] [SYSTEM NOTICE] Renamed.", "Renamed."),
+            ("Renamed to [runtime] x", "Renamed to [runtime] x"),
+        ] {
+            assert_eq!(untagged(text), expected, "{text:?}");
+        }
     }
 
     #[test]

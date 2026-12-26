@@ -4,6 +4,7 @@
 use super::agent_fs::{with_agent_fs, OpenPolicy, Verified};
 use super::protected::validate_agent_tool_path;
 use super::{Args, ToolContext, ToolResult};
+use crate::context::ingress::archived_text;
 use crate::db;
 use genai::chat::{ContentPart, Tool};
 use serde_json::{json, Value};
@@ -73,8 +74,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
             return read_binary(ctx, &path, path_str).await
         }
-        Ok(Err(e)) => return ToolResult::Error(format!("Failed to read '{path_str}': {e}")),
-        Err(e) => return ToolResult::Error(format!("Failed to read '{path_str}': {e}")),
+        failed => {
+            let archived = archived_text(ctx.pool, ctx.agent_id, &path).await;
+            match archived.map_or_else(|| flat(failed), Ok) {
+                Ok(text) => text,
+                Err(e) => return ToolResult::Error(format!("Failed to read '{path_str}': {e}")),
+            }
+        }
     };
     let file_hash = sha256_hex(&contents);
     let abs_path = path.to_string_lossy();

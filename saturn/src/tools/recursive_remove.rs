@@ -13,6 +13,7 @@ use std::{
     io::{self, Error, ErrorKind},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub(super) fn tool() -> Tool {
@@ -29,11 +30,21 @@ fn ruleset() -> Result<landlock::RulesetCreated, landlock::RulesetError> {
         .create()
 }
 
+/// Whether `probe` ever passed. A failure may be brief, so it is not kept.
+fn ever_passed(once: &AtomicBool, probe: impl FnOnce() -> bool) -> bool {
+    let ok = once.load(Ordering::Relaxed) || probe();
+    if ok {
+        once.store(true, Ordering::Relaxed);
+    }
+    ok
+}
+
 pub(super) fn available() -> bool {
+    static SUPPORTED: AtomicBool = AtomicBool::new(false);
+    let probe = || ruleset().is_ok() && base(Path::new("/")).is_ok();
     // SAFETY: geteuid always succeeds and does not modify credentials.
     (super::agent_ns::managed_config().is_some() || unsafe { libc::geteuid() } != 0)
-        && ruleset().is_ok()
-        && base(Path::new("/")).is_ok()
+        && ever_passed(&SUPPORTED, probe)
 }
 
 fn target(args: &Value) -> Option<PathBuf> {
@@ -297,6 +308,14 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_successful_probe_is_remembered() {
+        let once = AtomicBool::new(false);
+        let answers = [false, false, true, false].map(|now| ever_passed(&once, || now));
+        assert_eq!(answers, [false, false, true, true]);
+    }
+
     proptest::proptest! {
         #[test]
         fn private_cleanup_never_accepts_parent_components(a in ".{0,25}", b in ".{0,25}") {

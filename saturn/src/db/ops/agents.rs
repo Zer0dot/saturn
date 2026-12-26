@@ -7,8 +7,10 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use tracing::warn;
 
+use super::history::{insert_notice, sent_rows, settled_rows, HistoryRevisionRow};
 use super::users::SYSTEM_USER_ID;
 use super::{new_id, now};
+use crate::prefix::{notice::tag, NoticeKind};
 
 pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     let status = AgentStatus::from_str(&r.status).unwrap_or_else(|_| {
@@ -445,75 +447,55 @@ pub async fn materialize_persistent_fork(
     Ok(agent)
 }
 
-type HistoryRow = (String, Option<String>, Option<String>, i64, Option<String>);
-
-/// Settled rows of `src` up to rowid `bound` (all when `None`). A trailing
-/// non-self prompt belongs to an in-flight message the copy never receives.
-async fn settled_history_rows(
+/// Continues the epoch of `from` in its copy `to`, so that the prompt sent
+/// stays as it is, unless an edit of its instructions has ended it. Returns
+/// what that prompt does not say of `to`'s instructions, for a notice.
+pub(super) async fn continue_prefix(
     conn: &mut sqlx::SqliteConnection,
-    src: &str,
-    bound: Option<i64>,
-) -> Result<Vec<HistoryRow>, sqlx::Error> {
-    let mut rows: Vec<HistoryRow> = sqlx::query_as(
-        "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
-         WHERE agent_id = ? AND (? IS NULL OR rowid <= ?) ORDER BY rowid ASC",
-    )
-    .bind(src)
-    .bind(bound)
-    .bind(bound)
-    .fetch_all(&mut *conn)
-    .await?;
-    while let Some((_, _, label, _, _)) = rows.last() {
-        match label.as_deref() {
-            Some("self") | Some("system") => break,
-            _ => {
-                rows.pop();
-            }
-        }
+    from: &str,
+    to: &str,
+) -> Result<String, sqlx::Error> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT instructions_digest FROM agent_prefix WHERE agent_id = ?")
+            .bind(from)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let sent = super::prefix_instructions(&mut *conn, from).await?;
+    if stored != Some(sent.digest()) || !super::copy_prefix_on(conn, from, to).await? {
+        return Ok(String::new());
     }
-    Ok(rows)
+    let own = super::prefix_instructions(&mut *conn, to).await?;
+    if own == sent {
+        return Ok(String::new());
+    }
+    sqlx::query("UPDATE agent_prefix SET instructions_digest = ? WHERE agent_id = ?")
+        .bind(own.digest())
+        .bind(to)
+        .execute(conn)
+        .await?;
+    let own = match own.agent.as_str() {
+        "" => "none",
+        own => own,
+    };
+    Ok(format!(
+        "\n\nThe user's instructions for you, in place of those in your prompt that are not \
+         canvas-wide: {own}"
+    ))
 }
 
-/// Writes `rows` then a final runtime `system` row holding `notice` (last by
-/// rowid, the order history is read in) into `new_agent_id`.
+/// Appends `rows` as they are, then `notice`, to the new agent's history.
 async fn copy_history_rows(
     conn: &mut sqlx::SqliteConnection,
     new_agent_id: &str,
-    rows: Vec<HistoryRow>,
+    rows: Vec<HistoryRevisionRow>,
     notice: String,
-    ts: i64,
 ) -> Result<(), sqlx::Error> {
-    let notice = ChatMessage {
-        role: ChatRole::System,
-        content: MessageContent::from_text(notice),
-        options: None,
-    };
-    let notice_json = serde_json::to_string(&notice)
-        .map_err(|e| sqlx::Error::Protocol(format!("notice serialization failed: {e}")))?;
-    let notice_row = (
-        notice_json,
-        None,
-        Some("system".to_string()),
-        ts,
-        Some("runtime".to_string()),
-    );
-    for (json, message_id, from_label, created_at, origin) in
-        rows.into_iter().chain(std::iter::once(notice_row))
-    {
-        sqlx::query(
-            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at, origin)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(new_id())
-        .bind(new_agent_id)
-        .bind(&json)
-        .bind(&message_id)
-        .bind(&from_label)
-        .bind(created_at)
-        .bind(origin)
-        .execute(&mut *conn)
-        .await?;
+    for row in rows {
+        row.copied().store(conn, new_agent_id).await?;
     }
+    let notice = ChatMessage::system(notice);
+    let tag = tag(NoticeKind::Identity.as_str(), &serde_json::Value::Null);
+    insert_notice(conn, &new_id(), new_agent_id, &notice, Some(&tag)).await?;
     Ok(())
 }
 
@@ -613,51 +595,49 @@ pub(super) async fn materialize_fork_on(
     .execute(&mut *conn)
     .await?;
 
-    let mut rows = match (source_id, fork.ephemeral_history_snapshot_rowid) {
-        (Some(src), Some(snap)) => {
-            // Parent compaction defers scanning terminated forks until promotion.
-            if fork.status == AgentStatus::Terminated {
-                let summary_seq: Option<i64> = sqlx::query_scalar(
-                    "SELECT MAX(seq) FROM agent_history WHERE agent_id = ? AND seq <= ? AND origin = 'compaction'",
-                ).bind(src).bind(snap).fetch_one(&mut *conn).await?;
-                if let Some(seq) = summary_seq {
-                    let excluded =
-                        super::thinking_exclusions::before_summary(conn, &fork.id, seq).await?;
-                    super::thinking_exclusions::record(&mut *conn, &new_agent_id, &excluded)
-                        .await?;
-                }
-            }
-            settled_history_rows(&mut *conn, src, Some(snap)).await?
+    // What its parent cut off after it ended: only a promotion scans for that.
+    if let (AgentStatus::Terminated, Some(src), Some(snap)) = (
+        &fork.status,
+        source_id,
+        fork.ephemeral_history_snapshot_rowid,
+    ) {
+        let cut: Option<i64> = sqlx::query_scalar(
+            "SELECT CASE
+               WHEN EXISTS (SELECT 1 FROM agent_prefix WHERE agent_id = ? AND reason = 'cut') THEN ?
+               ELSE (SELECT MAX(seq) FROM agent_history
+                     WHERE agent_id = ? AND seq <= ? AND origin = 'compaction') END",
+        )
+        .bind(&fork.id)
+        .bind(i64::MAX)
+        .bind(src)
+        .bind(snap)
+        .fetch_one(&mut *conn)
+        .await?;
+        if let Some(cut) = cut {
+            let excluded = super::thinking_exclusions::before_summary(conn, &fork.id, cut).await?;
+            super::thinking_exclusions::record(&mut *conn, &new_agent_id, &excluded).await?;
         }
-        _ => Vec::new(),
-    };
+    }
 
-    // The fork's own rows minus its "you will terminate" notice — the one
-    // row promotion falsifies. Other `system` rows stay: a mid-turn compaction
-    // collapses the whole turn into one system summary row.
-    let own_rows: Vec<HistoryRow> = sqlx::query_as(
-        "SELECT message_json, message_id, from_label, created_at, origin FROM agent_history
-         WHERE agent_id = ? ORDER BY rowid ASC",
-    )
-    .bind(&fork.id)
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.extend(
-        own_rows
-            .into_iter()
-            .filter(|(json, _, _, _, _)| !is_fork_notice(json))
-            .map(|(json, message_id, from_label, created_at, origin)| {
-                let runtime_seed = message_id.is_none() && from_label.as_deref() == Some("system");
-                let json = strip_one_turn_sentence(&json, runtime_seed).unwrap_or(json);
-                (json, message_id, from_label, created_at, origin)
-            }),
-    );
-    let notice =
-        crate::fork_guidance::continuation_notice(source.as_ref().map(|s| s.title.as_str()));
+    let mut rows = sent_rows(conn, &fork.id).await?;
+    if !super::has_prefix(&mut *conn, &fork.id).await? {
+        // No later request extends one with these rows.
+        rows.retain(|row| !is_fork_notice(&row.message_json));
+        for row in &mut rows {
+            let label = row.from_label.as_deref();
+            let runtime_seed = row.message_id.is_none() && label == Some("system");
+            if let Some(cut) = strip_one_turn_sentence(&row.message_json, runtime_seed) {
+                row.message_json = cut;
+            }
+        }
+    }
+    let source_title = source.as_ref().map(|source| source.title.as_str());
+    let mut notice = crate::fork_guidance::continuation_notice(source_title, new_title);
+    notice.push_str(&continue_prefix(conn, &fork.id, &new_agent_id).await?);
     if !rows.is_empty() {
         super::thinking_exclusions::inherit(conn, &fork.id, &new_agent_id).await?;
     }
-    copy_history_rows(&mut *conn, &new_agent_id, rows, notice, ts).await?;
+    copy_history_rows(conn, &new_agent_id, rows, notice).await?;
 
     if same_level {
         copy_tool_attachments(&mut *conn, &cfg.id, &new_agent_id, ts).await?;
@@ -720,12 +700,13 @@ pub async fn duplicate_persistent_agent(
     .execute(&mut *tx)
     .await?;
 
-    let rows = settled_history_rows(&mut tx, &source.id, up_to_seq).await?;
-    let notice = crate::fork_guidance::duplicate_notice(&source.title);
+    let rows = settled_rows(&mut tx, &source.id, up_to_seq.unwrap_or(i64::MAX)).await?;
+    let mut notice = crate::fork_guidance::duplicate_notice(&source.title, new_title);
+    notice.push_str(&continue_prefix(&mut tx, &source.id, &new_agent_id).await?);
     if !rows.is_empty() {
         super::thinking_exclusions::inherit(&mut tx, &source.id, &new_agent_id).await?;
     }
-    copy_history_rows(&mut tx, &new_agent_id, rows, notice, ts).await?;
+    copy_history_rows(&mut tx, &new_agent_id, rows, notice).await?;
     copy_tool_attachments(&mut tx, &source.id, &new_agent_id, ts).await?;
 
     let agent = get_agent(&mut *tx, &new_agent_id)
@@ -1338,6 +1319,20 @@ pub async fn update_agent_with_model_tier(
         ).bind(id).fetch_one(&mut *tx).await?;
         if persistent && !agent_name_available_on(&mut tx, title, Some(id)).await? {
             return Err(name_collision());
+        }
+    }
+    if let Some(edited) = fields.system_prompt.as_deref() {
+        let bound_to_parent: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND COALESCE(system_prompt, '') != ?
+             AND ephemeral_history_snapshot_rowid IS NOT NULL)",
+        )
+        .bind(id)
+        .bind(edited)
+        .fetch_one(&mut *tx)
+        .await?;
+        // While a fork inherits rows, its parent's instructions bind it.
+        if bound_to_parent {
+            super::history::own_inherited_rows(&mut tx, id, None).await?;
         }
     }
     let mut query = sqlx::QueryBuilder::new("UPDATE agents SET ");

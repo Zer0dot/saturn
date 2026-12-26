@@ -142,3 +142,11 @@ fn bounds_json_structure_parts_and_escaped_output() {
         matches!(transcript(&escaped), Err(BackupError::TooLarge { cap }) if cap == MAX_HISTORY_JSON_BYTES as u64)
     );
 }
+
+#[test]
+fn a_text_that_the_model_got_an_excerpt_of_is_imported_whole() {
+    let row =
+        json!({"role":"Assistant", "content":[{"Text":"excerpt"}], "shown":[{"Text":"whole"}]});
+    let imported = json!({"role":"Assistant", "content":[{"Text":"whole"}]});
+    assert_eq!(transcript(&row).unwrap(), imported.to_string());
+}

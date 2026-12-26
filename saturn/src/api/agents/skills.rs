@@ -2,18 +2,19 @@
 //!
 //! Attach/detach here writes `attached_by = 'user'`; those rows are the only
 //! ones agents and scouts cannot detach. Changes surface to the agent as a
-//! system history row now and in its SKILLS prompt section at next compaction.
+//! notice now and in its SKILLS prompt section at next compaction.
 
-use super::{append_notice, AppState};
+use super::{post_notice, AppState};
 use crate::api::skills::enforce_enabled;
 use crate::api::{ensure_agent_exists, require_live_persistent_agent, ApiError};
 use crate::db;
 use crate::events::{self, SystemEvent};
+use crate::prefix::notice::{quoted, quoted_name};
+use crate::prefix::NoticeKind;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use genai::chat::ChatMessage;
 
 pub(super) async fn list_agent_skills(
     State(state): State<AppState>,
@@ -64,9 +65,10 @@ pub(super) async fn attach_agent_skill(
     let note = format!(
         "The user attached the skill `{}` to your loadout — {}. It shows in your SKILLS section \
          after your next compaction; `use_skill` works now.",
-        name, skill.description
+        quoted_name(&name),
+        quoted(&skill.description, 1024)
     );
-    append_notice(&state, &id, ChatMessage::system(note)).await;
+    post_notice(&state, &id, NoticeKind::Skill, &note).await;
 
     let body = serde_json::json!({ "status": "attached", "skill": name });
     Ok((StatusCode::CREATED, Json(body)).into_response())
@@ -94,9 +96,9 @@ pub(super) async fn detach_agent_skill(
     let note = format!(
         "The user removed the skill `{}` from your loadout. It stays in the canvas catalog \
          (`browse_skills`) and remains invocable by name.",
-        name
+        quoted_name(&name)
     );
-    append_notice(&state, &id, ChatMessage::system(note)).await;
+    post_notice(&state, &id, NoticeKind::Skill, &note).await;
 
     let body = serde_json::json!({ "status": "detached", "skill": name });
     Ok(Json(body).into_response())

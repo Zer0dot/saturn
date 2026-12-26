@@ -1,38 +1,54 @@
 mod replay;
 
-use crate::config::ContextConfig;
+use crate::config::{ContextConfig, MediaInputs};
+use crate::context::ingress::{self, Archive, StoredRow};
+use crate::db;
+use crate::dispatcher::resolve_agent_model_binding;
 use crate::events::{self, SystemEvent};
+use crate::media_capabilities::MediaTarget;
+use crate::reasoning::{is_provenance, native_thinking_digests};
 use genai::chat::{
-    ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ReasoningEffort, ToolCall,
+    BinarySource, ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ReasoningEffort,
+    StopReason, ToolCall,
 };
 use std::collections::HashMap;
+use std::path::Path;
 
-use super::message_builder::build_assistant_message_with_tools_and_reasoning;
+use super::message_builder::{
+    build_assistant_message_with_tools_and_reasoning, normalize_replayed_binaries_for_provider,
+    row_of_media,
+};
+use super::turn_log::Row;
 use super::ExecutorContext;
 use crate::interrupt::InterruptCause;
-pub(super) use replay::{coalesce_consecutive_user_messages, replay_message};
-use replay::{
-    normalize_replayed_reasoning, normalize_tool_rounds, sanitize_tool_call_ids_for_provider,
-};
+use crate::prefix::{media::Blobs, NoticeKind};
+pub(crate) use replay::replay_message;
+use replay::{merge_user_runs, normalize_tool_rounds, sanitize_call_ids};
 
 /// Anthropic's server-side fallback target; it has no refusal classifier.
 const ANTHROPIC_REFUSAL_FALLBACK_MODEL: &str = "claude-opus-4-8";
 
 /// A classifier decline (HTTP 200, `stop_reason:"refusal"`, empty content).
 /// Must halt the agent, not fall through to the empty-completion path.
-pub(crate) fn is_refusal_stop(reason: Option<&genai::chat::StopReason>) -> bool {
+pub(crate) fn is_refusal_stop(reason: Option<&StopReason>) -> bool {
     reason.is_some_and(|r| r.raw() == "refusal")
 }
 
 /// True when the provider stopped generating at its output-token ceiling.
-pub(super) fn is_truncated_stop(reason: Option<&genai::chat::StopReason>) -> bool {
-    matches!(reason, Some(genai::chat::StopReason::MaxTokens(_)))
+pub(super) fn is_truncated_stop(reason: Option<&StopReason>) -> bool {
+    matches!(reason, Some(StopReason::MaxTokens(_)))
 }
 
 /// Appended after a turn the provider cut short so the next turn continues.
 pub(super) const TRUNCATED_TURN_NOTICE: &str =
     "[Your previous reply hit the model's output-token limit and was cut off \
      mid-answer. Continue from where it stopped; keep replies shorter.]";
+
+/// Appended after a reply a content filter stopped. The turn ends with it, so
+/// it must not ask the model to go on.
+pub(super) const FILTERED_TURN_NOTICE: &str =
+    "[Your previous reply was stopped by the provider's content filter and ends mid-answer. \
+     Do not resume it unless you are asked to.]";
 
 /// User role keeps it out of the model's voice and the cached system prompt.
 pub(crate) fn truncation_notice() -> ChatMessage {
@@ -43,11 +59,12 @@ pub(crate) fn truncation_notice() -> ChatMessage {
     }
 }
 
-/// Whether `msg` is the truncation notice, which must never stand in for the
-/// user's latest request.
+/// Whether `msg` says that a reply was cut off, which must never stand in for
+/// the user's latest request.
 pub(crate) fn is_truncation_notice(msg: &ChatMessage) -> bool {
     msg.role == genai::chat::ChatRole::User
-        && matches!(msg.content.parts().as_slice(), [ContentPart::Text(text)] if text == TRUNCATED_TURN_NOTICE)
+        && matches!(msg.content.parts().as_slice(), [ContentPart::Text(text)]
+            if text == TRUNCATED_TURN_NOTICE || text == FILTERED_TURN_NOTICE)
 }
 
 /// Tool result for a call whose arguments the output limit cut off.
@@ -59,22 +76,43 @@ pub(super) const INCOMPLETE_TOOL_ERROR: &str =
     "This call did not run: its arguments were cut off or are not a valid JSON object. \
      Resend the whole call.";
 
+/// Gives a call in `reply` an id of its own where a gateway sent none or one
+/// that another call has: only an id tells which result is whose.
+pub(super) fn distinguish_calls(reply: &mut ChatMessage) {
+    let mut taken = std::collections::HashSet::new();
+    for part in reply.content.iter_mut() {
+        if let ContentPart::ToolCall(call) = part {
+            if call.call_id.is_empty() || !taken.insert(call.call_id.clone()) {
+                call.call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+            }
+        }
+    }
+}
+
 /// Makes every call's arguments an object, in both the message and `calls`;
 /// returns the original arguments of the stubbed calls, which must not run, by
-/// call id. Empty arguments mean none were needed only if the reply `finished`.
+/// call id. Empty arguments mean none were needed only if the reply finished.
 /// Raw-string arguments replay as a string `input`, which providers reject.
 pub(super) fn stub_cut_off_tool_calls(
     msg: &mut ChatMessage,
     calls: &mut [ToolCall],
-    finished: bool,
+    stop_reason: Option<&StopReason>,
 ) -> HashMap<String, serde_json::Value> {
+    // Unknown or missing reasons include provider-side interruptions.
+    let finished = matches!(
+        stop_reason,
+        Some(StopReason::Completed(_) | StopReason::ToolCall(_))
+    );
+    let last = if finished { None } else { void_cut_call(msg) };
     let in_message = msg.content.iter_mut().filter_map(|part| match part {
         ContentPart::ToolCall(call) => Some(call),
         _ => None,
     });
     let mut cut_off = HashMap::new();
     for call in in_message.chain(calls.iter_mut()) {
-        if call.fn_arguments.is_object() {
+        if last.as_ref() == Some(&call.call_id) {
+            call.fn_arguments = serde_json::Value::Null;
+        } else if call.fn_arguments.is_object() {
             continue;
         }
         let raw = std::mem::replace(&mut call.fn_arguments, serde_json::json!({}));
@@ -86,6 +124,26 @@ pub(super) fn stub_cut_off_tool_calls(
         }
     }
     cut_off
+}
+
+/// The id of the call that the cut reply `msg` ended in, if that is unfinished:
+/// its arguments may read as whole, so they leave its item. Items come one by
+/// one, so those of all other calls are.
+fn void_cut_call(msg: &mut ChatMessage) -> Option<String> {
+    let is_added = |part: &&mut ContentPart| {
+        matches!(part, ContentPart::ReasoningContent(_)) || is_provenance(part)
+    };
+    let mut parts = msg.content.iter_mut().rev().skip_while(is_added);
+    let (ContentPart::ToolCall(call), ContentPart::Custom(header)) = (parts.next()?, parts.next()?)
+    else {
+        return None;
+    };
+    let item = header.data.get_mut("item")?.as_object_mut()?;
+    if item.get("status")? != "incomplete" {
+        return None;
+    }
+    item.shift_remove("arguments");
+    Some(call.call_id.clone())
 }
 
 /// Provider-shaped ChatOptions without an output reservation (see
@@ -203,14 +261,22 @@ fn anthropic_effort_keyword(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// `rows` as they are sent, the first being the standing prompt: one message
+/// for each row the destination takes, in order, user runs merged only for a
+/// wire that may reject them.
 pub(crate) fn prepare_request_messages(
-    messages: Vec<ChatMessage>,
+    rows: Vec<ChatMessage>,
     provider: Option<crate::provider_keys::ProviderName>,
     model: &str,
 ) -> Vec<ChatMessage> {
-    let mut messages =
-        ensure_trailing_user(normalize_replayed_reasoning(messages, provider, model));
-    coalesce_consecutive_user_messages(&mut messages);
+    let sent = rows.into_iter().enumerate().filter_map(|(index, row)| {
+        if index == 0 && row.role == ChatRole::System {
+            return Some(row);
+        }
+        replay_message(row, provider, model)
+    });
+    let mut messages = sent.collect();
+    merge_user_runs(&mut messages, model);
     super::prompt_cache::with_cache_breakpoints(messages)
 }
 
@@ -442,23 +508,27 @@ pub fn output_reservation(
     }
 }
 
+/// What came of the old rows of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Conversion {
+    Unneeded,
+    Stored,
+    /// Something else changed a row first, or a turn of the agent began.
+    Raced,
+}
+
 impl ExecutorContext {
-    pub(super) fn archive(&self) -> crate::context::ingress::Archive<'_> {
+    pub(super) fn archive(&self) -> Archive<'_> {
         match self.workspace_dir.as_deref() {
-            Some(root) => crate::context::ingress::Archive::Workspace(root),
-            None => crate::context::ingress::Archive::Uploads(&self.uploads_dir),
+            Some(root) => Archive::Workspace(root),
+            None => Archive::Uploads(&self.uploads_dir),
         }
     }
 
-    /// Reserve room for a synthetic continue turn before compaction.
+    /// Leaves room for a continue notice after a compaction.
     pub(super) fn input_budget(&self) -> usize {
-        self.round_budgets().1
-    }
-
-    /// `(provider_input_budget, input_budget)` from one options build.
-    pub(super) fn round_budgets(&self) -> (usize, usize) {
-        let provider = self.provider_input_budget();
-        (provider, provider.saturating_sub(*REQUEST_FRAMING_TOKENS))
+        self.provider_input_budget()
+            .saturating_sub(*REQUEST_FRAMING_TOKENS)
     }
 
     /// The window minus the turn's output reservation, in counted tokens.
@@ -486,7 +556,162 @@ impl ExecutorContext {
             .counted(self.context_config.compact_tail_tokens)
     }
 
-    /// Referenced, provider-normalized copy of `messages`.
+    /// `history` and, if it is due for a compaction, its tokens. A compaction
+    /// keeps the media that no reply followed, so only a request counts that.
+    pub(super) async fn due_for_compaction(
+        &self,
+        agent_id: &str,
+        history: Vec<ChatMessage>,
+        retry: &mut super::llm_retry::RetryState,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
+    ) -> Result<(Vec<ChatMessage>, Option<usize>), super::ExecutorError> {
+        let answered = &history[..ingress::last_reply(&history)];
+        let blobs = self.read_media(agent_id, answered, retry, interrupt_rx);
+        let media = blobs.await?.weigh(answered).tokens;
+        let media = self.token_ratio.counted(media);
+        let floor = self.compaction_trigger(self.input_budget());
+        let floor = floor.saturating_sub(media);
+        let (history, text) = crate::context::count_history_tokens_reaching(history, floor).await;
+        Ok((history, text.map(|text| text + media)))
+    }
+
+    pub(super) async fn read_media(
+        &self,
+        agent_id: &str,
+        rows: &[ChatMessage],
+        retry: &mut super::llm_retry::RetryState,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
+    ) -> Result<Blobs, super::ExecutorError> {
+        let named = Blobs::default().unread(rows);
+        if named.is_empty() {
+            return Ok(Blobs::default());
+        }
+        let read = || Blobs::read(&self.pool, &named);
+        self.retry_read(agent_id, retry, interrupt_rx, read).await
+    }
+
+    /// Converts what old versions stored in the history of `agent_id`, if one of
+    /// its `messages` may need that. Returns whether its history changed.
+    pub(super) async fn settle_rows(
+        &self,
+        agent_id: &str,
+        messages: &[ChatMessage],
+    ) -> Result<bool, crate::context::CompactionError> {
+        let unsettled =
+            |it: &ChatMessage| ingress::embeds_files(it) || ingress::is_oversized(it, usize::MAX);
+        if !messages.iter().any(unsettled) {
+            return Ok(false);
+        }
+        let mut rows = StoredRow::all(&self.pool, agent_id).await?;
+        let own = |rows: &[(StoredRow, _)]| rows.partition_point(|(it, _)| it.agent_id != agent_id);
+        let inherited = &rows[..own(&rows)];
+        let taken = !inherited.is_empty() && self.settle_inherited(agent_id, inherited).await?;
+        if taken {
+            rows = StoredRow::all(&self.pool, agent_id).await?;
+        }
+        let rows = &rows[own(&rows)..];
+        let inputs = MediaInputs::load(&self.pool, &self.config).await?;
+        let target = inputs.target(&self.overrides(), self.model.as_str());
+        let converted = self.convert(rows, self.archive(), target, false).await?;
+        // A row that something else has changed is read again, too.
+        Ok(taken || converted != Conversion::Unneeded)
+    }
+
+    /// Converts the rows that `fork` inherits as their agent would, for both.
+    /// While that one runs, or if it has nowhere to save an original, the fork
+    /// takes copies to convert instead. Returns whether it reads others now.
+    async fn settle_inherited(
+        &self,
+        fork: &str,
+        rows: &[(StoredRow, ChatMessage)],
+    ) -> Result<bool, crate::context::CompactionError> {
+        let parent_id = &rows[0].0.agent_id;
+        match self.convert_idle(parent_id, rows).await {
+            Ok(Conversion::Unneeded) => return Ok(false),
+            Ok(Conversion::Stored) => return Ok(true),
+            Ok(Conversion::Raced) => {}
+            Err(error) => tracing::warn!(parent_id, %error, "Old rows not converted for a fork"),
+        }
+        db::keep_inherited_rows(&self.pool, fork).await?;
+        Ok(true)
+    }
+
+    /// Converts `rows` of another agent for its own model and into its own
+    /// archive, while no turn of it runs.
+    pub(super) async fn convert_idle(
+        &self,
+        agent_id: &str,
+        rows: &[(StoredRow, ChatMessage)],
+    ) -> Result<Conversion, crate::context::CompactionError> {
+        let model = match db::get_agent(&self.pool, agent_id).await? {
+            Some(agent) => resolve_agent_model_binding(
+                agent.model.as_deref(),
+                agent.model_tier.as_deref(),
+                &self.config,
+                &self.resolved_tiers,
+            ),
+            None => self.model.to_string(),
+        };
+        let inputs = MediaInputs::load(&self.pool, &self.config).await?;
+        let root = Path::new(&self.workspace_config.root);
+        let workspace = root.join("agents").join(agent_id);
+        let archive = match self.workspace_config.enabled {
+            true => Archive::Workspace(&workspace),
+            false => Archive::Uploads(&self.uploads_dir),
+        };
+        let target = inputs.target(&self.overrides(), &model);
+        self.convert(rows, archive, target, true).await
+    }
+
+    /// Stores the `rows` of one agent that need another form in it; if `idle`,
+    /// only while no turn of that agent runs.
+    async fn convert(
+        &self,
+        rows: &[(StoredRow, ChatMessage)],
+        archive: Archive<'_>,
+        target: MediaTarget<'_>,
+        idle: bool,
+    ) -> Result<Conversion, crate::context::CompactionError> {
+        let new = ingress::last_reply(&rows.iter().map(|(_, it)| it).collect::<Vec<_>>());
+        let mut changed = Vec::new();
+        for (at, (row, stored)) in rows.iter().enumerate() {
+            let mut message = stored.clone();
+            row.reference_files(&mut message, archive)?;
+            settle_media(&mut message, target, &self.uploads_dir, archive)?;
+            if row.unsent {
+                row.bound(&mut message, archive)?;
+            }
+            if ingress::json(&message) != ingress::json(stored) {
+                changed.push((at, message));
+            }
+        }
+        let Some((first, _)) = changed.first() else {
+            return Ok(Conversion::Unneeded);
+        };
+        if *first < new {
+            // Thinking after a row that was sent in another form is bound to that.
+            let first = &rows[*first].0;
+            for id in db::history_readers(&self.pool, &first.agent_id, first.seq).await? {
+                let rows = StoredRow::all(&self.pool, &id).await?;
+                let after = rows.iter().filter(|(row, _)| row.seq > first.seq);
+                let bound = after.flat_map(|(_, message)| native_thinking_digests(message));
+                db::record_thinking_drops(&self.pool, &id, &bound.collect()).await?;
+            }
+        }
+        let limit = self.config.uploads.max_file_size_bytes;
+        for (at, mut message) in changed {
+            let row = &rows[at].0;
+            let blobs = crate::prefix::media::detach(&mut message);
+            let (json, label) = row.rewritten(&message, &self.uploads_dir, limit)?;
+            let replaced = row.replace(&self.pool, &json, label.as_deref(), &blobs, idle);
+            if !replaced.await? {
+                return Ok(Conversion::Raced);
+            }
+        }
+        Ok(Conversion::Stored)
+    }
+
+    /// Provider-normalized copy of `messages`.
     pub(super) async fn provider_history(
         &self,
         agent_id: &str,
@@ -494,21 +719,11 @@ impl ExecutorContext {
         retry: &mut super::llm_retry::RetryState,
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
     ) -> Result<Vec<ChatMessage>, super::ExecutorError> {
-        let mut history = crate::context::reference_history_with_retry(
-            &self.pool,
-            &self.events,
-            agent_id,
-            messages,
-            Some(self.archive()),
-            retry,
-            interrupt_rx,
-            super::llm_retry::RetryScope::Turn,
-        )
-        .await?;
+        let mut history = messages.to_vec();
         if history.iter().any(crate::reasoning::has_private_state) {
             let exclusions = self
                 .retry_read(agent_id, retry, interrupt_rx, || {
-                    crate::db::thinking_exclusions(&self.pool, agent_id)
+                    db::thinking_exclusions(&self.pool, agent_id)
                 })
                 .await?;
             crate::reasoning::exclude_thinking(&mut history, &exclusions);
@@ -522,9 +737,8 @@ impl ExecutorContext {
         Ok(history)
     }
 
-    /// Loads, prepares and bounds history; true when it was projected. A
-    /// `snapshot` read fails on a missing agent: recovery after an unusable
-    /// summary must never substitute the stale pre-summary vector.
+    /// Loads and prepares history; `true` when its text is over the byte bound,
+    /// so that it must be compacted. A `snapshot` read fails on a missing agent.
     pub(super) async fn load_provider_history(
         &self,
         agent_id: &str,
@@ -532,30 +746,43 @@ impl ExecutorContext {
         retry: &mut super::llm_retry::RetryState,
         interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
     ) -> Result<(Vec<ChatMessage>, bool), super::ExecutorError> {
-        let history = if snapshot {
-            self.retry_read(agent_id, retry, interrupt_rx, || {
-                crate::db::get_history_snapshot(&self.pool, agent_id)
-            })
-            .await?
-            .ok_or(super::ExecutorError::Compaction(
-                crate::context::CompactionError::AgentMissing,
-            ))?
-            .messages
-        } else {
-            self.retry_read(agent_id, retry, interrupt_rx, || {
-                crate::db::get_history_messages(&self.pool, agent_id)
-            })
-            .await?
-        };
         let mut history = self
+            .stored_history(agent_id, snapshot, retry, interrupt_rx)
+            .await?;
+        loop {
+            let settle = || self.settle_rows(agent_id, &history);
+            let settled = self.retry_read(agent_id, retry, interrupt_rx, settle);
+            if !settled.await? {
+                break;
+            }
+            history = self
+                .stored_history(agent_id, snapshot, retry, interrupt_rx)
+                .await?;
+        }
+        let none = &ingress::RequestTools::NONE;
+        let over = ingress::check_request_bytes(&history, none, self.input_budget()).is_err();
+        let history = self
             .provider_history(agent_id, &history, retry, interrupt_rx)
             .await?;
-        let projected = crate::context::ingress::bound_messages(
-            &mut history,
-            self.input_budget(),
-            Some(self.archive()),
-        )?;
-        Ok((history, projected))
+        Ok((history, over))
+    }
+
+    async fn stored_history(
+        &self,
+        agent_id: &str,
+        snapshot: bool,
+        retry: &mut super::llm_retry::RetryState,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<InterruptCause>>,
+    ) -> Result<Vec<ChatMessage>, super::ExecutorError> {
+        if !snapshot {
+            let read = || db::get_history_messages(&self.pool, agent_id);
+            return self.retry_read(agent_id, retry, interrupt_rx, read).await;
+        }
+        let read = || db::get_history_snapshot(&self.pool, agent_id);
+        let snapshot = self.retry_read(agent_id, retry, interrupt_rx, read).await?;
+        Ok(snapshot
+            .ok_or(crate::context::CompactionError::AgentMissing)?
+            .messages)
     }
 
     /// Where a request sent now would go, and as whom.
@@ -632,14 +859,29 @@ impl ExecutorContext {
         token_count: usize,
         interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
     ) -> Result<Vec<ChatMessage>, crate::context::CompactionError> {
-        self.compact_with_retry(
+        let (_sender, mut fallback_rx) = tokio::sync::watch::channel(None);
+        let interrupt_rx = interrupt_rx.unwrap_or(&mut fallback_rx);
+        let mut retry = super::llm_retry::RetryState::default();
+        super::llm_retry::retry_operation(
+            &self.pool,
+            &self.events,
             agent_id,
-            token_count,
+            &mut retry,
             interrupt_rx,
-            &mut super::llm_retry::RetryState::default(),
+            super::llm_retry::RetryScope::Compaction,
+            || async {
+                loop {
+                    let rows = db::get_history_messages(&self.pool, agent_id).await?;
+                    if !self.settle_rows(agent_id, &rows).await? {
+                        break Ok::<_, crate::context::CompactionError>(());
+                    }
+                }
+            },
         )
-        .await
-        .map(|(history, _)| history)
+        .await?;
+        self.compact_with_retry(agent_id, token_count, Some(interrupt_rx), &mut retry)
+            .await
+            .map(|(history, _)| history)
     }
 
     pub(super) async fn compact_with_retry(
@@ -649,8 +891,32 @@ impl ExecutorContext {
         interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
         retry: &mut super::llm_retry::RetryState,
     ) -> Result<(Vec<ChatMessage>, usize), crate::context::CompactionError> {
+        self.compact_or_cut(agent_id, token_count, None, interrupt_rx, retry)
+            .await
+    }
+
+    /// Compacts the history, or replaces it all by the record that `cut` asks
+    /// for.
+    pub(super) async fn compact_or_cut(
+        &self,
+        agent_id: &str,
+        token_count: usize,
+        cut: Option<crate::context::Cut<'_>>,
+        interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
+        retry: &mut super::llm_retry::RetryState,
+    ) -> Result<(Vec<ChatMessage>, usize), crate::context::CompactionError> {
         let (_sender, mut fallback_rx) = tokio::sync::watch::channel(None);
         let interrupt_rx = interrupt_rx.unwrap_or(&mut fallback_rx);
+        let answering = super::llm_retry::retry_operation(
+            &self.pool,
+            &self.events,
+            agent_id,
+            retry,
+            interrupt_rx,
+            super::llm_retry::RetryScope::Compaction,
+            || self.answering(agent_id),
+        )
+        .await?;
         let _compaction = crate::interrupt::begin_compaction(&self.interrupt_map, agent_id).await;
         events::emit(
             &self.events,
@@ -661,39 +927,50 @@ impl ExecutorContext {
         );
 
         let mut attempt = 0;
-        let outcome = loop {
-            let route = crate::context::SummaryRoute {
-                destination: self.destination(),
-                now: &|| self.destination(),
+        let mut outcome = loop {
+            let result = if let Some(cut) = cut {
+                crate::context::cut_history(
+                    &self.pool,
+                    agent_id,
+                    &self.events,
+                    cut,
+                    self.archive(),
+                    interrupt_rx,
+                    &self.interrupt_map,
+                    retry,
+                )
+                .await
+            } else {
+                let route = crate::context::SummaryRoute {
+                    destination: self.destination(),
+                    now: &|| self.destination(),
+                };
+                let options = super::prompt_cache::with_affinity(
+                    self.compaction_chat_options(),
+                    self.model.as_str(),
+                    route.destination.endpoint.as_deref(),
+                    agent_id,
+                );
+                let window = self.context_config.max_tokens;
+                let reserved = options.max_tokens.unwrap_or(0) as usize;
+                crate::context::compact_history_with_reconciliation(
+                    &self.pool,
+                    agent_id,
+                    self.model.as_str(),
+                    &self.client,
+                    &self.events,
+                    &self.token_ratio,
+                    self.compaction_tail(),
+                    Some(self.token_ratio.counted(window.saturating_sub(reserved))),
+                    Some(self.archive()),
+                    &options,
+                    Some(&route),
+                    Some(&mut *interrupt_rx),
+                    Some(&self.interrupt_map),
+                    retry,
+                )
+                .await
             };
-            let options = super::prompt_cache::with_affinity(
-                self.compaction_chat_options(),
-                self.model.as_str(),
-                route.destination.endpoint.as_deref(),
-                agent_id,
-            );
-            let result = crate::context::compact_history_with_reconciliation(
-                &self.pool,
-                agent_id,
-                self.model.as_str(),
-                &self.client,
-                &self.events,
-                self.compaction_tail(),
-                Some(
-                    self.token_ratio.counted(
-                        self.context_config
-                            .max_tokens
-                            .saturating_sub(options.max_tokens.unwrap_or(0) as usize),
-                    ),
-                ),
-                Some(self.archive()),
-                &options,
-                Some(&route),
-                Some(&mut *interrupt_rx),
-                Some(&self.interrupt_map),
-                retry,
-            )
-            .await;
             match result {
                 // Nothing went to the new one; the prompt is built again for it.
                 Err(crate::context::CompactionError::DestinationChanged) => continue,
@@ -730,7 +1007,17 @@ impl ExecutorContext {
                 other => break other,
             }
         };
-        match &outcome {
+        match &mut outcome {
+            // No tail was kept, so nothing asks for the reply any more.
+            Ok((history, _))
+                if !answering.is_empty() && (cut.is_some() || !awaits_reply(history)) =>
+            {
+                let notice = self.commit_row(agent_id, history, Row::continue_notice(answering));
+                notice.await.map_err(|error| match error {
+                    super::ExecutorError::Database(error) => error.into(),
+                    error => crate::context::CompactionError::from(std::io::Error::other(error)),
+                })?;
+            }
             Err(crate::context::CompactionError::Interrupted { .. }) => events::emit(
                 &self.events,
                 SystemEvent::CompactionCompleted {
@@ -750,6 +1037,29 @@ impl ExecutorContext {
         outcome
     }
 
+    /// Queued messages whose own rows, or the continue notice that replaced
+    /// them, ask for a reply now. A turn that has yet to add its batch, has
+    /// stored its answer, or is over, has none.
+    async fn answering(&self, agent_id: &str) -> Result<Vec<String>, sqlx::Error> {
+        let notice = db::latest_notice(&self.pool, agent_id, NoticeKind::Continue).await?;
+        let replaced = |id: &str| {
+            let ids = notice.as_ref().and_then(serde_json::Value::as_array);
+            ids.is_some_and(|ids| ids.iter().any(|it| it == id))
+        };
+        let mut answering = Vec::new();
+        for db::Message { id, .. } in db::get_agent_inbox(&self.pool, agent_id, false).await? {
+            if replaced(&id) || db::has_history_for_message(&self.pool, agent_id, &id).await? {
+                answering.push(id);
+            }
+        }
+        if !answering.is_empty()
+            && !awaits_reply(&db::get_history_messages(&self.pool, agent_id).await?)
+        {
+            answering.clear();
+        }
+        Ok(answering)
+    }
+
     /// The turn's provider shim at effort "off": on pre-effort Anthropic
     /// models an effort derives a `budget_tokens` near `max_tokens`.
     pub fn compaction_chat_options(&self) -> ChatOptions {
@@ -766,7 +1076,7 @@ impl ExecutorContext {
     pub(super) fn normalize_history_for_provider(
         agent_id: &str,
         messages: &mut Vec<ChatMessage>,
-        target: crate::media_capabilities::MediaTarget<'_>,
+        target: MediaTarget<'_>,
         uploads_dir: &str,
     ) {
         let repairs = normalize_tool_rounds(messages);
@@ -780,11 +1090,8 @@ impl ExecutorContext {
                 "Normalized broken tool rounds in history"
             );
         }
-        let binary_replacements = super::message_builder::normalize_replayed_binaries_for_provider(
-            messages,
-            target,
-            uploads_dir,
-        );
+        let binary_replacements =
+            normalize_replayed_binaries_for_provider(messages, target, uploads_dir);
         if binary_replacements > 0 {
             tracing::warn!(
                 agent_id = %agent_id,
@@ -792,45 +1099,73 @@ impl ExecutorContext {
                 "Referenced unsupported binary attachments in replayed history"
             );
         }
-        let target_is_anthropic = matches!(
-            genai::adapter::AdapterKind::from_model(target.model),
-            Ok(genai::adapter::AdapterKind::Anthropic)
-        );
-        let id_rewrites = sanitize_tool_call_ids_for_provider(messages, target_is_anthropic);
-        if id_rewrites > 0 {
-            tracing::warn!(
-                agent_id = %agent_id,
-                count = id_rewrites,
-                "Rewrote cross-provider tool_call ids to match Anthropic's strict pattern",
-            );
+        for message in messages {
+            sanitize_call_ids(message, target.model);
         }
     }
 }
 
-/// Synthetic user turn `ensure_trailing_user` appends to the outgoing request.
-const CONTINUE_PROMPT: &str =
-    "[The previous turn ended without a reply. Continue where you left off, or wrap up.]";
+/// Gives media that an old version embedded in `message` the form it has in new
+/// rows, for good: `target` is the model of the row's agent. What that cannot
+/// get and no upload holds is saved to `archive`.
+fn settle_media(
+    message: &mut ChatMessage,
+    target: MediaTarget<'_>,
+    uploads_dir: &str,
+    archive: Archive<'_>,
+) -> std::io::Result<()> {
+    let mut parts = Vec::new();
+    for part in std::mem::take(&mut message.content).into_parts() {
+        let binary = match &part {
+            ContentPart::Binary(it) if matches!(it.source, BinarySource::Base64(_)) => it,
+            _ => {
+                parts.push(part);
+                continue;
+            }
+        };
+        let mut sent = [ChatMessage::user(part.clone())];
+        normalize_replayed_binaries_for_provider(&mut sent, target, uploads_dir);
+        let lost = crate::prefix::media::unavailable(binary);
+        let is_lost = sent[0].content.first_text() == Some(&lost);
+        let path = match is_lost {
+            true => ingress::archive_media(binary, archive)?,
+            false => None,
+        };
+        parts.extend(row_of_media(
+            vec![part],
+            target,
+            uploads_dir,
+            path.as_slice(),
+        ));
+    }
+    message.content = MessageContent::from_parts(parts);
+    Ok(())
+}
 
-/// Upper bound on the tokens the outgoing request adds to the history.
+/// Asks for a reply where nothing the conversation ends on does.
+pub(super) const CONTINUE_PROMPT: &str =
+    "The previous turn ended without a reply. Continue where you left off, or wrap up.";
+
+/// Upper bound on the tokens of a continue notice.
 static REQUEST_FRAMING_TOKENS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     crate::context::count_history_tokens(&[ChatMessage::user(CONTINUE_PROMPT)])
 });
 
-/// Anthropic 400s on a trailing assistant ("prefill"); appends a continue
-/// turn to the outgoing request only, never to history.
-pub(super) fn ensure_trailing_user(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    if matches!(
-        messages.last().map(|m| &m.role),
-        Some(ChatRole::Assistant) | Some(ChatRole::System)
-    ) {
-        messages.push(ChatMessage::user(CONTINUE_PROMPT));
-    }
-    messages
+/// What the conversation ends on, notices aside.
+fn last_spoken(messages: &[ChatMessage]) -> Option<&ChatMessage> {
+    messages.iter().rev().find(|message| {
+        message.role != ChatRole::System || message.content.first_text() == Some(CONTINUE_PROMPT)
+    })
 }
 
-/// Whether the last message is a completed assistant answer (no tool_use).
+/// Whether the conversation, notices aside, ends on something to reply to.
+pub(super) fn awaits_reply(messages: &[ChatMessage]) -> bool {
+    last_spoken(messages).is_some_and(|message| message.role != ChatRole::Assistant)
+}
+
+/// Whether it ends on a completed assistant answer (no tool_use).
 pub(super) fn batch_already_answered(messages: &[ChatMessage]) -> bool {
-    let Some(last) = messages.last() else {
+    let Some(last) = last_spoken(messages) else {
         return false;
     };
     last.role == ChatRole::Assistant

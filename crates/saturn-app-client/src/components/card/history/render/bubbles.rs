@@ -1,9 +1,9 @@
 use dioxus::prelude::*;
 
-use super::text::{extract_text_preview, render_content, render_text_with_files};
+use super::text::{render_content, render_text_with_files};
 use super::tool::toggle_unless_selecting;
-use crate::components::card::history::items::extract_reasoning;
-use crate::helpers::format::relative_time;
+use crate::components::card::history::items::{extract_full_text, extract_reasoning};
+use crate::helpers::format::{relative_time, truncate_text, untagged};
 use crate::models::HistoryEntry;
 
 /// Chat bubble chrome: `mine` right-aligns it in the self-sent tone; `accent`
@@ -160,16 +160,35 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
     }
 }
 
+const NOTICE_PREVIEW_CHARS: usize = 240;
+
+/// A runtime notice; click expands one that is longer than its preview.
 #[component]
-pub(in crate::components::card::history) fn SystemDivider(entry: HistoryEntry) -> Element {
-    // Strip "[SYSTEM NOTICE]" — already labeled visually as system.
-    let raw = extract_text_preview(&entry.content, 240);
-    let body = raw.trim_start_matches("[SYSTEM NOTICE]").trim().to_string();
+pub(in crate::components::card::history) fn SystemDivider(
+    entry: HistoryEntry,
+    expanded: bool,
+    on_toggle: EventHandler<()>,
+) -> Element {
+    let full = extract_full_text(&entry.content);
+    let full = untagged(&full);
+    let preview = truncate_text(full, NOTICE_PREVIEW_CHARS);
+    let long = preview != full;
+    let body = if expanded { full } else { &preview };
+    let shape = match (long, expanded) {
+        (false, _) => "rounded-full",
+        (true, false) => "rounded-full cursor-pointer",
+        (true, true) => "rounded-lg cursor-pointer whitespace-pre-wrap",
+    };
     rsx! {
         div {
             class: "flex justify-center my-1",
             div {
-                class: "px-3 py-1.5 rounded-full bg-gray-800/40 border border-gray-700/40 max-w-[90%]",
+                class: "px-3 py-1.5 bg-gray-800/40 border border-gray-700/40 max-w-[90%] {shape}",
+                onclick: move |_| {
+                    if long {
+                        toggle_unless_selecting(on_toggle);
+                    }
+                },
                 div {
                     class: "flex items-center gap-2",
                     span { class: "text-gray-500 text-[10px] uppercase tracking-wider", "system" }
@@ -236,5 +255,41 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("class=\"h-4\""), "{html}");
+    }
+
+    #[component]
+    fn Notice(text: String, expanded: bool) -> Element {
+        let entry = serde_json::json!({
+            "role": "System", "from": "system", "seq": 1, "created_at": 1.0,
+            "content": [{ "Text": text }],
+        });
+        rsx! {
+            SystemDivider {
+                entry: serde_json::from_value::<HistoryEntry>(entry).unwrap(),
+                expanded,
+                on_toggle: |_| {},
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_loses_its_tag_and_expands_to_its_end() {
+        let tail = "x".repeat(300) + " THE END";
+        for tag in ["", "[runtime] ", "[SYSTEM NOTICE] "] {
+            let html = |body: &str, expanded| {
+                let text = format!("{tag}{body}");
+                let mut dom = VirtualDom::new_with_props(Notice, NoticeProps { text, expanded });
+                dom.rebuild_in_place();
+                dioxus_ssr::render(&dom)
+            };
+            let short = html("You were renamed.", false);
+            assert!(short.contains(">You were renamed.<"), "{short}");
+            assert!(!short.contains("cursor-pointer"), "{short}");
+            let cut = html(&tail, false);
+            assert!(!cut.contains("THE END"), "{cut}");
+            assert!(cut.contains("cursor-pointer"), "{cut}");
+            let whole = html(&tail, true);
+            assert!(whole.contains(&tail), "{whole}");
+        }
     }
 }

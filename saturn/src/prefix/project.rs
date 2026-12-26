@@ -1,7 +1,8 @@
 //! History rows as one provider receives them.
 use super::media::Blobs;
-use crate::executor::prepare_request_messages;
+use crate::executor::{prepare_request_messages, replay_message};
 use crate::provider_keys::ProviderName;
+use crate::reasoning;
 use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, Tool};
 
@@ -10,9 +11,14 @@ use genai::chat::{ChatMessage, Tool};
 pub struct Wire<'a> {
     pub provider: Option<ProviderName>,
     pub model: &'a str,
+    /// The destination; reasoning that another one issued is not sent to it.
+    pub binding: Option<&'a str>,
 }
 
 impl Wire<'_> {
+    /// How the user message that carries a runtime notice starts.
+    pub(crate) const NOTICE_TAG: &'static str = "[runtime]";
+
     pub fn adapter(&self) -> Option<AdapterKind> {
         AdapterKind::from_model(self.model).ok()
     }
@@ -21,9 +27,16 @@ impl Wire<'_> {
 /// The messages to send for `rows`, whose first is the system prompt. Must
 /// stay pure: no clock, settings, filesystem or token ratio.
 pub fn project(rows: &[ChatMessage], wire: Wire<'_>, blobs: &Blobs) -> Vec<ChatMessage> {
-    let mut messages = rows.to_vec();
+    let mut messages = reasoning::for_destination(rows, wire.binding).into_owned();
     messages.iter_mut().for_each(|row| blobs.attach(row));
     prepare_request_messages(messages, wire.provider, wire.model)
+}
+
+/// What [`project`] sends for one row after the system prompt, its media and
+/// cache marker aside; none when the row is not sent.
+pub(crate) fn project_row(mut row: ChatMessage, wire: Wire<'_>) -> Option<ChatMessage> {
+    reasoning::disown_foreign(&mut row, wire.binding);
+    replay_message(row, wire.provider, wire.model)
 }
 
 /// The definitions as `wire` needs them.
@@ -45,21 +58,22 @@ mod tests {
     use genai::chat::{ChatRole, ContentPart, MessageContent};
 
     #[test]
-    fn request_projection_guards_trailing_role_before_marking_cache() {
+    fn the_cache_marker_goes_on_the_last_row_that_is_sent() {
+        let reasoning = ContentPart::ReasoningContent("private reasoning".into());
         let messages = [
             ChatMessage::system("standing"),
             ChatMessage::user("question"),
-            ChatMessage::assistant(MessageContent::from_parts(vec![
-                ContentPart::ReasoningContent("private reasoning".into()),
-            ])),
+            ChatMessage::assistant(MessageContent::from_parts(vec![reasoning])),
         ];
         let wire = Wire {
             provider: None,
             model: "claude-opus-4-8",
+            binding: None,
         };
         let projected = project(&messages, wire, &Blobs::default());
         let last = projected.last().unwrap();
         assert_eq!(last.role, ChatRole::User);
+        assert_eq!(last.content.first_text(), Some("question"));
         assert!(last.options.as_ref().unwrap().cache_control.is_some());
     }
 
@@ -77,6 +91,7 @@ mod tests {
         let wire = Wire {
             provider: Some(ProviderName::Anthropic),
             model: "claude-opus-4-8",
+            binding: None,
         };
         let json = |messages: &[ChatMessage]| serde_json::to_string(messages).unwrap();
         let stored = json(&project(&rows, wire, &blobs));
@@ -86,23 +101,24 @@ mod tests {
 
     #[test]
     fn only_responses_pins_an_unset_strict_flag() {
+        let on = |model| Wire {
+            provider: None,
+            model,
+            binding: None,
+        };
         let definitions = [Tool::new("open"), Tool::new("pinned").with_strict(true)];
         for (model, expected) in [
             ("openai_resp::gpt-5.6", [Some(false), Some(true)]),
             ("claude-opus-4-8", [None, Some(true)]),
         ] {
-            let provider = None;
-            let tools = project_tools(&definitions, Wire { provider, model });
+            let tools = project_tools(&definitions, on(model));
             let strict: Vec<_> = tools.iter().map(|tool| tool.strict).collect();
             assert_eq!(strict, expected, "{model}");
         }
 
         let json = |tools: &[Tool]| serde_json::to_value(tools).unwrap();
         let builtin = crate::tools::get_tool_definitions();
-        let sent = |model| {
-            let provider = None;
-            project_tools(&builtin, Wire { provider, model })
-        };
+        let sent = |model| project_tools(&builtin, on(model));
         assert_eq!(json(&sent("claude-opus-4-8")), json(&builtin));
         let mut responses = sent("openai_resp::gpt-5.6");
         for (tool, stored) in responses.iter_mut().zip(&builtin) {

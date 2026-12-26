@@ -302,7 +302,7 @@ async fn setup_scout_fork(
     };
     // System provenance, not human authorization. Use the conversational
     // role so providers don't hoist this ahead of the inherited history.
-    let marker = ChatMessage::user(brief);
+    let marker = ChatMessage::user(crate::fork_guidance::seed(&brief));
     db::append_history_message(pool, &fork.id, &marker, None, Some("system"))
         .await
         .map_err(|e| format!("scout brief insert failed: {}", e))?;

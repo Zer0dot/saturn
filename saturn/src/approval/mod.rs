@@ -703,7 +703,7 @@ async fn package_evidence(pool: &SqlitePool, args: &Value) -> Result<String, Dec
         .ok_or_else(|| fail_closed("use_tool names no package"))?;
     let package = crate::tool_catalog::inspect(pool, name)
         .await
-        .map_err(|e| fail_closed(format!("package {name} cannot be inspected: {e}")))?;
+        .map_err(|error| fail_closed(crate::tools::tool_package::no_package(name, &error)))?;
     let manifest = serde_json::to_string(&package.manifest).unwrap_or_default();
     let entrypoint = &package.manifest.entrypoint;
     let code = package

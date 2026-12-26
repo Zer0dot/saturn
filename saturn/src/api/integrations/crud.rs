@@ -183,6 +183,13 @@ pub(super) async fn update_integration(
             "Private response policy belongs to another agent",
         )
     })?;
+    if let Some(name) = body.name.as_deref() {
+        if existing.kind == "mcp" && name != existing.title {
+            tools::dispatch::check_new_mcp_name(&state.pool, &agent_id, name)
+                .await
+                .map_err(|message| ApiError::bad_request("invalid_name", message))?;
+        }
+    }
     let merged_config = match &body.config_patch {
         Some(patch) => {
             let new_cfg = apply_config_patch(&state.pool, &agent_id, &existing, patch).await?;

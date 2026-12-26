@@ -246,7 +246,9 @@ async fn package_tools_are_judged_with_their_code() {
     let unknown = judged_subject(&ctx, "use_tool", &ghost, "u".into(), None).await;
     assert!(matches!(
         unknown,
-        Err(Decision::Block { reason, .. }) if reason.contains("cannot be inspected")
+        Err(Decision::Block { reason, .. })
+            if reason == "unknown, expired, or oversized tool. If `ghost` is one of your own \
+                tools, call it as `tool:ghost`."
     ));
 }
 

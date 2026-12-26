@@ -200,7 +200,7 @@ async fn connect(
             "note": format!(
                 "Remote MCP integration '{name}' created; the user was asked for its \
                  secrets securely. End your turn — Saturn connects once they answer and \
-                 the `mcp_{name}_` tools appear next turn."
+                 the `mcp_{name}_` tools are announced to you next turn."
             ),
         }));
     }
@@ -215,14 +215,12 @@ async fn connect(
     };
     match result {
         Ok(tools) => {
-            let (names, clash_note) = connected_tools(ctx, &integration, &tools).await;
+            let (names, how) = connected_tools(ctx, &integration, &tools).await;
             Ok(json!({
                 "status": McpStatus::Connected,
                 "integration_id": integration.id,
                 "tool_names": names,
-                "note": format!(
-                    "Remote MCP integration '{name}' connected; its tools are callable now.{clash_note}"
-                ),
+                "note": format!("Remote MCP integration '{name}' connected. {how}"),
             }))
         }
         Err(McpError::NeedsAuthorization(_)) => {
@@ -230,7 +228,7 @@ async fn connect(
         }
         Err(e) => Err(format!(
             "Remote MCP integration '{name}' was created but did not connect yet: {e}. \
-             Saturn keeps retrying in the background; its tools appear once it connects."
+             Saturn keeps retrying in the background and announces its tools once it connects."
         )
         .into()),
     }

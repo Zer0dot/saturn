@@ -30,7 +30,7 @@ pub(crate) use github_auth::resolve_github_auth;
 pub use setup::check_provider_key_required;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use setup::managed_probe;
-pub(crate) use utilities::{is_refusal_stop, prepare_request_messages};
+pub(crate) use utilities::{is_refusal_stop, prepare_request_messages, replay_message};
 pub use utilities::{
     output_budget, output_reservation, provider_chat_options, routes_to_codex,
     with_openrouter_reasoning_off, OutputLimits, OutputPurpose, COMPACTION_MAX_OUTPUT_TOKENS,
@@ -40,7 +40,6 @@ pub use utilities::{
 /// System prompt for a default agent; `workspace_mode` picks isolated vs legacy.
 pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> String {
     use crate::db::AgentStatus;
-    use std::path::Path;
 
     let agent = Agent {
         id: "preview".into(),
@@ -73,26 +72,18 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         avatar_transform: None,
     };
 
-    let (workspace, shared) = if workspace_mode {
-        (
-            Some(Path::new("/workspace/agents/preview")),
-            Some(Path::new("/workspace/shared")),
-        )
-    } else {
-        (None, None)
+    let environment = message_builder::Environment {
+        workspace: workspace_mode,
+        native: crate::tools::agent_ns::is_native(),
+        uploads: uploads_dir,
+        mounts: None,
     };
-    message_builder::build_system_prompt(
-        &agent,
-        workspace,
-        shared,
-        &github_auth::GithubAccess::Unavailable,
-        uploads_dir,
-        false,
-    )
+    let github = github_auth::GithubAccess::Unavailable;
+    message_builder::build_system_prompt(&agent, &environment, &github)
 }
 
 use crate::config::{ContextConfig, ResolvedTiers, ToolsConfig};
-use crate::context;
+use crate::context::{self, Transcript};
 use crate::db::{self, Agent};
 use crate::events::EventBus;
 use crate::tools::protected::ProtectedPaths;
@@ -139,8 +130,6 @@ pub struct ExecutorContext {
     pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
     pub scout_tracker: crate::skills::scout::ScoutTracker,
-    /// Frozen per-agent SKILLS section so the cached prompt prefix stays stable.
-    pub skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
     /// Parked use_skill callers: no inbox delivery, excluded from concurrency.
     pub sync_parked: crate::skills::sync_wait::SyncParked,
     pub watcher_runtime: crate::watcher::WatcherRuntime,
@@ -191,7 +180,6 @@ impl ExecutorContext {
             model_context: Default::default(),
             discovered_models: Default::default(),
             scout_tracker: crate::skills::scout::new_tracker(),
-            skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
             sync_parked: crate::skills::sync_wait::new_parked(),
             watcher_runtime: crate::watcher::WatcherRuntime::new(),
             github_config: config.github.clone(),
@@ -215,16 +203,40 @@ impl ExecutorContext {
         inputs.target(&self.overrides(), self.model.as_str())
     }
 
-    /// An unconfigured App or a mint failure degrades to "no GitHub".
-    async fn resolve_github_access(&self, agent_id: &str) -> github_auth::GithubAccess {
+    /// An unconfigured App or a mint failure degrades to "no GitHub". A fork
+    /// never gets its parent's grants, though a shared prompt may name them.
+    async fn resolve_github_access(&self, agent: &Agent) -> github_auth::GithubAccess {
         github_auth::resolve_github_access(
             &self.pool,
             &self.credential_key,
             &self.github_config,
             &self.github_token_cache,
-            agent_id,
+            &agent.id,
         )
         .await
+    }
+
+    /// Logs when the first request of a turn, for `rows`, changed what the last
+    /// turn of `epoch` had sent.
+    fn check_sent_prefix(&self, agent_id: &str, epoch: i64, rows: &mut Transcript) {
+        if let Some(part) = rows.changed_since_last_turn(&self.model) {
+            tracing::error!(
+                agent_id,
+                epoch,
+                part,
+                "A turn changed what the last one sent"
+            );
+        }
+    }
+
+    /// Makes the next turn extend what `rows` sent, also after a restart.
+    async fn remember_sent(&self, agent_id: &str, epoch: i64, rows: &Transcript) {
+        let Some(sent) = rows.answered(&self.model) else {
+            return;
+        };
+        if let Err(error) = db::record_sent_prefix(&self.pool, epoch, &sent).await {
+            tracing::warn!(agent_id, %error, "Sent prefix not recorded");
+        }
     }
 }
 
@@ -450,14 +462,16 @@ impl ExecutorContext {
                 return self.settle_fork_ask(agent, &end).await;
             }
         }
-        let (history, aggregate_projected) = self
+        let (history, over_bound) = self
             .load_provider_history(&agent.id, false, retry, interrupt_rx)
             .await?;
-        let trigger = self.compaction_trigger(self.input_budget());
-        let (history, tokens) = context::count_history_tokens_reaching(history, trigger).await;
-        let tokens = tokens
-            .unwrap_or(0)
-            .max(if aggregate_projected { trigger } else { 0 });
+        let due = self.due_for_compaction(&agent.id, history, retry, interrupt_rx);
+        let (history, tokens) = due.await?;
+        let tokens = tokens.unwrap_or(0).max(if over_bound {
+            self.compaction_trigger(self.input_budget())
+        } else {
+            0
+        });
         let history = match self
             .pre_turn_compaction_with_retry(&agent.id, tokens, Some(interrupt_rx), retry)
             .await
@@ -467,7 +481,7 @@ impl ExecutorContext {
                 self.provider_history(&agent.id, &compacted, retry, interrupt_rx)
                     .await?
             }
-            // The in-turn guard projects the request; history is not truncated.
+            // It may still fit: the guard before each request decides.
             Err(ExecutorError::Compaction(context::CompactionError::SummaryInputTooLarge {
                 ..
             })) => {
@@ -484,7 +498,7 @@ impl ExecutorContext {
                 let history = self
                     .provider_history(&agent.id, &history, retry, interrupt_rx)
                     .await?;
-                let github = self.resolve_github_access(&agent.id).await;
+                let github = self.resolve_github_access(agent).await;
                 self.build_message_history(agent, &batch, history, &github, retry, interrupt_rx)
                     .await?;
                 self.emit_interrupt_notice(&agent.id, cause).await?;
@@ -503,37 +517,44 @@ impl ExecutorContext {
         }
 
         // Re-resolved every turn so connect/disconnect takes effect immediately.
-        let github = self.resolve_github_access(&agent.id).await;
+        let github = self.resolve_github_access(agent).await;
 
-        let (messages, appended, standing) = self
+        let (mut messages, appended, mut prefix) = self
             .build_message_history(agent, &batch, history, &github, retry, interrupt_rx)
             .await?;
 
         // A prior attempt answered this batch but died before consuming it;
         // calling the LLM would end on that answer (prefill 400).
-        if appended == 0 && utilities::batch_already_answered(&messages) {
-            let batch_ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
-            if !self
+        let batch_ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
+        if appended == 0
+            && utilities::batch_already_answered(&messages)
+            && !self
                 .retry_read(&agent.id, retry, interrupt_rx, || {
                     db::has_delivery_after_batch(&self.pool, &agent.id, &batch_ids)
                 })
                 .await?
-            {
-                info!(
-                    agent_id = %agent.id,
-                    batch_len = batch.len(),
-                    "Batch already persisted and answered by a prior attempt; skipping LLM call"
-                );
-                // The CAS claim makes a second settle a no-op.
-                let mut end = TurnEnd::Answered(None);
-                self.settle_fork_ask(agent, &end).await?;
-                return self
-                    .post_turn_cleanup(agent, &batch, &mut end, interrupt_rx, retry)
-                    .await;
-            }
+        {
+            info!(
+                agent_id = %agent.id,
+                batch_len = batch.len(),
+                "Batch already persisted and answered by a prior attempt; skipping LLM call"
+            );
+            // The CAS claim makes a second settle a no-op.
+            let mut end = TurnEnd::Answered(None);
+            self.settle_fork_ask(agent, &end).await?;
+            return self
+                .post_turn_cleanup(agent, &batch, &mut end, interrupt_rx, retry)
+                .await;
         }
 
-        let mut messages = context::Transcript::new(messages).await;
+        // Its rows precede an answer; Anthropic refuses to reply to its own turn.
+        if appended == 0 && !utilities::awaits_reply(&messages) {
+            let row = turn_log::Row::continue_notice(batch_ids);
+            self.commit_row(&agent.id, &mut messages, row).await?;
+        }
+
+        let mut messages = Transcript::new(messages).await;
+        messages.follow(prefix.sent.clone());
         let publisher = crate::ask_snapshot::Publisher::for_turn(
             &self.interrupt_map,
             &agent.id,
@@ -544,7 +565,7 @@ impl ExecutorContext {
         }
 
         let communication_reply = communication_reply::for_batch(&self.pool, agent, &batch).await;
-        let mut end = self
+        let end = self
             .run_tool_loop(
                 (
                     agent,
@@ -554,12 +575,13 @@ impl ExecutorContext {
                 ),
                 &mut messages,
                 interrupt_rx,
-                github.auth(),
-                &standing,
+                &github,
+                &mut prefix,
                 retry,
             )
-            .await?;
-
+            .await;
+        self.remember_sent(&agent.id, prefix.epoch, &messages).await;
+        let mut end = end?;
         self.settle_fork_ask(agent, &end).await?;
         self.post_turn_cleanup(agent, &batch, &mut end, interrupt_rx, retry)
             .await

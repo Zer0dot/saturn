@@ -1,6 +1,8 @@
 //! Read an uploaded file by filename.
 
+use super::read_file::explicit_parts_from_bytes;
 use super::{Args, ToolContext, ToolResult};
+use crate::context::ingress::archived_text;
 use genai::chat::{ContentPart, Tool};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -32,14 +34,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let root = PathBuf::from(ctx.uploads_dir);
     let path = root.join(filename);
     let protected = ctx.protected_paths.clone();
+    let upload = path.clone();
     let read = super::agent_fs::with_agent_fs(ctx.config.bash.user.as_deref(), move || {
-        super::agent_fs::read_upload_protected(&root, &path, &protected)
-            .map(|bytes| super::read_file::explicit_parts_from_bytes(&path, bytes))
+        let bytes = super::agent_fs::read_upload_protected(&root, &upload, &protected);
+        bytes.map(|bytes| explicit_parts_from_bytes(&upload, bytes))
     });
     let parts = match read.await {
         Ok(Ok(parts)) => parts,
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ToolResult::Error(format!("Upload not found: {filename}"))
+            match archived_text(ctx.pool, ctx.agent_id, &path).await {
+                Some(text) => explicit_parts_from_bytes(&path, text.into_bytes()),
+                None => return ToolResult::Error(format!("Upload not found: {filename}")),
+            }
         }
         Ok(Err(e)) => return ToolResult::Error(format!("Failed to read upload: {e}")),
         Err(e) => return ToolResult::Error(format!("Failed to read upload: {e}")),

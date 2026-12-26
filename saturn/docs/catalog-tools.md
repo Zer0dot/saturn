@@ -25,9 +25,17 @@
 ## Run
 
 - `browse_tools(query)`: a few summaries with input schemas.
-- `use_tool(name, arguments)`: runs from the caller's working directory; one JSON value on stdin, one on stdout, diagnostics on stderr; the snapshot is read-only.
+- `use_tool(name, arguments)`: runs from the caller's working directory; one JSON value on stdin, one on stdout, diagnostics on stderr; the snapshot is read-only. A name that starts with `tool:` is no package (see [Own tools](#own-tools)).
 - Large results go to the caller's workspace as a returned path. `format: "workspace-file"` on a string output → Saturn checks it is a regular file in the caller's private workspace. A path is not an artifact grant.
-- `attach_tool`, `detach_tool`, `swap_tool` change the caller's pins without executing. Only pinned summaries enter the prompt (after compaction). Tool Scout suggestions do not pin.
+- `attach_tool`, `detach_tool`, `swap_tool` change the caller's pins without executing. Only pinned summaries enter the prompt (after a compaction or an instruction edit). Tool Scout suggestions do not pin. Pin changes and suggestions reach the agent as history notices.
+
+## Own tools
+
+- `use_tool` with the name `tool:<name>` calls the caller's own tool `<name>`: an integration tool, or a built-in tool newer than its tool list. It is how a tool is called that came after the list was rendered, or whose name the list cannot hold (anything but 1–64 letters, digits, `_` and `-`).
+- The prefix alone decides. A package name cannot hold a colon, so a package never stands for an integration tool, nor the other way round, also when both have one name.
+- It is the direct call of that tool: same attachment, approval rules and judgment, credentials, duplicate limits and history entry. Nothing a package may or may not do applies.
+- Without `arguments` it returns the tool's description and input schema and runs nothing.
+- A built-in tool that the list already has is refused: it is called directly.
 
 ## Action broker
 

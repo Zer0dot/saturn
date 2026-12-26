@@ -1,6 +1,7 @@
 //! Content-addressed media that history rows name instead of embedding.
 use super::now;
-use crate::prefix::media::{MediaBlob, SCHEME};
+use crate::prefix::media::{self, MediaBlob, SCHEME};
+use genai::chat::{Binary, ChatMessage, ContentPart};
 use sqlx::{SqliteExecutor, SqlitePool};
 use std::collections::HashSet;
 
@@ -34,6 +35,42 @@ pub async fn media_blobs(
     .bind(sqlx::types::Json(digests))
     .fetch_all(pool)
     .await
+}
+
+/// Replaces the media parts for which `rewrite` has another part in the rows
+/// that belong to `agent_id` itself.
+pub(crate) async fn rewrite_media(
+    pool: &SqlitePool,
+    agent_id: &str,
+    rewrite: impl Fn(&Binary) -> Option<ContentPart>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT seq, message_json FROM agent_history
+         WHERE agent_id = ? AND instr(message_json, ?)",
+    )
+    .bind(agent_id)
+    .bind(SCHEME)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (seq, json) in rows {
+        let row = serde_json::from_str::<ChatMessage>(&json);
+        let entry = serde_json::from_str::<serde_json::Value>(&json);
+        // Corrupt rows are never sent.
+        let (Ok(mut row), Ok(mut entry)) = (row, entry) else {
+            continue;
+        };
+        if media::rewrite(&mut row, &rewrite) {
+            // The entry also holds keys that a message has not.
+            entry["content"] = serde_json::json!(row.content);
+            sqlx::query("UPDATE agent_history SET message_json = ? WHERE seq = ?")
+                .bind(entry.to_string())
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await
 }
 
 /// Deletes blobs stored before `stored_before` that no history row names.
@@ -75,8 +112,60 @@ pub async fn sweep_media_blobs(pool: &SqlitePool, stored_before: i64) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix::media::{accepted, detach, row_parts, MediaNote};
     use crate::{db, test_support};
-    use genai::chat::{ChatMessage, ContentPart};
+    use genai::chat::MessageContent;
+
+    #[tokio::test]
+    async fn only_the_agents_own_media_is_rewritten_and_the_rest_of_its_row_stays() {
+        let pool = test_support::pool().await;
+        let image = ContentPart::from_binary_base64("image/png", "aGVsbG8=", None);
+        let label = "[File: unnamed (image/png)]";
+        let image = image.into_binary().unwrap();
+        let [label, image] = row_parts(image, label.into(), &MediaNote::default());
+        let question = ContentPart::Text("what is this?".into());
+        let parts = vec![question.clone(), label.clone(), image.clone()];
+        let mut row = ChatMessage::user(MessageContent::from_parts(parts));
+        detach(&mut row);
+        let mut agents = Vec::new();
+        for title in ["one", "two"] {
+            let id = test_support::agent(&pool, title).await.id;
+            let meta = db::RowMeta {
+                integration_ids: vec!["linear".into()],
+                ..Default::default()
+            };
+            db::append_history_row(&pool, &id, &row, &[], meta)
+                .await
+                .unwrap();
+            agents.push(id);
+        }
+        let rows = async || -> Vec<serde_json::Value> {
+            let rows: Vec<String> =
+                sqlx::query_scalar("SELECT message_json FROM agent_history ORDER BY seq")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let rows = rows.iter();
+            rows.map(|json| serde_json::from_str(json).unwrap())
+                .collect()
+        };
+        let before = rows().await;
+        rewrite_media(&pool, &agents[0], |_| None).await.unwrap();
+        assert_eq!(rows().await, before);
+
+        let note = |binary: &Binary| accepted(binary).map(ContentPart::Binary);
+        rewrite_media(&pool, &agents[0], note).await.unwrap();
+        let noted = rows().await;
+        assert!(noted[0].to_string().contains(r#"{\"accepted\":true}"#));
+        assert_eq!(noted[0]["content"][1], serde_json::json!(label));
+        assert_eq!(noted[1], before[1]);
+
+        let text = |_: &Binary| Some(ContentPart::Text("gone".into()));
+        rewrite_media(&pool, &agents[0], text).await.unwrap();
+        let mut expected = before.clone();
+        expected[0]["content"] = serde_json::json!([question, {"Text": "gone"}]);
+        assert_eq!(rows().await, expected, "a label leaves with its media");
+    }
 
     async fn age(pool: &SqlitePool, sha256: &str) -> i64 {
         sqlx::query_scalar("SELECT created_at FROM media_blobs WHERE sha256 = ?")
@@ -94,7 +183,7 @@ mod tests {
         for encoded in ["aGVsbG8=", "d29ybGQ=", "cmVuZXc="] {
             let part = ContentPart::from_binary_base64("image/png", encoded, None);
             let mut message = ChatMessage::user(part);
-            let blob = crate::prefix::media::detach(&mut message).remove(0);
+            let blob = detach(&mut message).remove(0);
             put_media_blob(&pool, &blob).await.unwrap();
             stored.push((message, blob));
         }

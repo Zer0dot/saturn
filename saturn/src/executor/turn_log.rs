@@ -1,17 +1,18 @@
 //! The turn owner's only way to add to a conversation: a row enters the
 //! database and, while the turn goes on, the live transcript with it.
-use super::utilities::truncation_notice;
-use super::ExecutorContext;
+use super::utilities::{truncation_notice, CONTINUE_PROMPT, FILTERED_TURN_NOTICE};
+use super::{ExecutorContext, ExecutorError};
+use crate::context::ingress;
 use crate::db::{self, RowMeta};
-use crate::prefix::media;
-use genai::chat::ChatMessage;
+use crate::history_projection::seen;
+use crate::prefix::{media, Notice, NoticeKind};
+use genai::chat::{ChatMessage, ChatRole};
+use serde_json::json;
 use tracing::warn;
 
 pub(super) struct Row<'a> {
     pub(super) message: ChatMessage,
     pub(super) meta: RowMeta<'a>,
-    /// Sent by this turn's requests in place of the stored message.
-    pub(super) live: Option<Vec<ChatMessage>>,
     /// Emits no history event.
     pub(super) quiet: bool,
 }
@@ -24,14 +25,29 @@ impl<'a> Row<'a> {
                 from_label: Some(from_label),
                 ..Default::default()
             },
-            live: None,
             quiet: false,
         }
     }
 
-    /// Labeled `system` so a fork never answers with it.
-    pub(super) fn truncation_notice() -> Self {
-        Self::new(truncation_notice(), "system")
+    /// Says what cut a reply off: the output limit when `truncated`, else a
+    /// content filter. Labeled `system` so a fork never answers with it.
+    pub(super) fn cut_notice(truncated: bool) -> Self {
+        let notice = if truncated {
+            truncation_notice()
+        } else {
+            ChatMessage::user(FILTERED_TURN_NOTICE)
+        };
+        Self::new(notice, "system")
+    }
+
+    /// Asks for the reply that a turn on the queued messages `ids` still owes.
+    pub(super) fn continue_notice(ids: Vec<String>) -> Self {
+        let mut row = Self::new(ChatMessage::system(CONTINUE_PROMPT), "system");
+        row.meta.notice = Some(Notice {
+            kind: NoticeKind::Continue,
+            value: ids.into(),
+        });
+        row
     }
 }
 
@@ -43,31 +59,54 @@ impl ExecutorContext {
         agent_id: &str,
         transcript: &mut impl Extend<ChatMessage>,
         row: Row<'_>,
-    ) -> Result<(), sqlx::Error> {
-        transcript.extend(self.store_row(agent_id, row).await?);
+    ) -> Result<(), ExecutorError> {
+        transcript.extend([self.store_row(agent_id, row).await?]);
         Ok(())
     }
 
-    /// Stores `row` and returns what later requests of this turn send for it.
-    /// Alone, only for a row that ends the turn.
+    /// Stores `row` and returns the message in it, its oversized parts cut for
+    /// good. Alone, only for a row that ends the turn.
     pub(super) async fn store_row(
         &self,
         agent_id: &str,
-        row: Row<'_>,
-    ) -> Result<Vec<ChatMessage>, sqlx::Error> {
+        mut row: Row<'_>,
+    ) -> Result<ChatMessage, ExecutorError> {
+        let blobs = media::detach(&mut row.message);
+        self.cut_oversized(agent_id, &mut row).await?;
         let Row {
-            mut message,
+            message,
             meta,
-            live,
             quiet,
         } = row;
-        let blobs = media::detach(&mut message);
         let label = meta.from_label.unwrap_or_default();
         let stored = db::append_history_row(&self.pool, agent_id, &message, &blobs, meta).await?;
         if !quiet {
             self.events.emit_history(agent_id, &message, label, &stored);
         }
-        Ok(live.unwrap_or_else(|| vec![message]))
+        Ok(message)
+    }
+
+    /// Cuts what is too long for the window, wherever `row` will be sent; its
+    /// readers still see all of it.
+    pub(super) async fn cut_oversized(
+        &self,
+        agent_id: &str,
+        row: &mut Row<'_>,
+    ) -> Result<(), ExecutorError> {
+        let window = self.context_config.max_tokens;
+        let message = &mut row.message;
+        if ingress::is_oversized(message, window) {
+            let whole = seen(&json!(message));
+            // The asker of a fork gets its answer from the stored rows.
+            let answers = message.role == ChatRole::Assistant
+                && db::get_agent(&self.pool, agent_id)
+                    .await?
+                    .is_some_and(|agent| agent.ephemeral_parent_id.is_some());
+            if ingress::bound_parts(message, window, Some(self.archive()), answers)? {
+                row.meta.shown = Some(whole);
+            }
+        }
+        Ok(())
     }
 
     /// Appends the notices other tasks queued. Call it only before a batch or
@@ -114,8 +153,7 @@ mod tests {
             .commit_row(&id, &mut transcript, row)
             .await
             .unwrap();
-        let mut row = Row::new(ChatMessage::user("[File: a.png]"), "self");
-        row.live = Some(vec![image(), ChatMessage::user("more")]);
+        let mut row = Row::new(ChatMessage::user("quiet"), "self");
         row.quiet = true;
         executor
             .commit_row(&id, &mut transcript, row)
@@ -129,14 +167,9 @@ mod tests {
 
         let stored = db::get_history_messages(&pool, &id).await.unwrap();
         assert_eq!(stored.len(), 3);
-        assert_eq!(transcript.len(), 5);
-        for (row, sent) in [(0, 1), (2, 4)] {
-            let (row, sent) = (&stored[row], &transcript[sent]);
-            assert_eq!(to_value(row).unwrap(), to_value(sent).unwrap());
-        }
         assert_eq!(
-            to_value(&transcript[2]).unwrap(),
-            to_value(image()).unwrap()
+            to_value(&stored).unwrap(),
+            to_value(&transcript[1..]).unwrap()
         );
         let mut blobs = media::Blobs::default();
         let unread = blobs.unread(&stored);
@@ -144,6 +177,7 @@ mod tests {
         let wire = crate::prefix::Wire {
             provider: None,
             model: "claude-opus-4-8",
+            binding: None,
         };
         let sent = crate::prefix::project(&stored[2..], wire, &blobs);
         assert_eq!(sent[0].content.binaries().len(), 1);

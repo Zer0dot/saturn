@@ -132,7 +132,7 @@ async fn workspace_read(scope: &'static str, tool: &'static str, args: Value, da
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert_eq!(state.mcp.list_tools(id).await.unwrap()[0].name, tool);
+    assert_eq!(offered(&state.pool, id).await[0], tool);
     let result = state
         .mcp
         .call_tool(id, tool, args.as_object().cloned())

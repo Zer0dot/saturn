@@ -109,7 +109,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
         question,
         &options,
         expected_wait,
-        snapshot.as_deref(),
+        snapshot,
     )
     .await
     .map_err(|error| format!("Could not create Ask: {error}"))?;

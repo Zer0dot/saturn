@@ -463,7 +463,7 @@ impl StreamableHttpClient for RemoteClient {
 pub fn needs_authorization_message(name: &str) -> String {
     format!(
         "MCP server '{name}' needs the user to authorize Saturn. Ask them to click \
-         Authorize on this integration in Saturn; its tools appear once they finish."
+         Authorize on this integration in Saturn; its tools work once they finish."
     )
 }
 
@@ -532,7 +532,8 @@ impl McpSupervisor {
             return Err(McpError::NotRegistered(int_id));
         }
         let _ = db::set_mcp_status(pool, &int_id, status::CONNECTING, None).await;
-        match self.connect_remote(spec).await {
+        let connect = self.connect_remote(spec);
+        match self.with_stored_tools(&int_id, connect).await {
             Ok(handle) => {
                 let tools = handle.tools.clone();
                 self.inner

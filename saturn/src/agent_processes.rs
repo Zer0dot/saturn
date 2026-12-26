@@ -19,8 +19,12 @@ const TERM_GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
 const COMMAND_CHARS: usize = 120;
 const NOTE_ENTRIES: usize = 3;
-const NOTE_PREFIX: &str = "[runtime] Your background processes";
-const NOTE_EXITED: &str = "[runtime] Your background processes have all exited.";
+const NOTE_PREFIX: &str = "Your background processes";
+const NOTE_EXITED: &str = "Your background processes have all exited.";
+const NOTE_LOST: &str = " These shell handles are gone and will send no completion report: ";
+const SHELL_PREFIX: &str = "agent_shell:";
+/// How the message that reports an ended shell starts; its handle follows.
+pub(crate) const SHELL_REPORT: &str = "Shell completion: ";
 /// Session servers a user may share after an agent started them (by comm).
 const SHARED_SERVERS: &[&str] = &[
     "tmux",
@@ -54,6 +58,15 @@ pub struct AgentProcess {
     pub pgrp: u32,
     #[serde(skip)]
     start: u64,
+}
+
+/// A shell session this runtime still knows.
+pub struct Shell {
+    pub handle: String,
+    pub leader: Option<u32>,
+    pub running: bool,
+    /// The agent holds its handle: the shell outlived its `bash` call.
+    pub managed: bool,
 }
 
 /// Which of an agent's processes a reap targets.
@@ -749,7 +762,65 @@ pub async fn reap_terminated(pool: &SqlitePool, agent_id: &str) -> usize {
     if let Err(error) = store_kept(pool, agent_id, &HashSet::new()).await {
         tracing::warn!(%error, "could not clear kept process flags");
     }
+    forget_shells(pool, agent_id, "").await;
     count
+}
+
+fn shell_key(agent_id: &str, handle: &str) -> String {
+    format!("{SHELL_PREFIX}{agent_id}:{handle}")
+}
+
+/// Remembers, beyond this runtime's life, that the agent holds a handle.
+pub(crate) async fn remember_shell(pool: &SqlitePool, agent_id: &str, handle: &str) {
+    if let Err(error) = db::set_setting(pool, &shell_key(agent_id, handle), "").await {
+        tracing::warn!(%error, "a restart will not report this shell as lost");
+    }
+}
+
+/// Forgets the handles that start with `handle`; an empty one names them all.
+async fn forget_shells(pool: &SqlitePool, agent_id: &str, handle: &str) {
+    let forgotten = sqlx::query("DELETE FROM settings WHERE key BETWEEN ?1 AND ?1 || '~'")
+        .bind(shell_key(agent_id, handle))
+        .execute(pool);
+    if let Err(error) = forgotten.await {
+        tracing::warn!(%error, "could not clear shell handles");
+    }
+}
+
+/// Handles the agent was given, each with whether its completion was reported.
+async fn given_shells(pool: &SqlitePool, agent_id: &str) -> Vec<(String, bool)> {
+    let prefix = shell_key(agent_id, "");
+    let given = sqlx::query_as(
+        "SELECT substr(key, ?1), EXISTS (SELECT 1 FROM messages WHERE to_agent = ?2
+           AND payload LIKE ?4 || substr(key, ?1) || '%')
+         FROM settings WHERE key BETWEEN ?3 AND ?3 || '~' ORDER BY key",
+    )
+    .bind(prefix.len() as i64 + 1)
+    .bind(agent_id)
+    .bind(&prefix)
+    .bind(SHELL_REPORT);
+    given.fetch_all(pool).await.unwrap_or_default()
+}
+
+/// Handles that ended without a report, as in a crash, and are not in `told`.
+async fn lost_shells(
+    pool: &SqlitePool,
+    agent_id: &str,
+    shells: &[Shell],
+    told: &str,
+) -> Vec<String> {
+    let mut lost = Vec::new();
+    for (handle, reported) in given_shells(pool, agent_id).await {
+        if shells.iter().any(|shell| shell.handle == handle) {
+            continue;
+        }
+        if reported || told.contains(&handle) {
+            forget_shells(pool, agent_id, &handle).await;
+        } else {
+            lost.push(handle);
+        }
+    }
+    lost
 }
 
 /// One compact per-turn line naming the agent's live background processes.
@@ -761,7 +832,7 @@ pub fn format_note(processes: &[AgentProcess], idle_secs: u64) -> Option<String>
         .iter()
         .take(NOTE_ENTRIES)
         .map(|p| {
-            let command = crate::util::truncate(&p.command, 40);
+            let command = crate::prefix::notice::quoted(&p.command, 40);
             let kept = if p.kept { " (kept)" } else { "" };
             format!("{} `{command}`{kept}", p.pid)
         })
@@ -781,64 +852,81 @@ pub fn format_note(processes: &[AgentProcess], idle_secs: u64) -> Option<String>
     ))
 }
 
-/// The note for this turn, excluding process groups of live shell handles.
+/// The note for this turn; a running shell is named by handle, not by pid.
 async fn turn_note(
     pool: &SqlitePool,
     agent_id: &str,
-    shell_leaders: &[u32],
+    shells: &[Shell],
     idle_secs: u64,
 ) -> Option<String> {
-    let processes: Vec<AgentProcess> = list(pool, agent_id)
-        .await
-        .into_iter()
-        .filter(|p| !shell_leaders.contains(&p.pgrp))
-        .collect();
-    format_note(&processes, idle_secs)
+    let running = || shells.iter().filter(|shell| shell.running);
+    let mut processes = list(pool, agent_id).await;
+    processes.retain(|p| !running().any(|shell| shell.leader == Some(p.pgrp)));
+    let note = format_note(&processes, idle_secs);
+    let held = running().filter(|shell| shell.managed);
+    let handles: Vec<&str> = held.map(|shell| shell.handle.as_str()).collect();
+    if handles.is_empty() {
+        return note;
+    }
+    let note = note.unwrap_or_else(|| format!("{NOTE_PREFIX} are all shell sessions."));
+    Some(format!(
+        "{note} Running shell handles: {}.",
+        handles.join(", ")
+    ))
 }
 
-/// The note to persist this turn, or `None` when the process set is unchanged
-/// since the agent's last persisted note.
+/// The note to persist this turn, or `None` when nothing changed since the
+/// agent's last persisted note.
 pub async fn changed_note(
     pool: &SqlitePool,
     agent_id: &str,
-    shell_leaders: &[u32],
+    shells: &[Shell],
     idle_secs: u64,
 ) -> Option<String> {
-    let current = turn_note(pool, agent_id, shell_leaders, idle_secs).await;
     let last = last_note(pool, agent_id).await;
-    match current {
-        Some(note) if last.as_deref() != Some(note.as_str()) => Some(note),
-        None if last.is_some_and(|last| last != NOTE_EXITED) => Some(NOTE_EXITED.to_owned()),
-        _ => None,
+    let last = last.as_deref().map_or(NOTE_EXITED, untagged);
+    let (last, told) = last.split_once(NOTE_LOST).unwrap_or((last, ""));
+    let lost = lost_shells(pool, agent_id, shells, told).await;
+    let mut note = turn_note(pool, agent_id, shells, idle_secs)
+        .await
+        .unwrap_or_else(|| NOTE_EXITED.to_owned());
+    if lost.is_empty() && note == last {
+        return None;
     }
+    if !lost.is_empty() {
+        note.push_str(&format!("{NOTE_LOST}{}.", lost.join(", ")));
+    }
+    Some(note)
 }
 
-/// Whether `message` is a persisted process note.
-pub fn is_note(message: &genai::chat::ChatMessage) -> bool {
-    message.role == genai::chat::ChatRole::User
-        && message.content.first_text().is_some_and(is_note_text)
+/// Older versions stored the tag that a notice is sent with.
+fn untagged(note: &str) -> &str {
+    note.trim_start_matches("[runtime] ")
 }
 
 /// Whether `text` is a process note, alone or as a coalesced part.
 pub fn is_note_text(text: &str) -> bool {
-    text.starts_with(NOTE_PREFIX)
+    untagged(text).starts_with(NOTE_PREFIX)
 }
 
-/// Read from history so a revert or compaction that drops it re-notes.
+/// Read from history so a revert or compaction that drops it re-notes. A copy
+/// has none of its own above the row that says it starts afresh.
 async fn last_note(pool: &SqlitePool, agent_id: &str) -> Option<String> {
     let json: String = sqlx::query_scalar(
         "SELECT message_json FROM agent_history
          WHERE agent_id = ? AND from_label = 'system' AND message_id IS NULL
-           AND message_json LIKE '%' || ? || '%'
+           AND (message_json LIKE '%' || ? || '%' OR message_json LIKE '%' || ? || '%')
          ORDER BY rowid DESC LIMIT 1",
     )
     .bind(agent_id)
     .bind(NOTE_PREFIX)
+    .bind(crate::fork_guidance::FRESH_START)
     .fetch_optional(pool)
     .await
     .ok()??;
     let message: genai::chat::ChatMessage = serde_json::from_str(&json).ok()?;
-    message.content.joined_texts()
+    let text = message.content.joined_texts()?;
+    text.contains(NOTE_PREFIX).then_some(text)
 }
 
 /// Owners in this instance with at least one live attributed process.

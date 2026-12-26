@@ -189,7 +189,9 @@ async fn restore_renames_collision_without_mixing_replacement_history() {
     assert_eq!(agent_row(&pool, replacement_id).await.title, "bob");
     let old = history(&pool, &dead.id).await;
     let new = history(&pool, replacement_id).await;
-    assert_eq!(old.len(), 1);
+    assert_eq!(old.len(), 2, "its own row, then the notice of its new name");
+    let notice = serde_json::to_string(&old[1]).unwrap();
+    assert!(notice.contains("restored as") && notice.contains("bob (1)"));
     assert_eq!(new.len(), 1);
     assert!(serde_json::to_string(&old).unwrap().contains("old history"));
     assert!(!serde_json::to_string(&old).unwrap().contains("new history"));

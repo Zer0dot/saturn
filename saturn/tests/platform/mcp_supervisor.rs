@@ -281,7 +281,15 @@ async fn status_mirroring_connecting_connected_disconnected() {
     );
 
     supervisor.deregister(&int.id).await;
-    assert_eq!(config().await["status"], "disconnected");
+    let after = config().await;
+    assert_eq!(after["status"], "disconnected");
+    // What the server offered outlives the connection.
+    let offered = after["available_tools"].as_array().unwrap();
+    assert!(offered.contains(&json!("echo")), "{offered:?}");
+    let row = db::get_integration(&pool, &int.id).await.unwrap().unwrap();
+    let tools = db::mcp_tools(&row);
+    let names: Vec<_> = tools.iter().map(|tool| json!(tool.name)).collect();
+    assert_eq!(&names, offered);
 }
 
 /// Regression: deleting an MCP integration must stop its supervised child.

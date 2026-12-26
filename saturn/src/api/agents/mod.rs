@@ -5,6 +5,7 @@ mod skills;
 mod validate;
 
 use super::AppState;
+use crate::prefix::{notice, NoticeKind};
 use axum::routing::{get, post};
 
 use as_user::use_skill_as_user;
@@ -17,13 +18,11 @@ use crud::{
 };
 use skills::{attach_agent_skill, detach_agent_skill, list_agent_skills};
 
-/// Appends a system-labelled notice to the agent's history and streams it,
-/// so the agent and its card learn of a change before the next compaction.
-async fn append_notice(state: &AppState, agent_id: &str, msg: genai::chat::ChatMessage) {
-    match crate::db::append_history_message(&state.pool, agent_id, &msg, None, Some("system")).await
-    {
-        Ok(row) => state.events.emit_history(agent_id, &msg, "system", &row),
-        Err(e) => tracing::warn!(agent_id = %agent_id, error = %e, "system notice append failed"),
+/// Tells the agent and its card of a change that its prompt states only from
+/// the next compaction. The change stands, so a failure is only logged.
+pub(super) async fn post_notice(state: &AppState, agent_id: &str, kind: NoticeKind, body: &str) {
+    if let Err(e) = notice::post(&state.pool, &state.events, agent_id, kind, body).await {
+        tracing::warn!(agent_id = %agent_id, error = %e, "system notice append failed");
     }
 }
 

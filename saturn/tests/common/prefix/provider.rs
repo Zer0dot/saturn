@@ -1,11 +1,13 @@
 //! The mock provider: scripted answers per dialect, a record of what was asked,
-//! and Anthropic's prefix check on thinking blocks.
+//! and the prefix check on Anthropic's thinking and OpenAI's reasoning.
 
 use super::{is_thinking, Canon, Rebuild, Seen, Wire};
 use crate::common::{anthropic_sse, drain, openai_chat_sse, openai_tool_call, sse_events};
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
 use saturn::context::count_tokens;
 use saturn::events::SystemEvent;
 use serde_json::{json, Value};
@@ -17,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-/// Anthropic's prefix fingerprint: tools, system, then turns, where a run of
-/// same-role messages is one turn and thinking is linked but not hashed.
+/// A prefix fingerprint: tools, system, then turns, where a run of same-role
+/// messages is one turn and thinking is linked but not hashed.
 #[derive(Clone)]
 struct Seal {
     hash: Sha256,
@@ -48,8 +50,7 @@ impl Seal {
     }
 
     fn sign(&mut self) -> String {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = format!("think-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let id = unique("think");
         let previous = self.last.replace(id.clone());
         let previous = previous.unwrap_or_else(|| "none".into());
         format!("{id}.{}.{previous}", self.prefix())
@@ -68,12 +69,20 @@ impl Seal {
         accepted
     }
 
-    /// Reads a request; returns the seal at its end and the paths of thinking
-    /// bound to another prefix.
-    fn read(canon: &Canon) -> (Self, Vec<String>) {
+    /// Reads a request; returns the seal at its end and the paths, or the ids
+    /// on Responses, of thinking bound to another prefix.
+    fn read(wire: Wire, canon: &Canon) -> (Self, Vec<String>) {
         let mut seal = Self::new(canon);
         let mut invalid = Vec::new();
         for (i, message) in canon.messages.iter().enumerate() {
+            if wire == Wire::Responses {
+                if message["type"] != "reasoning" {
+                    seal.hash.update(message.to_string());
+                } else if !seal.accepts(message["encrypted_content"].as_str().unwrap()) {
+                    invalid.push(message["id"].as_str().unwrap_or_default().into());
+                }
+                continue;
+            }
             seal.turn(message["role"].as_str().unwrap());
             for (j, block) in message["content"].as_array().unwrap().iter().enumerate() {
                 if !is_thinking(block) {
@@ -87,7 +96,13 @@ impl Seal {
     }
 }
 
+fn unique(kind: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("{kind}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 pub(super) type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Edit = Box<dyn Fn(&mut Vec<Value>) + Send>;
 
 /// One scripted provider answer; it carries private reasoning unless `bare`.
 #[derive(Default)]
@@ -97,11 +112,13 @@ pub struct Reply {
     blocks: Vec<Value>,
     raw: Option<String>,
     stop: Option<&'static str>,
-    status: Option<u16>,
+    refusal: Option<(u16, Value)>,
+    edit: Option<Edit>,
     usage: Option<f64>,
     bare: bool,
     unkept: bool,
     before: Option<Hook>,
+    midway: Option<Hook>,
 }
 
 pub fn text(text: &str) -> Reply {
@@ -131,8 +148,16 @@ pub fn calls(calls: Vec<(&str, Value)>) -> Reply {
 
 /// An HTTP error in place of an answer.
 pub fn failure(status: u16) -> Reply {
+    refusal(
+        status,
+        json!({"type":"invalid_request_error", "message":"scripted failure"}),
+    )
+}
+
+/// An HTTP error with these `error` fields in place of an answer.
+pub fn refusal(status: u16, error: Value) -> Reply {
     Reply {
-        status: Some(status),
+        refusal: Some((status, error)),
         unkept: true,
         ..Default::default()
     }
@@ -146,7 +171,8 @@ pub fn raw(stream: String) -> Reply {
     }
 }
 
-/// Anthropic content blocks verbatim; `thinking` blocks are signed on the way.
+/// Anthropic content blocks or Responses items verbatim, except that thinking
+/// is signed on the way.
 pub fn blocks(blocks: Vec<Value>) -> Reply {
     Reply {
         blocks,
@@ -162,6 +188,13 @@ impl Reply {
         self
     }
 
+    /// Runs `work` once this answer was handed over, perhaps before the runtime
+    /// has read it, and only then ends its stream.
+    pub fn midway(mut self, work: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.midway = Some(Box::pin(work));
+        self
+    }
+
     /// Puts `text` before the tool calls.
     pub fn saying(mut self, text: &str) -> Self {
         self.text = text.into();
@@ -170,6 +203,12 @@ impl Reply {
 
     pub fn stop(mut self, reason: &'static str) -> Self {
         self.stop = Some(reason);
+        self
+    }
+
+    /// Rewrites the events of a Responses stream before they leave.
+    pub fn streamed(mut self, edit: impl Fn(&mut Vec<Value>) + Send + 'static) -> Self {
+        self.edit = Some(Box::new(edit));
         self
     }
 
@@ -208,7 +247,8 @@ impl Reply {
         }
         seal.turn("assistant");
         let before = seal.last.clone();
-        for block in &mut blocks {
+        let fallback = blocks.iter().rposition(|b| b["type"] == "fallback");
+        for (index, block) in blocks.iter_mut().enumerate() {
             if is_thinking(block) {
                 block["signature"] = json!(seal.sign());
                 continue;
@@ -216,9 +256,45 @@ impl Reply {
             if block["type"] == "fallback" {
                 seal.last = before.clone();
             }
-            seal.hash.update(block.to_string());
+            // A declined block must not come back, so nothing is bound to it.
+            if !(is_declinable(block) && fallback.is_some_and(|at| index < at)) {
+                seal.hash.update(block.to_string());
+            }
         }
         blocks
+    }
+
+    /// The output items of a Responses answer, signed under `seal`.
+    fn items(&self, mut seal: Seal, first_id: usize) -> Vec<Value> {
+        let mut items = self.blocks.clone();
+        if items.is_empty() {
+            if !self.bare {
+                items.push(json!({"type":"reasoning", "summary":[]}));
+            }
+            if !self.text.is_empty() {
+                let text = json!({"type":"output_text", "text":self.text, "annotations":[]});
+                items.push(
+                    json!({"type":"message", "id":unique("msg"), "role":"assistant",
+                    "status":"completed", "content":[text]}),
+                );
+            }
+            for (index, (name, args)) in self.calls.iter().enumerate() {
+                let call_id = format!("call_{}", first_id + index);
+                items.push(
+                    json!({"type":"function_call", "id":unique("fc"), "call_id":call_id,
+                    "name":name, "arguments":args.to_string(), "status":"completed"}),
+                );
+            }
+        }
+        for item in &mut items {
+            if item["type"] == "reasoning" {
+                item["id"] = json!(unique("rs"));
+                item["encrypted_content"] = json!(seal.sign());
+            } else {
+                seal.hash.update(item.to_string());
+            }
+        }
+        items
     }
 
     fn stream(&self, wire: Wire, first_id: usize, tokens: usize) -> String {
@@ -227,7 +303,7 @@ impl Reply {
         }
         let named = |index: usize| format!("call_{}", first_id + index);
         match wire {
-            Wire::Anthropic => unreachable!("sealed blocks stream through anthropic_sse"),
+            Wire::Anthropic | Wire::Responses => unreachable!("sealed answers stream apart"),
             Wire::Gemini => {
                 let mut parts = Vec::new();
                 if !self.text.is_empty() {
@@ -245,33 +321,6 @@ impl Reply {
                     "usageMetadata":{"promptTokenCount":tokens}});
                 format!("data: {body}\n\n")
             }
-            Wire::Responses => {
-                let mut items = Vec::new();
-                if !self.bare {
-                    items.push(json!({"type":"reasoning", "id":"rs", "summary":[],
-                        "encrypted_content":"private"}));
-                }
-                for (index, (name, args)) in self.calls.iter().enumerate() {
-                    items.push(json!({"type":"function_call", "id":format!("fc{index}"),
-                        "call_id":named(index), "name":name, "arguments":args.to_string(),
-                        "status":"completed"}));
-                }
-                let mut events = Vec::new();
-                if !self.text.is_empty() {
-                    events.push(json!({"type":"response.output_text.delta", "delta":self.text}));
-                }
-                for (index, item) in items.iter().enumerate() {
-                    for kind in ["added", "done"] {
-                        events.push(json!({"type":format!("response.output_item.{kind}"),
-                            "output_index":index, "item":item}));
-                    }
-                }
-                events.push(
-                    json!({"type":"response.completed", "response":{"id":"fixture",
-                    "status":"completed", "model":"gpt-5.6", "output":items}}),
-                );
-                sse_events(&events)
-            }
             Wire::Chat | Wire::DeepSeek | Wire::Moonshot => {
                 let calls: Vec<Value> = self
                     .calls
@@ -279,7 +328,11 @@ impl Reply {
                     .enumerate()
                     .map(|(at, (name, args))| openai_tool_call(at, &named(at), name, args.clone()))
                     .collect();
-                let answer = openai_chat_sse(&self.text, &calls);
+                let mut answer = openai_chat_sse(&self.text, &calls);
+                if let Some(reason) = self.stop {
+                    let ended = |reason| format!("\"finish_reason\":\"{reason}\"");
+                    answer = answer.replace(&ended("stop"), &ended(reason));
+                }
                 if wire == Wire::Chat || self.bare {
                     return answer;
                 }
@@ -291,6 +344,54 @@ impl Reply {
     }
 }
 
+/// The event stream of a Responses answer with `items`.
+fn response_events(items: &[Value], removed: &[Value]) -> Vec<Value> {
+    let mut events = vec![json!({"type":"response.created", "response":{"id":"fixture"}})];
+    for (index, item) in items.iter().enumerate() {
+        let mut event = |kind: &str, field: &str, value: Value| {
+            events.push(
+                json!({"type":format!("response.{kind}"), "output_index":index,
+                "item_id":item["id"], field:value}),
+            );
+        };
+        let mut begun = item.clone();
+        if let Some(status) = begun.get_mut("status") {
+            *status = json!("in_progress");
+        }
+        let (mut deltas, mut kind) = (Vec::new(), "function_call_arguments.delta");
+        if let Some(content) = begun["content"].as_array_mut() {
+            for part in std::mem::take(content) {
+                let refusal = part["type"] == "refusal";
+                kind = if refusal {
+                    "refusal.delta"
+                } else {
+                    "output_text.delta"
+                };
+                deltas.push(part[if refusal { "refusal" } else { "text" }].clone());
+            }
+        }
+        if item["type"] == "function_call" {
+            deltas.push(std::mem::replace(&mut begun["arguments"], json!("")));
+        }
+        event("output_item.added", "item", begun);
+        deltas
+            .into_iter()
+            .for_each(|delta| event(kind, "delta", delta));
+        event("output_item.done", "item", item.clone());
+    }
+    events.push(
+        json!({"type":"response.completed", "response":{"id":"fixture",
+        "status":"completed", "model":"gpt-5.6", "output":items,
+        "input_transformations":removed}}),
+    );
+    events
+}
+
+/// Whether the API refuses to get `block` back from before a fallback.
+fn is_declinable(block: &Value) -> bool {
+    is_thinking(block) || block["type"] == "redacted_thinking" || block["type"] == "tool_use"
+}
+
 /// What a kept assistant turn looks like when sent back: a fallback leaves out
 /// the thinking and tool calls before it.
 fn returned(blocks: &[Value]) -> Value {
@@ -298,10 +399,7 @@ fn returned(blocks: &[Value]) -> Value {
     let kept: Vec<&Value> = blocks
         .iter()
         .enumerate()
-        .filter(|(index, block)| {
-            fallback.is_none_or(|at| *index >= at)
-                || !(is_thinking(block) || block["type"] == "tool_use")
-        })
+        .filter(|(index, block)| fallback.is_none_or(|at| *index >= at) || !is_declinable(block))
         .map(|(_, block)| block)
         .collect();
     json!({"role":"assistant", "content":kept})
@@ -316,8 +414,17 @@ pub(super) struct Desk {
     pub seen: Vec<Seen>,
     /// The next request may carry a new prompt and tool list.
     pub new_prompt: bool,
+    /// The next request goes to another destination, or follows a refusal of
+    /// private reasoning.
+    pub moved: bool,
+    /// Refuses a tool call without its reasoning, as Moonshot does.
+    pub demands_reasoning: bool,
     /// The running turn has to compact, once.
     pub compacting: bool,
+    /// The requests for a compaction summary.
+    pub summaries: Vec<String>,
+    /// What the next approval judge awaits before it allows its call.
+    pub judging: Option<Hook>,
     pub calls: usize,
 }
 
@@ -333,21 +440,32 @@ impl Desk {
     /// Records one request; returns the answer and what to await before it.
     pub fn receive(&mut self, body: Value) -> (Response, Option<Hook>) {
         let wire = self.wire;
-        let refuse = |status: u16, message: &str| {
-            let error = json!({"type":"invalid_request_error", "message":message});
+        let refuse = |status: u16, error: Value| {
             let status = StatusCode::from_u16(status).unwrap();
             (status, axum::Json(json!({"type":"error", "error":error}))).into_response()
         };
-        // Summaries are the only requests without tools.
+        // Only a judge and a summary are asked for without tools.
         if body["tools"].as_array().is_none_or(Vec::is_empty) {
-            return (summary(wire), None);
+            let streams = body["stream"] == true;
+            let judges = body.to_string().contains("[transcript]");
+            if let Some(work) = self.judging.take_if(|_| judges) {
+                let verdict = json!({"allow":true, "reason":"asked for"}).to_string();
+                return (completion(wire, streams, &verdict), Some(work));
+            }
+            let response = completion(wire, streams, "Summary of the earlier work.");
+            self.summaries.push(body.to_string());
+            return (response, None);
         }
+        assert!(body.get("instructions").is_none(), "it is not in the input");
         let compacted = self.compacted();
         let new_prompt = std::mem::take(&mut self.new_prompt);
+        let moved = std::mem::take(&mut self.moved);
         let allowed = if compacted && std::mem::take(&mut self.compacting) {
             Rebuild::Everything
         } else if new_prompt {
             Rebuild::Prompt
+        } else if moved {
+            Rebuild::Reasoning
         } else {
             Rebuild::Nothing
         };
@@ -356,14 +474,31 @@ impl Desk {
             compacted,
             allowed,
             rejected: false,
-            reply: None,
+            stale: false,
+            reply: Vec::new(),
             body,
         };
+        let is_bare = |row: &Value| {
+            row["tool_calls"].is_array() && row["reasoning_content"].as_str().is_none()
+        };
+        let mut rows = seen.body["messages"].as_array().into_iter().flatten();
+        if let Some(index) = rows.position(is_bare).filter(|_| self.demands_reasoning) {
+            let message = format!(
+                "thinking is enabled but reasoning_content is missing in assistant tool call \
+                 message at index {index}"
+            );
+            seen.rejected = true;
+            self.seen.push(seen);
+            let error = json!({"type":"invalid_request_error", "message":message});
+            return (refuse(400, error), None);
+        }
         let mut sealed = None;
-        if wire == Wire::Anthropic {
-            let (seal, invalid) = Seal::read(&Canon::of(wire, &seen.body));
+        if matches!(wire, Wire::Anthropic | Wire::Responses) {
+            let (seal, invalid) = Seal::read(wire, &Canon::of(wire, &seen.body));
             let mode = &seen.body["thinking"]["block_binding"]["prefix_mismatch_behavior"];
-            if let (Some(path), false) = (invalid.first(), mode == "drop_block") {
+            seen.stale = wire == Wire::Responses && !invalid.is_empty();
+            let strict = wire == Wire::Anthropic && mode != "drop_block";
+            if let Some(path) = invalid.first().filter(|_| strict) {
                 let message = format!(
                     "{path}: Invalid `signature` in `thinking` block. The block is bound to a \
                      different conversation. Remove the block, or set \
@@ -371,29 +506,49 @@ impl Desk {
                 );
                 seen.rejected = true;
                 self.seen.push(seen);
-                return (refuse(400, &message), None);
+                let error = json!({"type":"invalid_request_error", "message":message});
+                return (refuse(400, error), None);
             }
             sealed = Some((seal, invalid));
         }
         let Some(mut reply) = self.script.pop_front() else {
             self.seen.push(seen);
-            return (refuse(400, "unscripted provider request"), None);
+            return (refuse(400, json!("unscripted provider request")), None);
         };
         let first_id = self.calls;
         self.calls += reply.calls.len();
         let hook = reply.before.take();
-        if let Some(status) = reply.status {
+        if let Some((status, error)) = reply.refusal {
+            self.moved = status == 404 || error["code"] == "invalid_encrypted_content";
             self.seen.push(seen);
-            return (refuse(status, "scripted failure"), hook);
+            return (refuse(status, error), hook);
         }
         let tokens = reply.usage.map_or(1, |ratio| {
             (count_tokens(&seen.body.to_string()) as f64 * ratio) as usize
         });
         let stream = match sealed {
-            Some((seal, invalid)) => {
+            Some((seal, invalid)) if wire == Wire::Responses && reply.raw.is_none() => {
+                let items = reply.items(seal, first_id);
+                let removed: Vec<Value> = invalid
+                    .iter()
+                    .map(|id| {
+                        json!({"type":"reasoning", "id":id, "action":"removed",
+                            "reason":"prefix_mismatch"})
+                    })
+                    .collect();
+                let mut events = response_events(&items, &removed);
+                if let Some(edit) = &reply.edit {
+                    edit(&mut events);
+                }
+                if !reply.unkept {
+                    seen.reply = items;
+                }
+                sse_events(&events)
+            }
+            Some((seal, invalid)) if wire == Wire::Anthropic => {
                 let blocks = reply.sealed(seal, first_id);
                 if !reply.unkept {
-                    seen.reply = Some(returned(&blocks));
+                    seen.reply = vec![returned(&blocks)];
                 }
                 let dropped: Vec<Value> = invalid
                     .iter()
@@ -411,31 +566,42 @@ impl Desk {
                 let (_, rest) = stream.split_once("\n\n").unwrap();
                 sse_events(&[start]) + rest
             }
-            None => reply.stream(wire, first_id, tokens),
+            _ => reply.stream(wire, first_id, tokens),
         };
         self.seen.push(seen);
-        (event_stream(stream), hook)
+        let Some(work) = reply.midway else {
+            return (event_stream(stream), hook);
+        };
+        let end = futures::stream::once(work).map(|()| String::new());
+        let stream = futures::stream::iter([stream]).chain(end);
+        let body = Body::from_stream(stream.map(Ok::<_, std::convert::Infallible>));
+        (event_stream(body), hook)
     }
 }
 
-fn event_stream(body: String) -> Response {
+fn event_stream(body: impl IntoResponse) -> Response {
     ([("content-type", "text/event-stream")], body).into_response()
 }
 
-/// A compaction summary in `wire`'s reply shape.
-fn summary(wire: Wire) -> Response {
-    const TEXT: &str = "Summary of the earlier work.";
+/// An answer of `text` alone in `wire`'s reply shape.
+fn completion(wire: Wire, streams: bool, text: &str) -> Response {
+    if streams {
+        assert_eq!(wire, Wire::Responses, "no other summary is streamed");
+        let said = json!({"type":"message", "id":"msg_summary", "role":"assistant",
+            "status":"completed", "content":[{"type":"output_text", "text":text}]});
+        return event_stream(sse_events(&response_events(&[said], &[])));
+    }
     let body = match wire {
         Wire::Anthropic => json!({"id":"summary", "type":"message", "role":"assistant",
-            "model":"fixture", "content":[{"type":"text", "text":TEXT}],
+            "model":"fixture", "content":[{"type":"text", "text":text}],
             "stop_reason":"end_turn", "usage":{"input_tokens":1, "output_tokens":2}}),
         Wire::Gemini => json!({"candidates":[{"finishReason":"STOP",
-            "content":{"role":"model", "parts":[{"text":TEXT}]}}]}),
-        Wire::Responses => {
-            return event_stream(text(TEXT).stream(wire, 0, 1));
-        }
+            "content":{"role":"model", "parts":[{"text":text}]}}]}),
+        Wire::Responses => json!({"id":"summary", "status":"completed", "model":"gpt-5.6",
+            "output":[{"type":"message", "id":"msg_summary", "role":"assistant",
+                "content":[{"type":"output_text", "text":text}]}]}),
         _ => json!({"id":"summary", "object":"chat.completion", "model":"fixture",
-            "choices":[{"index":0, "message":{"role":"assistant", "content":TEXT},
+            "choices":[{"index":0, "message":{"role":"assistant", "content":text},
                 "finish_reason":"stop"}]}),
     };
     axum::Json(body).into_response()

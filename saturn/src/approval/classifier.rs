@@ -2,7 +2,7 @@
 
 use super::{fail_closed, Authority, Decision, DecisionSource};
 use futures::future::BoxFuture;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatRole, ContentPart};
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatRole, ContentPart, ToolCall};
 use std::time::Duration;
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
@@ -350,13 +350,19 @@ fn render(
     }
 }
 
+/// The tool that `call` ran and its arguments, also through `use_tool`.
+fn ran(call: &ToolCall) -> (&str, &serde_json::Value) {
+    let (tool, args) = (call.fn_name.as_str(), &call.fn_arguments);
+    crate::tools::tool_package::passed_on(tool, args).unwrap_or((tool, args))
+}
+
 /// The newest transcript messages, each part redacted.
 fn render_tail(transcript: &[ChatMessage]) -> String {
     let mut calls: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for message in transcript {
         for part in message.content.parts() {
             if let ContentPart::ToolCall(call) = part {
-                calls.insert(&call.call_id, &call.fn_name);
+                calls.insert(&call.call_id, ran(call).0);
             }
         }
     }
@@ -379,11 +385,10 @@ fn render_tail(transcript: &[ChatMessage]) -> String {
         for part in message.content.parts() {
             let text = match part {
                 ContentPart::Text(text) => super::redact::text(text),
-                ContentPart::ToolCall(call) => format!(
-                    "call {}({})",
-                    call.fn_name,
-                    super::redact::call_args(&call.fn_name, &call.fn_arguments)
-                ),
+                ContentPart::ToolCall(call) => {
+                    let (tool, args) = ran(call);
+                    format!("call {tool}({})", super::redact::call_args(tool, args))
+                }
                 ContentPart::ToolResponse(response) => {
                     let tool = response
                         .fn_name
@@ -1027,7 +1032,7 @@ mod tests {
 
     #[test]
     fn transcript_tool_history_reaches_judges_without_secrets() {
-        use genai::chat::{ToolCall, ToolResponse};
+        use genai::chat::ToolResponse;
         let config = ToolCall {
             call_id: "c1".into(),
             fn_name: "create_http_integration".into(),
@@ -1044,20 +1049,34 @@ mod tests {
             fn_arguments: serde_json::json!({"name": "ci"}),
             thought_signatures: None,
         };
-        let transcript = vec![
-            ChatMessage::from(vec![config, hook]),
-            ChatMessage::from(ToolResponse::new(
-                "c2",
-                r#"{"url":"https://s.example/webhooks/whk-secret-1"}"#,
-            )),
-            ChatMessage::from(ToolResponse::new("c1", "created https://u:pw-1@h/x")),
-        ];
-        let prompt = build_prompt("r", &[], &transcript, "bash", "x");
-        for secret in ["sk-query-1", "sk-header-1", "whk-secret-1", "pw-1"] {
-            assert!(!prompt.user.contains(secret), "{secret} reached the judge");
-        }
-        assert!(prompt.user.contains("create_http_integration"));
-        assert!(prompt.user.contains("X-Api-Key"));
+        let passed_on = |call: &ToolCall| ToolCall {
+            fn_name: "use_tool".into(),
+            fn_arguments: serde_json::json!({
+                "name": format!("tool:{}", call.fn_name),
+                "arguments": call.fn_arguments,
+            }),
+            ..call.clone()
+        };
+        let direct = vec![config, hook];
+        let wrapped = direct.iter().map(passed_on).collect();
+        let [direct, wrapped] = [direct, wrapped].map(|calls: Vec<ToolCall>| {
+            let transcript = [
+                ChatMessage::from(calls),
+                ChatMessage::from(ToolResponse::new(
+                    "c2",
+                    r#"{"url":"https://s.example/webhooks/whk-secret-1"}"#,
+                )),
+                ChatMessage::from(ToolResponse::new("c1", "created https://u:pw-1@h/x")),
+            ];
+            let prompt = build_prompt("r", &[], &transcript, "bash", "x");
+            for secret in ["sk-query-1", "sk-header-1", "whk-secret-1", "pw-1"] {
+                assert!(!prompt.user.contains(secret), "{secret} reached the judge");
+            }
+            assert!(prompt.user.contains("create_http_integration"));
+            assert!(prompt.user.contains("X-Api-Key"));
+            render_tail(&transcript)
+        });
+        assert_eq!(direct, wrapped);
     }
 
     #[test]

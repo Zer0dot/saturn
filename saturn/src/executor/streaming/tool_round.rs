@@ -6,7 +6,7 @@ use crate::db::{self, Agent};
 use crate::executor::llm_retry::latched_interrupt;
 use crate::executor::message_builder::{self, build_tool_results_message};
 use crate::executor::tool_approval_retry::{self, BlockedWrites, DeniedWrite};
-use crate::executor::tool_artifacts::ToolArtifacts;
+use crate::executor::tool_artifacts::Target;
 use crate::executor::turn_log::Row;
 use crate::executor::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
@@ -16,7 +16,8 @@ use crate::executor::utilities::{
 use crate::executor::{approval_gate, ExecutorContext, ExecutorError};
 use crate::github_app::GithubAuth;
 use crate::interrupt::InterruptCause;
-use crate::tools::{self, ToolContext, ToolResult};
+use crate::prefix::Prefix;
+use crate::tools::{self, tool_package, ToolContext, ToolResult};
 use genai::chat::{ChatMessage, ContentPart, MessageContent, ToolCall, ToolResponse};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -48,7 +49,7 @@ pub(super) struct ToolRound<'a> {
     pub(super) communication_reply: Option<&'a db::CommunicationReplyEvent>,
     pub(super) publisher: Option<&'a Publisher>,
     pub(super) github: Option<&'a GithubAuth>,
-    pub(super) artifacts: &'a ToolArtifacts,
+    pub(super) prefix: &'a Prefix,
     pub(super) tool_round: u32,
     pub(super) reply: ChatMessage,
     pub(super) calls: &'a [ToolCall],
@@ -72,7 +73,7 @@ impl ExecutorContext {
             communication_reply,
             publisher,
             github,
-            artifacts,
+            prefix,
             tool_round,
             reply,
             calls,
@@ -85,12 +86,21 @@ impl ExecutorContext {
             failed_call_counter,
             blocked_writes,
         } = memory;
+        // Tools whose task description is a label, not an argument.
+        let labeled = &prefix.tools.labeled;
         let mut row = Row::new(reply, "self");
-        row.meta.task_labels = tools::task_metadata::labels(calls, &artifacts.labeled);
+        row.meta.task_labels = tools::task_metadata::labels(calls, labeled);
         self.commit_row(&agent.id, messages, row).await?;
         // Approval judges a call against the conversation before this reply.
         let (reply, transcript) = messages.split_last().expect("the reply was just appended");
 
+        // Integrations may change while the turn runs: calls to them read anew.
+        let own = self.own_tools_for(&agent.id, prefix, calls).await;
+        let none = (Vec::new(), HashMap::new());
+        let (integrations, mcp_names) = match &own {
+            Some(Ok(own)) => (&own.live.integrations, &own.live.mcp),
+            _ => (&none.0, &none.1),
+        };
         let tool_ctx = ToolContext {
             pool: &self.pool,
             agent_id: &agent.id,
@@ -104,7 +114,7 @@ impl ExecutorContext {
             sandbox: &self.sandbox,
             protected_paths: &self.protected_paths,
             uploads_dir: &self.uploads_dir,
-            injected_integrations: &artifacts.integrations,
+            injected_integrations: integrations,
             resolved_tiers: &self.resolved_tiers,
             workspace_dir: self.workspace_dir.as_deref(),
             shared_dir: self.shared_dir.as_deref(),
@@ -113,7 +123,7 @@ impl ExecutorContext {
             credential_key: &self.credential_key,
             mcp: &self.mcp,
             demos: self.demos.clone(),
-            mcp_namespace_map: &artifacts.mcp,
+            mcp_namespace_map: mcp_names,
             ephemeral_parent_id: agent.ephemeral_parent_id.as_deref(),
             is_skill_scout: agent.is_skill_scout,
             interrupt_map: &self.interrupt_map,
@@ -122,12 +132,11 @@ impl ExecutorContext {
         };
         let mut tool_responses = Vec::new();
         let mut activity = tools::ToolActivity::default();
-        let mut pending_binary_parts: Vec<ContentPart> = Vec::new();
-        // Parallel to `pending_binary_parts`: real source path per part.
-        let mut pending_binary_src_paths: Vec<String> = Vec::new();
+        // Read by tools and stored after their results, in one row.
+        let mut media: Vec<ContentPart> = Vec::new();
         let mut tool_loop_interrupted = None;
-        // Read after the response, whose usage recalibrates the ratio.
-        let input_budget = self.input_budget().min(120_000);
+        let mut mutated = false;
+        let window = self.context_config.max_tokens.min(120_000);
 
         for call in calls {
             if let Some(cause) = latched_interrupt(interrupt_rx) {
@@ -135,18 +144,21 @@ impl ExecutorContext {
                 break;
             }
 
-            let dispatch_args = tools::task_metadata::arguments(
+            let given = tools::task_metadata::arguments(
                 &call.fn_arguments,
-                artifacts.labeled.contains(&call.fn_name),
+                labeled.contains(&call.fn_name),
             );
-            debug!(
-                "Tool: {} args: {}",
-                call.fn_name,
-                redact_tool_args(&dispatch_args)
-            );
+            let Target {
+                name,
+                args: dispatch_args,
+                answer,
+            } = Target::of(&prefix.tools.routes, own.as_ref(), &call.fn_name, &given);
+            let name = name.as_str();
+            mutated |= tools::spec(name).is_some_and(|spec| spec.mutates_integrations);
+            debug!("Tool: {name} args: {}", redact_tool_args(&dispatch_args));
 
             let stubbed = cut_off.get(&call.call_id);
-            let call_fp = args_fingerprint(&call.fn_name, stubbed.unwrap_or(&dispatch_args));
+            let call_fp = args_fingerprint(name, stubbed.unwrap_or(&dispatch_args));
             let mut receipt = tools::Receipt {
                 call_id: &call.call_id,
                 ..Default::default()
@@ -155,7 +167,7 @@ impl ExecutorContext {
                 ToolResult::Error(CUT_OFF_TOOL_ERROR.to_string())
             } else if let Some(err) = check_send_message_dup_cap(
                 send_message_dup_counter,
-                &call.fn_name,
+                name,
                 &dispatch_args,
                 self.tools_config.max_same_target_send_messages_per_turn,
             ) {
@@ -168,9 +180,11 @@ impl ExecutorContext {
                 ToolResult::Error(err)
             } else if stubbed.is_some() {
                 ToolResult::Error(INCOMPLETE_TOOL_ERROR.to_string())
+            } else if let Some(answer) = answer {
+                answer
             } else {
                 let verdict = async {
-                    if call.fn_name == tool_approval_retry::TOOL {
+                    if name == tool_approval_retry::TOOL {
                         let user = approval_user.ok_or_else(|| {
                             ToolResult::Error(
                                 "Tool approval requires this turn's single originating human"
@@ -182,21 +196,16 @@ impl ExecutorContext {
                             .map_err(|error| ToolResult::Error(error.into()))?;
                         return self
                             .wait_for_write_approval(
-                                agent,
-                                user,
-                                claimed,
-                                &tool_ctx,
-                                transcript,
-                                &artifacts.mcp,
+                                agent, user, claimed, &tool_ctx, transcript, mcp_names,
                             )
                             .await
                             .map(|(write, expires)| ToolInvocation::Retry(write, expires))
                             .map_err(ToolResult::Error);
                     }
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let protected = if call.fn_name == "bash" && tools::agent_ns::is_native() {
+                    let protected = if name == "bash" && tools::agent_ns::is_native() {
                         let judges = crate::approval::JudgeSource::default();
-                        let gate = self.approval_ctx(agent, &judges, transcript, &artifacts.mcp);
+                        let gate = self.approval_ctx(agent, &judges, transcript, mcp_names);
                         Box::pin(tools::protected_build::prepare(
                             &gate,
                             &tool_ctx.config.bash,
@@ -219,16 +228,16 @@ impl ExecutorContext {
                         None
                     };
                     let candidate = if approval_user.is_some() {
-                        DeniedWrite::capture(&tool_ctx, &call.fn_name, &dispatch_args).await
+                        DeniedWrite::capture(&tool_ctx, name, &dispatch_args).await
                     } else {
                         None
                     };
                     let (decision, scope) = Box::pin(self.judge_tool(
                         agent,
-                        &call.fn_name,
+                        name,
                         &dispatch_args,
                         transcript,
-                        &artifacts.mcp,
+                        mcp_names,
                         communication_reply,
                     ))
                     .await;
@@ -248,21 +257,21 @@ impl ExecutorContext {
                 let latch = interrupt_rx.clone();
                 let activity = &mut activity;
                 let dispatch_args_ref = &dispatch_args;
-                let (tool_ctx, mcp_namespace_map) = (&tool_ctx, &artifacts.mcp);
+                let tool_ctx = &tool_ctx;
                 let current = &mut receipt;
+                let own = own.as_ref();
                 let dispatch = move |invocation| async move {
+                    if let Some(refusal) = self.refuse_detached(&agent.id, own, name).await {
+                        return refusal;
+                    }
                     current.state = tools::DispatchState::Unknown;
                     let retry;
                     let (name, args, approved, http, expires) = match invocation {
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
                         ToolInvocation::Protected(build) => return build.run().await,
-                        ToolInvocation::Current(scope) => (
-                            call.fn_name.as_str(),
-                            dispatch_args_ref,
-                            scope.file,
-                            scope.http,
-                            None,
-                        ),
+                        ToolInvocation::Current(scope) => {
+                            (name, dispatch_args_ref, scope.file, scope.http, None)
+                        }
                         ToolInvocation::Retry(write, expires) => {
                             retry = write;
                             (
@@ -292,7 +301,7 @@ impl ExecutorContext {
                         }
                         result
                     } else if name == "use_tool" {
-                        let mut gate = self.approval_broker(agent, transcript, mcp_namespace_map);
+                        let mut gate = self.approval_broker(agent, transcript, mcp_names);
                         gate.interrupt = Some(latch);
                         crate::approval::with_broker(gate, run).await
                     } else {
@@ -317,15 +326,12 @@ impl ExecutorContext {
             let content = match &mut result {
                 ToolResult::Success(v) => {
                     if matches!(receipt.state, tools::DispatchState::Shell(_))
-                        || matches!(
-                            call.fn_name.as_str(),
-                            "shell_read" | "shell_write" | "shell_kill"
-                        )
+                        || matches!(name, "shell_read" | "shell_write" | "shell_kill")
                     {
-                        tools::shell_sessions::bound_preview(v, input_budget / 4);
+                        tools::shell_sessions::bound_preview(v, window / 4);
                     }
                     let s = v.to_string();
-                    debug!("Tool result: {} -> ok ({}B)", call.fn_name, s.len());
+                    debug!("Tool result: {name} -> ok ({}B)", s.len());
                     s
                 }
                 ToolResult::SuccessWithBinary(v, parts) => {
@@ -336,24 +342,26 @@ impl ExecutorContext {
                         .and_then(|p| p.as_str())
                         .or_else(|| v.get("filename").and_then(|p| p.as_str()))
                         .unwrap_or("unknown");
-                    pending_binary_src_paths
-                        .extend(std::iter::repeat_n(path.to_string(), parts.len()));
-                    pending_binary_parts.extend(parts.clone());
+                    media.extend(message_builder::row_of_media(
+                        parts.clone(),
+                        self.media_target().await,
+                        &self.uploads_dir,
+                        &vec![path.to_string(); parts.len()],
+                    ));
                     let s = v.to_string();
                     debug!(
-                        "Tool result: {} -> ok+binary ({}B, {} parts)",
-                        call.fn_name,
+                        "Tool result: {name} -> ok+binary ({}B, {} parts)",
                         s.len(),
                         parts.len()
                     );
                     s
                 }
                 ToolResult::Error(e) => {
-                    warn!("Tool result: {} -> ERROR: {}", call.fn_name, e);
+                    warn!("Tool result: {name} -> ERROR: {e}");
                     let value = if let tools::DispatchState::Shell(session) = &receipt.state {
                         let mut value = session.snapshot();
                         value["error"] = serde_json::json!(e);
-                        tools::shell_sessions::bound_preview(&mut value, input_budget / 4);
+                        tools::shell_sessions::bound_preview(&mut value, window / 4);
                         value
                     } else {
                         serde_json::json!({"error":e})
@@ -362,24 +370,18 @@ impl ExecutorContext {
                 }
             };
 
-            let content =
-                context::ingress::bound_text(&content, input_budget, Some(self.archive()))?;
-            let content = cap_tool_response(content, &call.fn_name);
+            let content = context::ingress::bound_text(&content, window, Some(self.archive()))?;
+            let content = cap_tool_response(content, name);
             // Scene receipts can be paginated separately from their calls.
             let mut response = ToolResponse::new(call.call_id.clone(), content);
-            if call.fn_name == "publish_scene" {
-                response.fn_name = Some(call.fn_name.clone());
+            if name == "publish_scene" {
+                response.fn_name = Some(name.to_owned());
             }
             tool_responses.push(response);
             if let Some(view) = publisher {
-                let binary = (!pending_binary_parts.is_empty()).then(|| {
-                    message_builder::tool_binary_history_references(
-                        &pending_binary_parts,
-                        &self.uploads_dir,
-                        &pending_binary_src_paths,
-                    )
-                });
-                view.tools(reply, calls, &tool_responses, binary);
+                let media = (!media.is_empty())
+                    .then(|| ChatMessage::user(MessageContent::from_parts(media.clone())));
+                view.tools(reply, calls, &tool_responses, media);
             }
         }
 
@@ -390,15 +392,15 @@ impl ExecutorContext {
                 } else {
                     &tools::DispatchState::NotStarted
                 };
-                if let Some(payload) =
-                    interrupted_tool_result_payload(&remaining.fn_name, *cause, state)
-                {
+                let passed_on =
+                    tool_package::passed_on(&remaining.fn_name, &remaining.fn_arguments);
+                let name = passed_on.map_or(remaining.fn_name.as_str(), |(name, _)| name);
+                if let Some(payload) = interrupted_tool_result_payload(name, *cause, state) {
                     tool_responses.push(ToolResponse::new(remaining.call_id.clone(), payload));
                 }
             }
         }
-        let mut row = Row::new(build_tool_results_message(tool_responses.clone()), "self");
-        row.live = Some(tool_responses.into_iter().map(ChatMessage::from).collect());
+        let mut row = Row::new(build_tool_results_message(tool_responses), "self");
         let mut waiters = HashSet::new();
         activity
             .awaiting_authorization
@@ -425,29 +427,17 @@ impl ExecutorContext {
                 .map(ControlFlow::Break);
         }
 
-        // genai serializes binary parts only on user messages. The row keeps
-        // the real source path; the outgoing copy is gated by the destination
-        // model.
-        if !pending_binary_parts.is_empty() {
-            let retained = message_builder::tool_binary_history_references(
-                &pending_binary_parts,
-                &self.uploads_dir,
-                &pending_binary_src_paths,
-            );
-            let outgoing = ChatMessage::user(MessageContent::from_parts(
-                message_builder::prepare_binaries_for_provider(
-                    pending_binary_parts,
-                    self.media_target().await,
-                    &self.uploads_dir,
-                    &pending_binary_src_paths,
-                ),
-            ));
-            let mut row = Row::new(retained, "self");
-            row.live = Some(vec![outgoing]);
+        // genai serializes binary parts only on user messages.
+        if !media.is_empty() {
+            let media = ChatMessage::user(MessageContent::from_parts(media));
+            let mut row = Row::new(media, "self");
             row.quiet = true;
             self.commit_row(&agent.id, messages, row).await?;
         }
         self.commit_queued_notices(&agent.id, messages).await;
+        if mutated {
+            self.commit_tool_news(&agent.id, prefix, messages).await;
+        }
         Ok(ControlFlow::Continue(()))
     }
 }

@@ -75,7 +75,9 @@ impl Canvas {
         match self.access(agent_id).await {
             GithubAccess::Granted(auth) => auth.effective_repos,
             GithubAccess::NoRepositories { .. } => Some(Vec::new()),
-            GithubAccess::Unavailable => panic!("no GitHub access for {agent_id}"),
+            GithubAccess::Unavailable | GithubAccess::Unknown => {
+                panic!("no GitHub access for {agent_id}")
+            }
         }
     }
 }
@@ -274,6 +276,49 @@ async fn pat_or_repo_pool_read_errors_never_reach_the_app_identity() {
             .unwrap();
         let auth = resolve_with_app(&pool, &server, db::DEFAULT_CANVAS_ID).await;
         assert!(auth.is_none(), "{table} read error must fail closed");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_or_mint_says_nothing_about_the_access() {
+    let missing = ["github_pat", "github_installation", "github_repo_pool"];
+    for broken in missing.into_iter().chain(["github_agent_repo", "mint", ""]) {
+        let pool = crate::test_support::pool().await;
+        let agent = crate::test_support::agent(&pool, "a").await.id;
+        connect_installation(&pool, 42).await;
+        choose(
+            &pool,
+            42,
+            db::RepoPoolMode::Selected,
+            &[repo(8, "acme/api")],
+        )
+        .await;
+        db::add_agent_repo_extra(&pool, &agent, &repo(7, "acme/site"))
+            .await
+            .unwrap();
+        let refused = if broken == "mint" {
+            vec![7]
+        } else {
+            Vec::new()
+        };
+        let cache = Mints::default().cache_without(&refused);
+        if broken.starts_with("github") {
+            sqlx::query(&format!("DROP TABLE {broken}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // No server listens here: the installation cannot be listed either.
+        let cfg = GithubConfig {
+            api_base: "http://127.0.0.1:9".into(),
+            ..app_config(db::DEFAULT_CANVAS_ID)
+        };
+        let access = resolve_github_access(&pool, &key(), &cfg, &cache, &agent).await;
+        let repos = access.fact().map(|fact| fact["repos"].clone());
+        let expected = broken
+            .is_empty()
+            .then(|| serde_json::json!(["acme/site", "acme/api"]));
+        assert_eq!(repos, expected, "{broken}");
     }
 }
 
@@ -665,4 +710,151 @@ async fn a_clear_with_nothing_connected_never_reopens_the_default_canvas() {
     connect_installation(&default.pool, 44).await;
     assert_eq!(mode(44).await, db::RepoPoolMode::All);
     assert!(host.mints.taken().is_empty());
+}
+
+/// What a prompt says of the parent's access never becomes a credential.
+#[tokio::test]
+async fn no_fork_or_copy_mints_for_the_grants_of_its_parent() {
+    use crate::skills::run::{spawn_skill_fork, SkillForkParams};
+    use crate::skills::scout::{spawn_scout_fork, Review};
+    use crate::trigger_fork::{spawn_trigger_fork, TriggerForkContext};
+
+    let pool = crate::test_support::pool().await;
+    let parent = crate::test_support::agent(&pool, "parent").await;
+    connect_installation(&pool, 42).await;
+    let shared = [repo(8, "acme/api")];
+    choose(&pool, 42, db::RepoPoolMode::Selected, &shared).await;
+    db::add_agent_repo_extra(&pool, &parent.id, &repo(7, "acme/site"))
+        .await
+        .unwrap();
+    let config = crate::Config {
+        github: app_config(db::DEFAULT_CANVAS_ID),
+        ..Default::default()
+    };
+    let mut executor = crate::executor::ExecutorContext::for_tests(pool.clone(), config);
+    let (events, map) = (executor.events.clone(), executor.interrupt_map.clone());
+    let workspace = crate::config::WorkspaceConfig {
+        enabled: false,
+        ..Default::default()
+    };
+
+    let mut heirs = Vec::new();
+    for kind in ["schedule", "watcher", "webhook"] {
+        let trigger = db::create_integration(
+            &pool, kind, kind, kind, "{}", true, "shared", "user", "system",
+        );
+        let ctx = TriggerForkContext {
+            pool: &pool,
+            events: &events,
+            interrupt_map: &map,
+            workspace: &workspace,
+        };
+        let trigger = trigger.await.unwrap();
+        let fork = spawn_trigger_fork(ctx, &trigger, "due", "due", &parent).await;
+        heirs.push((kind, fork.unwrap()));
+    }
+    for (kind, review) in [
+        ("skill scout", Review::Skill),
+        ("tool scout", Review::Tool { pins: Vec::new() }),
+    ] {
+        let scout = spawn_scout_fork(review, &pool, &events, &map, &workspace, &parent, 60);
+        heirs.push((kind, scout.await.unwrap()));
+    }
+    let skill = SkillForkParams {
+        skill_name: "notes",
+        rendered_body: "Write notes.",
+        allowed_tools: &[],
+        asker: db::MessageSender::Agent(parent.id.clone()),
+        caller_label: parent.id.clone(),
+        parent_agent_id: &parent.id,
+        snapshot: None,
+        model: None,
+        model_tier: None,
+        workstream: None,
+        callback_ping_interval: 60,
+        skills_dir: "/nonexistent",
+        workspace_root: None,
+        bash_user: None,
+    };
+    let Ok((skill, _)) = spawn_skill_fork(&pool, &events, skill).await else {
+        panic!("no skill fork")
+    };
+    heirs.push(("skill", skill.id));
+    let asker = db::MessageSender::User("u".into());
+    let ask = db::create_initial_ask(&pool, &parent, &asker, "why?", &[], 60, None);
+    let ask = ask.await.unwrap().fork;
+    let promoted = db::materialize_persistent_fork(&pool, &ask, "promoted");
+    heirs.push(("promoted", promoted.await.unwrap().id));
+    heirs.push(("ask", ask.id));
+    let copy = db::duplicate_persistent_agent(&pool, &parent, "copy", None).await;
+    heirs.push(("duplicate", copy.unwrap().id));
+
+    let mut minted = async |id: &str| {
+        let mints = Mints::default();
+        executor.github_token_cache = mints.cache();
+        let agent = db::get_agent(&pool, id).await.unwrap().unwrap();
+        let access = executor.resolve_github_access(&agent).await;
+        assert!(access.auth().is_some(), "{id}");
+        mints.taken()
+    };
+    assert_eq!(minted(&parent.id).await, [(42, vec![7, 8])]);
+    for (kind, id) in &heirs {
+        assert_eq!(minted(id).await, [(42, vec![8])], "{kind}");
+    }
+    let (_, fork) = &heirs[0];
+    db::add_agent_repo_extra(&pool, fork, &repo(9, "acme/docs"))
+        .await
+        .unwrap();
+    assert_eq!(minted(fork).await, [(42, vec![8, 9])], "its own grant");
+}
+
+#[tokio::test]
+async fn a_skill_run_has_no_grant_of_its_host_with_or_without_its_history() {
+    use crate::skills::run::{spawn_skill_fork, SkillForkParams};
+
+    let pool = crate::test_support::pool().await;
+    let host = crate::test_support::agent(&pool, "host").await;
+    connect_installation(&pool, 42).await;
+    choose(
+        &pool,
+        42,
+        db::RepoPoolMode::Selected,
+        &[repo(8, "acme/api")],
+    )
+    .await;
+    db::add_agent_repo_extra(&pool, &host.id, &repo(7, "acme/site"))
+        .await
+        .unwrap();
+    let config = crate::Config {
+        github: app_config(db::DEFAULT_CANVAS_ID),
+        ..Default::default()
+    };
+    let mut executor = crate::executor::ExecutorContext::for_tests(pool.clone(), config);
+    let events = executor.events.clone();
+    for snapshot in [None, Some(1)] {
+        let params = SkillForkParams {
+            skill_name: "notes",
+            rendered_body: "Write notes.",
+            allowed_tools: &[],
+            asker: db::MessageSender::Agent(host.id.clone()),
+            caller_label: host.id.clone(),
+            parent_agent_id: &host.id,
+            snapshot,
+            model: None,
+            model_tier: None,
+            workstream: None,
+            callback_ping_interval: 60,
+            skills_dir: "/nonexistent",
+            workspace_root: None,
+            bash_user: None,
+        };
+        let Ok((run, _)) = spawn_skill_fork(&pool, &events, params).await else {
+            panic!("no skill fork")
+        };
+        let mints = Mints::default();
+        executor.github_token_cache = mints.cache();
+        let access = executor.resolve_github_access(&run).await;
+        assert!(access.auth().is_some(), "{snapshot:?}");
+        assert_eq!(mints.taken(), [(42, vec![8])], "{snapshot:?}");
+    }
 }

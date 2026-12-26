@@ -40,7 +40,8 @@ pub struct Spec {
     pub(super) run: Run,
     pub tier: Tier,
     pub fork: Fork,
-    /// A call may change the agent's integrations, so the turn rebuilds its tools.
+    /// A call may change the agent's integrations; its round then tells it what
+    /// changed in its tools.
     pub mutates_integrations: bool,
     /// Runs without the caller's authorization snapshot.
     pub safe_without_authority: bool,

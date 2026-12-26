@@ -1,6 +1,6 @@
 use super::{db, IDLE_SECONDS, LIVE};
-use crate::db::{append_runtime_notice_on, live_tool_scout_parent, AppendedHistoryRow};
-use genai::chat::ChatMessage;
+use crate::db::live_tool_scout_parent;
+use crate::prefix::{notice, NoticeKind};
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// The gateway supplies actual caller identity; packages cannot choose a target.
@@ -45,33 +45,11 @@ pub enum PinAction<'a> {
     Swap { from: &'a str, to: &'a str },
 }
 
-/// Only emit this passive history row after the mutation transaction commits.
-pub struct Notice {
-    pub target: String,
-    pub message: ChatMessage,
-    pub row: AppendedHistoryRow,
-}
 fn label(actor: Actor<'_>) -> &'static str {
     match actor {
         Actor::Agent(_) => "[Tool loadout]",
         Actor::Scout { .. } => "[Tool scout]",
     }
-}
-async fn receipt(
-    conn: &mut SqliteConnection,
-    actor: Actor<'_>,
-    target: &str,
-    detail: String,
-) -> Result<Notice, String> {
-    let message = ChatMessage::system(format!("{} {detail}", label(actor)));
-    let row = append_runtime_notice_on(conn, target, &message)
-        .await
-        .map_err(db)?;
-    Ok(Notice {
-        target: target.to_owned(),
-        message,
-        row,
-    })
 }
 
 pub async fn change_pin(
@@ -164,7 +142,7 @@ pub async fn recommend(
     actor: Actor<'_>,
     name: &str,
     reason: &str,
-) -> Result<Notice, String> {
+) -> Result<(), String> {
     if !matches!(actor, Actor::Scout { .. }) {
         return Err("only a live tool scout can recommend to its parent".into());
     }
@@ -190,13 +168,9 @@ pub async fn recommend(
     if !exists {
         return Err("unknown or expired tool".into());
     }
-    let notice = receipt(
-        &mut tx,
-        actor,
-        target,
-        format!("Suggested `{name}` — {reason}"),
-    )
-    .await?;
-    tx.commit().await.map_err(db)?;
-    Ok(notice)
+    let reason = notice::quoted(reason, 300);
+    let body = format!("{} Suggested `{name}` — {reason}", label(actor));
+    let queued = notice::queue_on(&mut tx, target, NoticeKind::Scout, &body);
+    queued.await.map_err(db)?;
+    tx.commit().await.map_err(db)
 }

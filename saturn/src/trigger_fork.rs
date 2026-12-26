@@ -7,7 +7,7 @@ use tracing::warn;
 use crate::config::WorkspaceConfig;
 use crate::db::{self, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, EventBus, SystemEvent};
-use crate::fork_guidance::{SCHEDULE_FORK_GUIDANCE, WATCHER_FORK_GUIDANCE};
+use crate::fork_guidance;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 
 pub struct TriggerForkContext<'a> {
@@ -29,10 +29,10 @@ pub async fn spawn_trigger_fork(
         .await
         .map_err(|e| format!("snapshot rowid read failed: {}", e))?;
 
-    let guidance = match integration.kind.as_str() {
-        "watcher" => WATCHER_FORK_GUIDANCE,
-        _ => SCHEDULE_FORK_GUIDANCE,
-    };
+    let guidance = fork_guidance::seed(match integration.kind.as_str() {
+        "watcher" => fork_guidance::WATCHER_FORK_GUIDANCE,
+        _ => fork_guidance::SCHEDULE_FORK_GUIDANCE,
+    });
 
     let mut payload = events::build_trigger_prefix(&integration.kind, &integration.id);
     payload.push_str(message_payload);
@@ -42,7 +42,7 @@ pub async fn spawn_trigger_fork(
     let params = AskForkParams {
         asker: MessageSender::System,
         caller_label: "system".to_string(),
-        guidance,
+        guidance: &guidance,
         expected_wait_secs: 60,
         question: None,
         options: None,

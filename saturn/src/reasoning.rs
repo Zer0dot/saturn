@@ -1,16 +1,20 @@
 mod thinking;
-pub(crate) use thinking::{confirmed_drops, exclude_thinking, native_thinking_digests};
+pub(crate) use thinking::{
+    confirmed_drops, encrypted_digests, exclude_thinking, free_id, free_id_digests,
+    native_thinking_digests,
+};
 
 use crate::config::Destination;
 use crate::provider_keys::ProviderName;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ContentPart, MessageContent, StreamEnd};
+use genai::chat::{ChatMessage, ContentPart, CustomPart, MessageContent, StreamEnd};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 
-const PROVENANCE: &str = "saturn_reasoning_provenance";
+pub(crate) const PROVENANCE: &str = "saturn_reasoning_provenance";
 
-fn protocol(provider: Option<ProviderName>, model: &str) -> Value {
+/// The wire that `model` speaks at `provider`.
+pub(crate) fn protocol(provider: Option<ProviderName>, model: &str) -> Value {
     json!({"provider": provider, "adapter": AdapterKind::from_model(model).ok()})
 }
 
@@ -19,7 +23,7 @@ fn marker(part: &ContentPart) -> Option<&Value> {
     (custom.typ() == Some(PROVENANCE)).then_some(&custom.data)
 }
 
-fn is_provenance(part: &ContentPart) -> bool {
+pub(crate) fn is_provenance(part: &ContentPart) -> bool {
     marker(part).is_some()
 }
 
@@ -35,18 +39,50 @@ fn has_protocol(message: &ChatMessage, expected: Value) -> bool {
     markers.any(|marker| marker["protocol"] == expected)
 }
 
-pub(crate) fn is_private_part(part: &ContentPart) -> bool {
-    matches!(
-        part,
-        ContentPart::ThoughtSignature(_) | ContentPart::Custom(_)
-    )
+/// The item id, phase, status or citations of the text or call after it. Any
+/// destination may get it: genai sends it only over the wire it came by.
+pub(crate) fn is_header(part: &ContentPart) -> bool {
+    let ContentPart::Custom(custom) = part else {
+        return false;
+    };
+    let item = custom.openai_resp_item().map(|item| &item["type"]);
+    custom.typ() == Some(CustomPart::ANTHROPIC_TEXT_BLOCK)
+        || item.is_some_and(|typ| {
+            typ == "message" || typ == "function_call" || typ == "custom_tool_call"
+        })
 }
 
-pub(crate) fn has_private_state(message: &ChatMessage) -> bool {
+pub(crate) fn is_private_part(part: &ContentPart) -> bool {
+    match part {
+        ContentPart::ThoughtSignature(_) => true,
+        ContentPart::Custom(_) => !is_header(part),
+        _ => false,
+    }
+}
+
+/// Whether a provider signed a part of `message`.
+pub(crate) fn is_signed(message: &ChatMessage) -> bool {
     message.content.parts().iter().any(|part| {
         is_private_part(part)
             || matches!(part, ContentPart::ToolCall(call) if call.thought_signatures.is_some())
     })
+}
+
+/// Whether `message` holds anything that a provider may refuse to take back.
+pub(crate) fn has_private_state(message: &ChatMessage) -> bool {
+    is_signed(message)
+        || message
+            .content
+            .parts()
+            .iter()
+            .any(|part| free_id(part).is_some())
+}
+
+/// Whether `message` holds reasoning in any form.
+pub(crate) fn is_reasoned(message: &ChatMessage) -> bool {
+    is_signed(message)
+        || (message.content.parts().iter())
+            .any(|part| matches!(part, ContentPart::ReasoningContent(_)))
 }
 
 fn needs_provenance(part: &ContentPart) -> bool {
@@ -61,14 +97,13 @@ pub(crate) fn captured_message(
     provider: Option<ProviderName>,
     adapter: AdapterKind,
 ) -> ChatMessage {
-    let mut content = MessageContent::from_parts(
-        end.captured_content
-            .unwrap_or_default()
-            .into_parts()
-            .into_iter()
-            .filter(|part| !is_provenance(part) && !is_gateway_reasoning(part))
-            .collect::<Vec<_>>(),
-    );
+    let mut parts = end.captured_content.unwrap_or_default().into_parts();
+    parts.retain(|part| !is_provenance(part) && !is_gateway_reasoning(part));
+    // The items of an answer that says nothing.
+    if parts.iter().all(is_header) {
+        parts.clear();
+    }
+    let mut content = MessageContent::from_parts(parts);
     for part in content.iter_mut() {
         if let ContentPart::Custom(custom) = part {
             // Provenance is message-wide, not per part.
@@ -120,11 +155,28 @@ pub(crate) fn bind(message: &mut ChatMessage, binding: Option<&str>) {
     markers_mut(message).for_each(|marker| marker["binding"] = json!(binding));
 }
 
-/// Bound elsewhere than `binding`, or to an unknown destination. A marker
-/// stored before bindings existed has none and counts as `binding`'s own.
+/// Bound elsewhere than `binding`, or to a destination nobody knows. A marker
+/// from before bindings has none: any known destination counts as its own.
 fn is_foreign(marker: &Value, binding: Option<&str>) -> bool {
-    let issuer = marker.get("binding");
-    issuer.is_some_and(|issuer| issuer.is_null() || issuer.as_str() != binding)
+    let issuer = marker.get("binding").map(Value::as_str);
+    binding.is_none() || issuer.is_some_and(|issuer| issuer != binding)
+}
+
+/// From before replies named their destination, over the wire `protocol`.
+fn is_unbound(marker: &Value, protocol: &Value) -> bool {
+    marker.get("binding").is_none() && marker["protocol"] == *protocol
+}
+
+pub(crate) fn has_unbound(message: &ChatMessage, protocol: &Value) -> bool {
+    let mut markers = message.content.parts().iter().filter_map(marker);
+    markers.any(|marker| is_unbound(marker, protocol))
+}
+
+/// Binds what `message` holds from before bindings, if it came by `protocol`.
+pub(crate) fn adopt(message: &mut ChatMessage, protocol: &Value, binding: &str) {
+    markers_mut(message)
+        .filter(|marker| is_unbound(marker, protocol))
+        .for_each(|marker| marker["binding"] = json!(binding));
 }
 
 /// Makes replay drop the reasoning that another destination issued.
@@ -156,9 +208,9 @@ pub(crate) fn for_destination<'a>(
 /// a request that quotes them as text. An unbound marker tells only its wire.
 pub(crate) fn omit_foreign(rows: &mut [ChatMessage], destination: &Destination, model: &str) {
     let own_wire = protocol(destination.provider, model);
-    let foreign = |marker: &Value| match marker.get("binding") {
-        Some(_) => is_foreign(marker, destination.binding.as_deref()),
-        None => marker["protocol"] != own_wire,
+    let foreign = |marker: &Value| {
+        is_foreign(marker, destination.binding.as_deref())
+            || marker.get("binding").is_none() && marker["protocol"] != own_wire
     };
     for row in rows {
         if row.content.parts().iter().filter_map(marker).any(foreign) {
@@ -188,8 +240,7 @@ pub(crate) fn prepare_replay(
         .into_parts()
         .into_iter()
         .filter_map(|part| match part {
-            part if is_provenance(&part) => None,
-            ContentPart::Custom(_) | ContentPart::ThoughtSignature(_) if !trusted => None,
+            part if is_provenance(&part) || (!trusted && is_private_part(&part)) => None,
             ContentPart::ReasoningContent(_)
                 if !trusted && (has_provenance || provider == Some(ProviderName::Anthropic)) =>
             {
@@ -378,7 +429,7 @@ mod tests {
         for marker in markers_mut(&mut legacy) {
             marker.as_object_mut().unwrap().remove("binding");
         }
-        let whole = sent(&legacy, None);
+        let whole = sent(&bound(Some("a")), Some("a"));
         assert_eq!(whole.as_array().unwrap().len(), 5);
         let bare = json!([{"Text":"answer"},
             {"ToolCall":{"call_id":"call","fn_name":"lookup","fn_arguments":{}}}]);
@@ -396,8 +447,18 @@ mod tests {
                 "{issuer:?} {binding:?}"
             );
         }
-        assert_eq!(sent(&legacy, Some("a")), whole, "stored before bindings");
         assert_eq!(sent(&captured(), Some("a")), bare, "never bound");
+
+        let (own, other) = (protocol(provider, model), protocol(None, model));
+        adopt(&mut legacy, &other, "a");
+        assert!(has_unbound(&legacy, &own) && !has_unbound(&legacy, &other));
+        assert_eq!(sent(&legacy, Some("a")), whole, "from before bindings");
+        assert_eq!(sent(&legacy, Some("b")), whole, "nobody took it yet");
+        assert_eq!(sent(&legacy, None), bare, "nobody knows the taker");
+        adopt(&mut legacy, &own, "a");
+        assert!(!has_unbound(&legacy, &own));
+        assert_eq!(sent(&legacy, Some("a")), whole, "adopted");
+        assert_eq!(sent(&legacy, Some("b")), bare, "adopted elsewhere");
 
         let rows = [legacy, bound(Some("a"))];
         assert!(matches!(

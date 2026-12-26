@@ -39,11 +39,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
         return Err("Skill Scout turn was stopped.".into());
     }
     match db::scout_recommend_skill(ctx.pool, ctx.agent_id, parent, name, reason).await {
-        Ok(Some((message, row))) => {
-            ctx.events.emit_history(parent, &message, "system", &row);
-            Ok(json!({"status":"recommended","name":name}))
-        }
-        Ok(None) => Err("Skill Scout review is no longer active.".into()),
+        Ok(true) => Ok(json!({"status":"recommended","name":name})),
+        Ok(false) => Err("Skill Scout review is no longer active.".into()),
         Err(sqlx::Error::RowNotFound) => Err(format!("No skill named '{name}'.").into()),
         Err(e) => Err(format!("Could not save recommendation: {e}").into()),
     }

@@ -47,6 +47,8 @@ pub struct NewPrefix<'a> {
     pub system: &'a str,
     pub tools: &'a str,
     pub baked: &'a Baked,
+    /// Store it only while no turn of the agent runs.
+    pub idle: bool,
 }
 
 /// Instructions that bind `agent_id`: its parent's while it runs on inherited
@@ -83,15 +85,36 @@ pub async fn get_prefix(
     .await
 }
 
+/// Whether the agent has a stored prefix, readable or not.
+pub(crate) async fn has_prefix<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    agent_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_prefix WHERE agent_id = ?)")
+        .bind(agent_id)
+        .fetch_one(executor)
+        .await
+}
+
+/// Whether an epoch was stored, else what kept it from being that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Committed {
+    Stored,
+    /// The epoch is no longer the one seen, or the instructions changed after
+    /// the new one was rendered: read again.
+    Stale,
+    /// A turn of the agent runs, against [`NewPrefix::idle`].
+    Busy,
+}
+
 /// Stores the next epoch and excludes all thinking in the history it will
-/// precede. `false`, with nothing stored, when the epoch is no longer `seen`
-/// or the instructions changed after `new` was rendered: read again.
+/// precede, if the current epoch is still `seen`.
 pub async fn commit_prefix(
     pool: &SqlitePool,
     agent_id: &str,
     seen: Option<i64>,
     new: NewPrefix<'_>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Committed, sqlx::Error> {
     // Outside the write lock: newer thinking implies an epoch not `seen`.
     let history = survey_history(&mut *pool.acquire().await?, agent_id).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -103,7 +126,16 @@ pub async fn commit_prefix(
     if current.as_ref().map(|(epoch, _)| *epoch) != seen
         || prefix_instructions(&mut *tx, agent_id).await? != *new.instructions
     {
-        return Ok(false);
+        return Ok(Committed::Stale);
+    }
+    if new.idle {
+        let idle: bool = sqlx::query_scalar("SELECT status = 'idle' FROM agents WHERE id = ?")
+            .bind(agent_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !idle {
+            return Ok(Committed::Busy);
+        }
     }
     let instructions = new.instructions.digest();
     let reason = match current {
@@ -144,7 +176,7 @@ pub async fn commit_prefix(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Committed::Stored)
 }
 
 /// Makes the agent's next request start a new epoch.
@@ -234,17 +266,19 @@ pub(super) async fn clear_sent_on(
 
 #[cfg(test)]
 mod tests {
+    use super::Committed::{Stale, Stored};
     use super::*;
     use crate::{db, test_support};
     use genai::chat::ChatMessage;
 
-    async fn commit(pool: &SqlitePool, id: &str, seen: Option<i64>, system: &str) -> bool {
+    async fn commit(pool: &SqlitePool, id: &str, seen: Option<i64>, system: &str) -> Committed {
         let instructions = prefix_instructions(pool, id).await.unwrap();
         let new = NewPrefix {
             instructions: &instructions,
             system,
             tools: "tools",
             baked: &Baked::new(),
+            idle: false,
         };
         commit_prefix(pool, id, seen, new).await.unwrap()
     }
@@ -279,14 +313,16 @@ mod tests {
     async fn a_commit_replaces_only_the_epoch_it_saw_and_names_its_reason() {
         let pool = test_support::pool().await;
         let id = test_support::agent(&pool, "a").await.id;
-        assert!(commit(&pool, &id, None, "one").await);
+        assert_eq!(commit(&pool, &id, None, "one").await, Stored);
         let first = row(&pool, &id).await;
         assert_eq!((&*first.reason, &*first.system), ("new", "one"));
-        assert!(!commit(&pool, &id, None, "late").await);
-        assert!(!commit(&pool, &id, Some(first.epoch + 1), "late").await);
+        assert_eq!(commit(&pool, &id, None, "late").await, Stale);
+        let other = Some(first.epoch + 1);
+        assert_eq!(commit(&pool, &id, other, "late").await, Stale);
         assert_eq!(row(&pool, &id).await.epoch, first.epoch);
 
-        assert!(commit(&pool, &id, Some(first.epoch), "two").await);
+        let seen = Some(first.epoch);
+        assert_eq!(commit(&pool, &id, seen, "two").await, Stored);
         let second = row(&pool, &id).await;
         assert_eq!((&*second.reason, &*second.system), ("adopted", "two"));
         let stale = prefix_instructions(&pool, &id).await.unwrap();
@@ -298,10 +334,12 @@ mod tests {
             system: "stale",
             tools: "tools",
             baked: &Baked::new(),
+            idle: false,
         };
         let seen = Some(second.epoch);
-        assert!(!commit_prefix(&pool, &id, seen, new).await.unwrap());
-        assert!(commit(&pool, &id, seen, "three").await);
+        let late = commit_prefix(&pool, &id, seen, new).await.unwrap();
+        assert_eq!(late, Stale);
+        assert_eq!(commit(&pool, &id, seen, "three").await, Stored);
         assert_eq!(row(&pool, &id).await.reason, "instructions");
 
         let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM prefix_blobs ORDER BY body")
@@ -343,7 +381,7 @@ mod tests {
         };
         let (own, shared) = (fork("own").await, fork("shared").await);
         for agent in [&id, &own] {
-            assert!(commit(&pool, agent, None, "prompt").await);
+            assert_eq!(commit(&pool, agent, None, "prompt").await, Stored);
             assert_eq!(row(&pool, agent).await.reason, "adopted");
             let excluded = db::thinking_exclusions(&pool, agent).await.unwrap();
             assert_eq!(excluded, expected);
@@ -361,7 +399,7 @@ mod tests {
         let summary = ChatMessage::user("summary");
         say(&pool, &id, &summary).await;
         let last = say(&pool, &id, &summary).await;
-        assert!(commit(&pool, &id, None, "prompt").await);
+        assert_eq!(commit(&pool, &id, None, "prompt").await, Stored);
         let epoch = row(&pool, &id).await.epoch;
         let sent = Sent {
             adapter: "Anthropic".into(),
@@ -384,6 +422,14 @@ mod tests {
         let reverted = row(&pool, &id).await;
         assert_eq!((reverted.epoch, &*reverted.binding), (epoch, "drop_block"));
         assert_eq!((reverted.sent_len, reverted.sent_chain), (None, None));
+
+        let refused = std::collections::BTreeSet::from(["thought".to_string()]);
+        for sent_len in [None, Some(3)] {
+            record_sent_prefix(&pool, epoch, &sent).await.unwrap();
+            let new = db::record_thinking_drops(&pool, &id, &refused);
+            assert_eq!(new.await.unwrap(), usize::from(sent_len.is_none()));
+            assert_eq!(row(&pool, &id).await.sent_len, sent_len);
+        }
 
         sqlx::raw_sql(
             "CREATE TRIGGER fail BEFORE UPDATE ON agents
@@ -408,7 +454,7 @@ mod tests {
             .unwrap();
         assert!(get_prefix(&pool, &id).await.unwrap().is_none());
         // Writes for the ended epoch reach nothing, not even its successor.
-        assert!(commit(&pool, &id, None, "prompt").await);
+        assert_eq!(commit(&pool, &id, None, "prompt").await, Stored);
         record_sent_prefix(&pool, epoch, &sent).await.unwrap();
         set_prefix_binding(&pool, epoch, BindingMode::DropBlock)
             .await

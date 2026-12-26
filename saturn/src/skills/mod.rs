@@ -12,7 +12,6 @@ pub mod load;
 pub mod models;
 pub mod ownership;
 pub mod parser;
-pub mod prompt_cache;
 pub mod run;
 pub mod scout;
 pub mod similarity;

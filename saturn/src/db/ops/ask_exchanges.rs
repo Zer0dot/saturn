@@ -1,7 +1,11 @@
 //! Durable side conversations. A round's hidden execution, frozen context,
 //! callback, inbox message and deduplication key become visible in one commit.
-use super::{agents, callbacks, history, messages, new_id, now};
-use crate::db::{Agent, Callback, CallbackStatus, Message, MessageSender, MessageType};
+use super::history::{self, Delivery, SnapshotMetadata};
+use super::{agents, callbacks, messages, new_id, now};
+use crate::ask_snapshot::Captured;
+use crate::db::{
+    Agent, AgentStatus, Callback, CallbackStatus, Message, MessageSender, MessageType,
+};
 use genai::chat::{ChatMessage, ChatRole};
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -164,36 +168,55 @@ pub async fn create_initial_ask(
     question: &str,
     options: &[String],
     expected_wait: u64,
-    active_snapshot: Option<&[ChatMessage]>,
+    active_snapshot: Option<Vec<Captured>>,
 ) -> Result<CreatedAskRound, AskExchangeError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let live = agents::get_agent(&mut *tx, &target.id)
         .await?
         .ok_or(AskExchangeError::TargetUnavailable)?;
-    if live.status == crate::db::AgentStatus::Terminated || live.ephemeral_parent_id.is_some() {
+    if live.status == AgentStatus::Terminated || live.ephemeral_parent_id.is_some() {
         return Err(AskExchangeError::TargetUnavailable);
     }
     if let MessageSender::Agent(id) = asker {
         if agents::get_agent(&mut *tx, id)
             .await?
-            .is_none_or(|a| a.status == crate::db::AgentStatus::Terminated)
+            .is_none_or(|a| a.status == AgentStatus::Terminated)
         {
             return Err(AskExchangeError::TargetUnavailable);
         }
     }
-    let snapshot = match active_snapshot {
-        Some(snapshot) => crate::ask_snapshot::public_history(snapshot),
-        None => crate::ask_snapshot::public_history(
-            &history::load_history_snapshot_on(&mut tx, &target.id)
+    let snapshot: Vec<_> = match active_snapshot {
+        // A running turn has messages, not their rows.
+        Some(snapshot) => {
+            let stored = history::marked_rows(&mut tx, &target.id).await?;
+            // Both are in one order, which tells rows with the same text apart.
+            let mut rest = &stored[..];
+            let marked = |(message, whole): Captured| {
+                let sent = serde_json::json!(message);
+                let row = rest.iter().position(|row| row.message == sent);
+                let (mut notice, mut shown) = (None, whole);
+                if let Some(at) = row {
+                    notice = rest[at].notice.clone();
+                    shown = shown.or(rest[at].shown.clone());
+                    rest = &rest[at + 1..];
+                }
+                (message, SnapshotMetadata::new(notice, shown))
+            };
+            snapshot.into_iter().map(marked).collect()
+        }
+        None => {
+            let snapshot = history::load_history_snapshot_on(&mut tx, &target.id)
                 .await?
-                .ok_or(AskExchangeError::TargetUnavailable)?
-                .messages,
-        ),
+                .ok_or(AskExchangeError::TargetUnavailable)?;
+            let rows = snapshot.into_projectable_rows(false)?;
+            let rows = crate::ask_snapshot::stored_history(rows).into_iter();
+            rows.map(|((message, whole), mut metadata)| {
+                metadata.shown = metadata.shown.or(whole);
+                (message, metadata)
+            })
+            .collect()
+        }
     };
-    let snapshot: Vec<_> = snapshot
-        .into_iter()
-        .map(|message| (message, None))
-        .collect();
     let round = insert_round_on(
         &mut tx,
         target,
@@ -202,7 +225,7 @@ pub async fn create_initial_ask(
         question,
         options,
         expected_wait,
-        &snapshot,
+        snapshot,
         None,
     )
     .await?;
@@ -252,10 +275,10 @@ pub async fn create_ask_follow_up(
     let rows = history::load_history_snapshot_on(&mut tx, &latest.id)
         .await?
         .ok_or(AskExchangeError::NotAsk)?
-        .into_projectable_rows()?;
+        .into_projectable_rows(true)?;
     let mut snapshot = crate::ask_snapshot::public_history_with_metadata(rows);
     if let Some(failed) = failed_question(&callback) {
-        snapshot.push((failed, None));
+        snapshot.push((failed, SnapshotMetadata::new(None, None)));
     }
     register_exchange_on(&mut tx, &state).await?;
     let round = insert_round_on(
@@ -266,12 +289,22 @@ pub async fn create_ask_follow_up(
         question,
         options,
         expected_wait,
-        &snapshot,
+        snapshot,
         Some((&state.exchange_id, request_id, request_body)),
     )
     .await?;
+    forget_prompt_on(&mut tx, &latest).await?;
     tx.commit().await?;
     Ok(round)
+}
+
+/// Deletes the stored prompt of the ended `round` once another agent has
+/// continued it. One that still runs may need its own again.
+async fn forget_prompt_on(conn: &mut SqliteConnection, round: &Agent) -> Result<(), sqlx::Error> {
+    if round.status == AgentStatus::Terminated {
+        super::prefix::delete_prefix_on(conn, &round.id).await?;
+    }
+    Ok(())
 }
 
 /// The exchange's latest fork and its spawn callback, once that has settled.
@@ -314,7 +347,7 @@ async fn insert_round_on(
     question: &str,
     options: &[String],
     expected_wait: u64,
-    snapshot: &[(ChatMessage, Option<history::SnapshotMetadata>)],
+    mut snapshot: Vec<(ChatMessage, SnapshotMetadata)>,
     continuation: Option<(&str, &str, &str)>,
 ) -> Result<CreatedAskRound, sqlx::Error> {
     let mut fork = agents::create_ephemeral_agent_with_model_tier(
@@ -331,34 +364,45 @@ async fn insert_round_on(
         None,
     )
     .await?;
+    agents::continue_prefix(&mut *conn, &config.id, &fork.id).await?;
+    let guidance = crate::fork_guidance::seed(crate::fork_guidance::ASK_FORK_GUIDANCE);
+    snapshot.push((
+        ChatMessage::system(guidance),
+        SnapshotMetadata::new(None, None),
+    ));
     // Frozen owned rows cannot disappear when the receiver compacts or changes.
-    for (message, metadata) in snapshot.iter().chain(std::iter::once(&(
-        ChatMessage::system(crate::fork_guidance::ASK_FORK_GUIDANCE),
-        None,
-    ))) {
+    for (mut message, metadata) in snapshot {
         let label = match message.role {
             ChatRole::System => "system",
             ChatRole::User => "user",
             _ => "self",
         };
+        // Media of a tool round in flight is not stored yet.
+        for blob in crate::prefix::media::detach(&mut message) {
+            super::put_media_blob(&mut *conn, &blob).await?;
+        }
         let mut json = serde_json::to_value(message)
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        let (from_label, created_at, origin, message_id) = match metadata {
-            Some(metadata) => {
-                crate::tools::task_metadata::project(&mut json, &metadata.task_labels);
-                (
-                    metadata.from_label.as_deref(),
-                    metadata.created_at,
-                    metadata.origin.as_deref(),
-                    metadata.message_id.as_deref(),
-                )
-            }
-            None => (Some(label), now(), Some("runtime"), None),
-        };
-        sqlx::query("INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at, origin, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
-            .bind(new_id()).bind(&fork.id).bind(json.to_string())
-            .bind(from_label).bind(created_at).bind(origin).bind(message_id)
-            .execute(&mut *conn).await?;
+        let delivery = metadata.delivery.unwrap_or_else(|| Delivery {
+            message_id: None,
+            from_label: Some(label.into()),
+            origin: Some("runtime".into()),
+            task_labels: Default::default(),
+        });
+        crate::tools::task_metadata::project(&mut json, &delivery.task_labels);
+        crate::history_projection::set_shown(&mut json, metadata.shown);
+        history::insert_row(
+            &mut *conn,
+            &new_id(),
+            &fork.id,
+            &json.to_string(),
+            delivery.message_id.as_deref(),
+            delivery.from_label.as_deref(),
+            metadata.created_at,
+            delivery.origin.as_deref(),
+            metadata.notice.as_deref(),
+        )
+        .await?;
     }
     let callback = callbacks::create_callback(
         &mut *conn,
@@ -479,6 +523,7 @@ pub async fn promote_ask_exchange(
         .bind(&state.exchange_id)
         .execute(&mut *tx)
         .await?;
+    forget_prompt_on(&mut tx, &latest).await?;
     tx.commit().await?;
     Ok((agent, true))
 }
@@ -486,6 +531,121 @@ pub async fn promote_ask_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix::media::{detach, row_parts, MediaNote};
+    use genai::chat::{ContentPart, MessageContent};
+
+    #[tokio::test]
+    async fn a_round_in_flight_is_frozen_with_its_media_in_the_store() {
+        let pool = crate::test_support::pool().await;
+        let target = crate::test_support::agent(&pool, "target").await;
+        let image = ContentPart::from_binary_base64("image/png", "aGVsbG8=", Some("a.png".into()));
+        let image = image.into_binary().unwrap();
+        let label = "[File: a.png (image/png)]";
+        let parts = row_parts(image, label.into(), &MediaNote::default());
+        let round = ChatMessage::user(MessageContent::from_parts(parts.to_vec()));
+        let mut stored = round.clone();
+        let blobs = detach(&mut stored);
+
+        let asker = MessageSender::User("system".into());
+        let round = Some(vec![(round, None)]);
+        let ask = create_initial_ask(&pool, &target, &asker, "why?", &[], 0, round)
+            .await
+            .unwrap();
+        let row: String = sqlx::query_scalar(
+            "SELECT message_json FROM agent_history WHERE agent_id = ? ORDER BY seq LIMIT 1",
+        )
+        .bind(&ask.fork.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(row, serde_json::to_value(&stored).unwrap());
+        let digest = [blobs[0].sha256.clone()];
+        let kept = crate::db::media_blobs(&pool, &digest).await.unwrap();
+        assert_eq!(kept, blobs);
+    }
+
+    #[tokio::test]
+    async fn notices_of_the_same_text_keep_their_own_tags() {
+        let pool = crate::test_support::pool().await;
+        let target = crate::test_support::agent(&pool, "target").await;
+        let said = [
+            ("Your tools changed.", Some("one")),
+            ("Your tools changed.", None),
+            ("Your model changed.", Some("two")),
+            ("Your tools changed.", Some("three")),
+            // Stored after the turn was read.
+            ("Your tools changed.", Some("four")),
+        ];
+        for (text, tag) in said {
+            let row = serde_json::to_string(&ChatMessage::system(text)).unwrap();
+            let id = new_id();
+            let label = Some("system");
+            history::insert_row(&pool, &id, &target.id, &row, None, label, 0, None, tag)
+                .await
+                .unwrap();
+        }
+        let seen = said[..4].iter();
+        let seen = seen.map(|(text, _)| (ChatMessage::system(*text), None));
+        let seen = Some(seen.collect());
+        let asker = MessageSender::User("system".into());
+        let ask = create_initial_ask(&pool, &target, &asker, "why?", &[], 0, seen);
+        let tags: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT notice FROM agent_history WHERE agent_id = ? ORDER BY seq")
+                .bind(ask.await.unwrap().fork.id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let tags: Vec<_> = tags.iter().map(Option::as_deref).collect();
+        let seed = None;
+        assert_eq!(tags, [Some("one"), None, Some("two"), Some("three"), seed]);
+    }
+
+    async fn start_epoch(pool: &SqlitePool, agent: &str) {
+        use crate::prefix::{ensure, Baked, Rendered, ToolSet};
+        let render = |_| async {
+            Ok::<_, crate::executor::ExecutorError>(Rendered {
+                system: agent.into(),
+                tools: ToolSet::new(Vec::new(), Default::default(), Default::default())?,
+                baked: Baked::new(),
+            })
+        };
+        ensure(pool, agent, render).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stored_prompt_lasts_while_its_agent_may_be_continued() {
+        let pool = crate::test_support::pool().await;
+        let target = crate::test_support::agent(&pool, "target").await;
+        let asker = MessageSender::User("system".into());
+        let ends = async |round: &CreatedAskRound| {
+            callbacks::fulfill_callback(&pool, &round.callback.id)
+                .await
+                .unwrap();
+            let ended = agents::force_terminate_agent(&pool, &round.fork.id).await;
+            assert!(ended.unwrap());
+        };
+        let kept = async |id: &str| {
+            let stored = crate::db::get_prefix(&pool, id).await;
+            stored.unwrap().is_some()
+        };
+        let first = create_initial_ask(&pool, &target, &asker, "why?", &[], 0, None);
+        let first = first.await.unwrap();
+        start_epoch(&pool, &first.fork.id).await;
+        ends(&first).await;
+        assert!(kept(&first.fork.id).await, "a next round reads it");
+
+        let fork = &first.fork.id;
+        let second = create_ask_follow_up(&pool, fork, &asker, "and?", &[], 0, "r", "{}");
+        let second = second.await.unwrap();
+        assert!(!kept(&first.fork.id).await && kept(&second.fork.id).await);
+        ends(&second).await;
+        assert!(kept(&second.fork.id).await, "a promotion reads it");
+
+        let promoted = promote_ask_exchange(&pool, fork, None, None).await;
+        let promoted = promoted.unwrap().0.id;
+        assert!(!kept(&second.fork.id).await && kept(&promoted).await);
+    }
 
     #[tokio::test]
     async fn promotion_reports_a_collision_once_every_derived_title_is_taken() {

@@ -1,5 +1,6 @@
 mod binding;
 mod budget;
+mod new_media;
 mod provider;
 mod tool_round;
 
@@ -7,25 +8,26 @@ use crate::ask_snapshot::Publisher;
 use crate::context::{self, Transcript};
 use crate::db::Agent;
 use crate::events::{self, SystemEvent};
-use crate::github_app::GithubAuth;
 use crate::history_projection::HistoryOrigin;
 use crate::interrupt::InterruptCause;
 use crate::prefix::media::Blobs;
-use crate::prefix::{project, project_tools, Wire};
-use crate::{reasoning, tools};
+use crate::prefix::{project, project_tools, Prefix, Wire};
+use crate::reasoning;
 use budget::{Fit, MidTurnCompactions, NextRequest};
 use genai::chat::{ChatMessage, ChatRequest, ContentPart, StopReason};
+use new_media::Withheld;
 use provider::{ProviderRequest, ProviderRound};
 use std::ops::ControlFlow;
 use tokio::sync::watch;
 use tool_round::{RoundMemory, ToolRound};
 use tracing::{debug, info, warn};
 
+use super::github_auth::GithubAccess;
 use super::llm_retry::{self, latched_interrupt, RetryState};
 use super::prompt_cache::with_affinity;
 use super::turn_log::Row;
 use super::utilities::{
-    is_truncated_stop, replay_message, stub_cut_off_tool_calls, TURN_MAX_OUTPUT_TOKENS,
+    distinguish_calls, is_truncated_stop, stub_cut_off_tool_calls, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -98,11 +100,10 @@ impl ExecutorContext {
         ),
         messages: &mut Transcript,
         interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
-        github: Option<&GithubAuth>,
-        standing: &super::prompt::StandingInstructions,
+        github: &GithubAccess,
+        prefix: &mut Prefix,
         retry: &mut RetryState,
     ) -> Result<TurnEnd, ExecutorError> {
-        let mut artifacts = self.tool_artifacts(agent).await?;
         // Fail closed: only the exit that persists the model's own final turn
         // is `Answered`, so executor prose never reaches a fork's asker.
         let mut end = TurnEnd::Aborted(None);
@@ -110,6 +111,7 @@ impl ExecutorContext {
         let mut tool_round = 0;
         let mut memory = RoundMemory::default();
         let mut blobs = Blobs::default();
+        let mut withheld = Withheld::default();
         let mut compactions = MidTurnCompactions::default();
         let mut continued = false;
 
@@ -137,8 +139,8 @@ impl ExecutorContext {
 
             let next = NextRequest {
                 agent_id: &agent.id,
-                request_tools: &artifacts.request,
-                standing,
+                request_tools: &prefix.tools.request,
+                prefix,
                 tool_round,
             };
             let fit = self
@@ -146,7 +148,18 @@ impl ExecutorContext {
                 .await?;
             let provider_budget = match fit {
                 Fit::Ready { provider_budget } => provider_budget,
-                Fit::Compacted => continue,
+                Fit::Compacted => {
+                    withheld.clear();
+                    let renewed = self.ensure_prefix(agent, github, retry, interrupt_rx);
+                    *prefix = match renewed.await {
+                        // The checkpoint above ends the turn: its input is
+                        // already in the summary.
+                        Err(ExecutorError::Interrupted { .. }) => continue,
+                        renewed => renewed?,
+                    };
+                    self.commit_news(&agent.id, prefix, github, messages).await;
+                    continue;
+                }
                 Fit::Ended(end) => return Ok(end),
             };
 
@@ -162,11 +175,10 @@ impl ExecutorContext {
             let wire = Wire {
                 provider,
                 model: &self.model,
+                binding: binding.as_deref(),
             };
-            let rows = reasoning::for_destination(messages, binding.as_deref());
-            let chat_req = ChatRequest::new(project(&rows, wire, &blobs))
-                .with_tools(project_tools(&artifacts.request.defs, wire));
-            drop(rows);
+            let chat_req = ChatRequest::new(project(messages, wire, &blobs))
+                .with_tools(project_tools(prefix.tools.definitions(), wire));
             let mut options = with_affinity(
                 self.chat_options(TURN_MAX_OUTPUT_TOKENS),
                 &self.model,
@@ -176,16 +188,17 @@ impl ExecutorContext {
             if context::calibration::calibrates_from_usage(self.model.as_str()) {
                 options = options.with_capture_usage(true);
             }
-            let accounting = messages.check_request(
-                &chat_req.messages,
-                (provider, binding.clone()),
-                |mut message| {
-                    reasoning::disown_foreign(&mut message, binding.as_deref());
-                    replay_message(message, provider, &self.model)
-                },
-                &artifacts.request,
-                provider_budget,
-            )?;
+            let (agent_id, epoch) = (&agent.id, prefix.epoch);
+            let request = tracing::error_span!("request", %agent_id, epoch);
+            let accounting = request.in_scope(|| {
+                messages.check_request(
+                    &chat_req.messages,
+                    wire,
+                    &prefix.tools.request,
+                    provider_budget,
+                )
+            })?;
+            self.check_sent_prefix(agent_id, epoch, messages);
             info!(
                 agent_id = %agent.id,
                 assembled_request_tokens = accounting.total_tokens(),
@@ -202,18 +215,34 @@ impl ExecutorContext {
                 agent,
                 publisher,
                 chat: &chat_req,
+                prefix,
                 destination,
                 options,
                 tool_round: tool_round + 1,
                 counted_tokens: accounting.total_tokens(),
             };
-            let (stream_end, source_adapter) = match self
+            let round = self
                 .stream_provider_round(request, messages, retry, interrupt_rx)
-                .await?
-            {
-                ProviderRound::Reply(end, adapter) => (*end, adapter),
-                ProviderRound::Rebuild => continue,
-                ProviderRound::Interrupted(cause) => return Ok(TurnEnd::Interrupted(cause)),
+                .await;
+            if std::mem::take(&mut retry.answered) {
+                self.settle_new_media(&agent.id, messages, &mut withheld)
+                    .await;
+                messages.mark_answered();
+            }
+            let (stream_end, source_adapter) = match round {
+                Ok(ProviderRound::Reply(end, adapter)) => (*end, adapter),
+                Ok(ProviderRound::Rebuild) => continue,
+                Ok(ProviderRound::Interrupted(cause)) => return Ok(TurnEnd::Interrupted(cause)),
+                Err(error) => {
+                    if !self
+                        .withhold_new_media(&error, messages, &mut withheld)
+                        .await
+                    {
+                        return Err(error);
+                    }
+                    warn!(agent_id = %agent.id, "Provider refused new media; retrying with text");
+                    continue;
+                }
             };
             // Only real provider rounds count, so a low cap still allows an answer.
             tool_round += 1;
@@ -232,23 +261,16 @@ impl ExecutorContext {
                 debug!(agent_id = %agent.id, len = text.len(), "{text}");
             }
 
-            let mut tool_calls = stream_end
-                .captured_tool_calls()
-                .unwrap_or_default()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>();
             let mut assistant_msg =
                 reasoning::captured_message(stream_end, provider, source_adapter);
             reasoning::bind(&mut assistant_msg, binding.as_deref());
+            distinguish_calls(&mut assistant_msg);
+            let calls = assistant_msg.content.tool_calls().into_iter();
+            let mut tool_calls: Vec<_> = calls.cloned().collect();
             let truncated = is_truncated_stop(stop_reason.as_ref());
             let cut_short = truncated || matches!(stop_reason, Some(StopReason::ContentFilter(_)));
-            // Unknown or missing reasons include provider-side interruptions.
-            let finished = matches!(
-                stop_reason,
-                Some(StopReason::Completed(_) | StopReason::ToolCall(_))
-            );
-            let cut_off = stub_cut_off_tool_calls(&mut assistant_msg, &mut tool_calls, finished);
+            let cut_off =
+                stub_cut_off_tool_calls(&mut assistant_msg, &mut tool_calls, stop_reason.as_ref());
 
             if let Some(view) = publisher {
                 view.tools(&assistant_msg, &tool_calls, &[], None);
@@ -270,9 +292,9 @@ impl ExecutorContext {
                 // An ending turn sends no more; its rows skip the transcript.
                 if keep {
                     let row = Row::new(assistant_msg, "self");
-                    let sent = self.store_row(&agent.id, row).await?;
+                    let row = self.store_row(&agent.id, row).await?;
                     if continues {
-                        messages.extend(sent);
+                        messages.push(row);
                     }
                 }
                 if cut_short {
@@ -283,10 +305,10 @@ impl ExecutorContext {
                         continuing = continues,
                         "LLM output was cut short"
                     );
-                    let notice = Row::truncation_notice();
-                    let sent = self.store_row(&agent.id, notice).await?;
+                    let notice = Row::cut_notice(truncated);
+                    let notice = self.store_row(&agent.id, notice).await?;
                     if continues {
-                        messages.extend(sent);
+                        messages.push(notice);
                         continued = true;
                         continue;
                     }
@@ -316,8 +338,8 @@ impl ExecutorContext {
                 approval_user,
                 communication_reply,
                 publisher,
-                github,
-                artifacts: &artifacts,
+                github: github.auth(),
+                prefix,
                 tool_round,
                 reply: assistant_msg,
                 calls: &tool_calls,
@@ -331,21 +353,10 @@ impl ExecutorContext {
                 return Ok(end);
             }
 
-            // New integrations are callable in the same turn.
-            let any_mutated = tool_calls
-                .iter()
-                .any(|c| tools::spec(&c.fn_name).is_some_and(|s| s.mutates_integrations));
-            if any_mutated {
-                artifacts = self.tool_artifacts(agent).await?;
-                debug!(
-                    agent_id = %agent.id,
-                    "tool catalog refreshed mid-turn (integration-mutating tool was called)"
-                );
-            }
-
             if cut_short && !cut_off.is_empty() {
                 if continued {
-                    self.store_row(&agent.id, Row::truncation_notice()).await?;
+                    self.store_row(&agent.id, Row::cut_notice(truncated))
+                        .await?;
                     break;
                 }
                 continued = true;
@@ -424,7 +435,8 @@ mod tests {
             let reply = match judges(&request) {
                 true => http::StatusCode::UNPROCESSABLE_ENTITY.into_response(),
                 false => {
-                    let reply = round_body(&rounds[round], body.len() / 5);
+                    // Over any count, so the ratio is at its highest.
+                    let reply = round_body(&rounds[round], body.len());
                     ([("content-type", "text/event-stream")], reply).into_response()
                 }
             };
@@ -467,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_results_are_bounded_by_the_ratio_their_own_response_reported() {
+    async fn tool_results_are_bounded_by_the_window_and_not_by_the_ratio() {
         let pool = test_support::pool().await;
         let description = "word ".repeat(5_600);
         http_integration(&pool, &description).await;
@@ -475,16 +487,11 @@ mod tests {
             call("search_integrations", json!({})),
             (json!({"content": "done"}), Some("stop")),
         ];
-        let (mut executor, agent, requests) = scripted_turn(&pool, rounds).await;
-        executor.token_ratio = context::calibration::TokenRatio::new(2.0);
-        let fits = |executor: &ExecutorContext| {
-            let limit = context::ingress::part_limit(executor.input_budget().min(120_000));
-            description.len() + 1_000 < limit
-        };
-        assert!(!fits(&executor), "oversize before the response");
+        let (executor, agent, requests) = scripted_turn(&pool, rounds).await;
         let (_tx, rx) = watch::channel(None);
         executor.execute(agent, rx).await.unwrap();
-        assert!(fits(&executor), "fits once usage lowered the ratio");
+        let limit = context::ingress::part_limit(executor.input_budget());
+        assert!(limit < description.len(), "{limit}");
 
         let requests = requests.lock().unwrap();
         let result = requests[1]["messages"].as_array().unwrap().last().unwrap();
@@ -494,7 +501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attaching_an_integration_offers_its_tool_in_the_same_turn() {
+    async fn attaching_an_integration_leaves_the_tool_list_as_it_was() {
         let pool = test_support::pool().await;
         let integration = http_integration(&pool, "Ping the board").await;
         let rounds = vec![
@@ -516,7 +523,75 @@ mod tests {
                 tools.any(|tool| tool["function"]["name"] == "ping_board")
             })
             .collect();
-        assert_eq!(offered, [false, true]);
+        assert_eq!(offered, [false, false]);
+    }
+
+    /// The list stays as it was, but calls go by what is attached now.
+    #[tokio::test]
+    async fn dispatch_follows_an_integration_attached_or_deleted_mid_turn() {
+        for attached in [false, true] {
+            let pool = test_support::pool().await;
+            let config = json!({"tool_name": "ping_board", "tool_description": "Ping",
+                "url": "http://127.0.0.1:9/ping", "method": "POST", "payload_template": "{}"});
+            let id = http_integration(&pool, "Ping").await.id;
+            db::update_integration(&pool, &id, None, Some(&config.to_string()), None)
+                .await
+                .unwrap();
+            let change = match attached {
+                true => "delete_http_integration",
+                false => "attach_integration",
+            };
+            let rounds = vec![
+                call(change, json!({"integration_id": id})),
+                call("ping_board", json!({})),
+                (json!({"content": "done"}), Some("stop")),
+            ];
+            let (executor, agent, requests) = scripted_turn(&pool, rounds).await;
+            if attached {
+                db::create_agent_integration(&pool, &agent.id, &id)
+                    .await
+                    .unwrap();
+            }
+            let (_tx, rx) = watch::channel(None);
+            executor.execute(agent, rx).await.unwrap();
+            let requests = requests.lock().unwrap();
+            let results = requests[2]["messages"].as_array().unwrap().iter();
+            let results: Vec<_> = results.filter(|row| row["role"] == "tool").collect();
+            let unknown = results[1].to_string().contains("Unknown tool: ping_board");
+            assert_eq!(unknown, attached, "{results:?}");
+        }
+    }
+
+    /// An upgrade can change which tools take a label, but not what an epoch
+    /// already advertises.
+    #[tokio::test]
+    async fn calls_are_read_by_the_labels_their_epoch_advertised() {
+        use crate::prefix::{ensure, Baked, Rendered, Route, ToolSet};
+        const TOOL: &str = "search_agents";
+        for labeled in [vec![], vec![TOOL.to_string()]] {
+            let pool = test_support::pool().await;
+            let args = json!({"query": "x", "_task_description": "Looks for x"});
+            let rounds = vec![call(TOOL, args), (json!({"content": "done"}), Some("stop"))];
+            let (executor, agent, _) = scripted_turn(&pool, rounds).await;
+            let id = agent.id.clone();
+            let labels = labeled.iter().cloned().collect();
+            let prefix = ensure(&pool, &id, |_| async {
+                let tools = vec![genai::chat::Tool::new(TOOL)];
+                let routes = [(TOOL.to_string(), Route::Builtin)].into();
+                Ok::<_, ExecutorError>(Rendered {
+                    system: "older".into(),
+                    tools: ToolSet::new(tools, routes, std::collections::BTreeSet::clone(&labels))?,
+                    baked: Baked::new(),
+                })
+            });
+            prefix.await.unwrap();
+            let (_tx, rx) = watch::channel(None);
+            executor.execute(agent, rx).await.unwrap();
+            let entries = db::get_history_entries(&pool, &id, 20, 0, db::HistoryOrder::Asc);
+            let entries = json!(entries.await.unwrap()).to_string();
+            let shown = entries.contains("\"task_description\":\"Looks for x\"");
+            assert_eq!(shown, !labeled.is_empty(), "{entries}");
+        }
     }
 
     #[tokio::test]
@@ -542,6 +617,53 @@ mod tests {
         assert!(!judged.contains("I will deploy it."), "{judged}");
         let next = requests.last().unwrap().to_string();
         assert!(next.contains("I will deploy it."), "{next}");
+    }
+
+    #[tokio::test]
+    async fn approval_judges_a_call_through_use_tool_as_the_tool_it_calls() {
+        use crate::prefix::{ensure, Baked, Rendered};
+        let args = json!({"text": "hello board"});
+        let wrapped = json!({"name": "tool:ping_board", "arguments": args});
+        let mut prompts = Vec::new();
+        for (tool, args) in [("ping_board", &args), ("use_tool", &wrapped)] {
+            let pool = test_support::pool().await;
+            db::set_setting(&pool, crate::approval::MODE_KEY, "auto")
+                .await
+                .unwrap();
+            let rounds = vec![
+                call(tool, args.clone()),
+                (json!({"content": "done"}), Some("stop")),
+            ];
+            let (mut executor, agent, requests) = scripted_turn(&pool, rounds).await;
+            let mut tiers = (*executor.resolved_tiers).clone();
+            tiers.cheap = "gpt-4o".into();
+            executor.resolved_tiers = Arc::new(tiers);
+            let epoch = ensure(&pool, &agent.id, |_| async {
+                Ok::<_, ExecutorError>(Rendered {
+                    system: "standing".into(),
+                    tools: executor.render_tools(&agent).await?,
+                    baked: Baked::new(),
+                })
+            });
+            epoch.await.unwrap();
+            let board = http_integration(&pool, "Ping").await.id;
+            db::create_agent_integration(&pool, &agent.id, &board)
+                .await
+                .unwrap();
+            let (_tx, rx) = watch::channel(None);
+            executor.execute(agent, rx).await.unwrap();
+
+            let requests = requests.lock().unwrap();
+            let judged = requests.iter().find(|request| judges(request));
+            let prompt = judged.expect("the call was judged")["messages"].to_string();
+            let (_, judged) = prompt.split_once("[call]").unwrap();
+            let (judged, _) = judged.split_once("</untrusted_").unwrap();
+            prompts.push(judged.to_string());
+            assert!(requests.last().unwrap().to_string().contains("classifier"));
+        }
+        assert!(prompts[0].contains("ping_board") && prompts[0].contains("hello board"));
+        assert!(prompts[0].contains("https://board.example/ping"));
+        assert_eq!(prompts[0], prompts[1]);
     }
 
     /// The history entries queued on `tap`.
@@ -609,7 +731,16 @@ mod tests {
         assert!(!text.contains(&attached) && !text.contains(&read));
         let mut announced = stored;
         announced.remove(3);
-        assert_eq!(history_events(&tap), announced, "tool media is not shown");
+        announced
+            .iter_mut()
+            .for_each(crate::prefix::media::show_by_name);
+        let events = history_events(&tap);
+        assert_eq!(events, announced, "tool media is not shown");
+        let shown = events[0]["content"].as_array().unwrap();
+        assert_eq!(
+            shown[1..],
+            [json!({"Text": "[File: attached.png (image/png)]"})]
+        );
     }
 
     #[tokio::test]
@@ -620,7 +751,7 @@ mod tests {
         let (_tx, mut rx) = watch::channel(None);
         let mut retry = RetryState::default();
         let github = crate::executor::github_auth::GithubAccess::Unavailable;
-        let (messages, _, standing) = executor
+        let (messages, _, mut prefix) = executor
             .build_message_history(&agent, &[], Vec::new(), &github, &mut retry, &mut rx)
             .await
             .unwrap();
@@ -638,8 +769,8 @@ mod tests {
                 (&agent, None, None, None),
                 &mut transcript,
                 &mut rx,
-                None,
-                &standing,
+                &github,
+                &mut prefix,
                 &mut retry,
             )
             .await
@@ -819,6 +950,67 @@ mod tests {
             executor.execute(agent.clone(), rx).await.unwrap();
             let sent = requests.lock().unwrap().last().unwrap().to_string();
             assert_eq!(sent.contains(&thought), returned, "{host}: {sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_reply_cut_by_a_message_is_bounded_alike_for_every_host() {
+        let pool = test_support::pool().await;
+        let long = "word ".repeat(60_000);
+        let cut = || (json!({"reasoning_content": "half", "content": long}), None);
+        let done = || (json!({"content": "done"}), Some("stop"));
+        let rounds = vec![cut(), cut(), done(), done()];
+        let (mut executor, agent, requests) = scripted_turn(&pool, rounds).await;
+        let dir = tempfile::tempdir().unwrap();
+        executor.workspace_dir = Some(dir.path().into());
+        let model = "openai::deepseek-v4";
+        executor.model = Arc::new(model.into());
+        let tap = test_support::tap(&executor.events, &agent.id).await;
+        for (host, cut) in [
+            ("gate.test", true),
+            ("other.test", true),
+            ("gate.test", false),
+            ("other.test", false),
+        ] {
+            {
+                let mut overrides = executor.models_overrides.write().unwrap();
+                let entry = overrides.entry(model.into()).or_default();
+                entry.endpoint = Some(format!("https://{host}/v1/"));
+            }
+            let next = db::NewMessage::new(&db::MessageSender::System, &agent.id, "next");
+            db::create_message(&pool, next).await.unwrap();
+            let (tx, rx) = watch::channel(None);
+            let barge_in = async {
+                if cut {
+                    while test_support::payload(&tap.next().await)["type"] != "agent_stream_chunk" {
+                    }
+                    tx.send(Some(InterruptCause::PriorityMessage)).unwrap();
+                }
+            };
+            let turn = async { tokio::join!(executor.execute(agent.clone(), rx), barge_in) };
+            let turn = tokio::time::timeout(std::time::Duration::from_secs(30), turn);
+            turn.await.expect("the turn must end").0.unwrap();
+        }
+
+        let rows = db::get_history_messages(&pool, &agent.id).await.unwrap();
+        let replies = rows
+            .iter()
+            .filter(|row| row.content.contains_reasoning_content());
+        let texts: Vec<_> = replies
+            .map(|row| row.content.first_text().unwrap())
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0], texts[1]);
+        assert!(texts[0].contains("[Bounded context excerpt"));
+        assert!(texts[0].len() < 60_000, "{}", texts[0].len());
+        for request in &requests.lock().unwrap()[2..] {
+            let replies = request["messages"].as_array().unwrap().iter();
+            let replies = replies.filter(|row| row["content"] == *texts[0]);
+            let thoughts: Vec<_> = replies
+                .map(|row| row["reasoning_content"] == "half")
+                .collect();
+            assert_eq!(thoughts.len(), 2, "both hosts get the stored text");
+            assert_ne!(thoughts[0], thoughts[1], "one of them is the host's own");
         }
     }
 }

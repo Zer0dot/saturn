@@ -39,7 +39,6 @@ pub(super) async fn attach(
         &agent_id,
         &int_id,
         &state.events,
-        &state.mcp,
         IntegrationActor::User(user.id),
     )
     .await

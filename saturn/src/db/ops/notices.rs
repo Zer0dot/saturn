@@ -1,6 +1,6 @@
 //! The notice outbox: while a turn runs, only its owner appends to history.
 use super::history::insert_notice;
-use super::{new_id, now, AppendedHistoryRow};
+use super::AppendedHistoryRow;
 use crate::prefix::{notice, NoticeKind};
 use genai::chat::ChatMessage;
 use serde_json::Value;
@@ -18,34 +18,14 @@ pub async fn post_notice(
     body: &str,
 ) -> Result<Vec<StoredNotice>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let stored = post_notice_on(&mut tx, agent_id, kind, body).await?;
+    notice::queue_on(&mut tx, agent_id, kind, body).await?;
+    let stored = if in_turn(&mut tx, agent_id).await? {
+        Vec::new()
+    } else {
+        store_queued(&mut tx, agent_id).await?
+    };
     tx.commit().await?;
     Ok(stored)
-}
-
-/// [`post_notice`] beside the change it reports. `conn` must hold the write
-/// lock, or a turn could start between the status read and the insert.
-pub async fn post_notice_on(
-    conn: &mut SqliteConnection,
-    agent_id: &str,
-    kind: NoticeKind,
-    body: &str,
-) -> Result<Vec<StoredNotice>, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO pending_notices (id, agent_id, kind, body, created_at)
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(new_id())
-    .bind(agent_id)
-    .bind(kind.as_str())
-    .bind(body)
-    .bind(now())
-    .execute(&mut *conn)
-    .await?;
-    if in_turn(conn, agent_id).await? {
-        return Ok(Vec::new());
-    }
-    store_queued(conn, agent_id).await
 }
 
 /// Moves the agent's queued notices into history, oldest first. Only for the
@@ -125,16 +105,22 @@ pub async fn latest_notice(
     agent_id: &str,
     kind: NoticeKind,
 ) -> Result<Option<Value>, sqlx::Error> {
+    // `INDEXED BY` fails where it would read the whole history.
     let tag: Option<String> = sqlx::query_scalar(
-        "SELECT h.notice FROM agents a JOIN agent_history h
-           ON h.agent_id = a.id OR (h.agent_id = a.ephemeral_parent_id
-             AND h.seq <= a.ephemeral_history_snapshot_rowid)
-         WHERE a.id = ? AND h.notice IS NOT NULL AND json_extract(h.notice, '$.kind') = ?
-         ORDER BY h.agent_id = a.id DESC, h.seq DESC LIMIT 1",
+        "SELECT COALESCE(
+           (SELECT notice FROM agent_history INDEXED BY idx_agent_history_notice
+            WHERE agent_id = ?1 AND notice IS NOT NULL AND json_extract(notice, '$.kind') = ?2
+            ORDER BY seq DESC LIMIT 1),
+           (SELECT h.notice FROM agents a
+            JOIN agent_history h INDEXED BY idx_agent_history_notice
+              ON h.agent_id = a.ephemeral_parent_id
+              AND h.seq <= a.ephemeral_history_snapshot_rowid
+            WHERE a.id = ?1 AND h.notice IS NOT NULL AND json_extract(h.notice, '$.kind') = ?2
+            ORDER BY h.seq DESC LIMIT 1))",
     )
     .bind(agent_id)
     .bind(kind.as_str())
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await?;
     tag.map(|tag| {
         let mut tag: Value =

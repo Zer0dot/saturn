@@ -1,18 +1,19 @@
 use super::validate::{
     invalid_reasoning_effort_error, mutation_error, unknown_model_error, validate_tier_binding,
 };
-use super::{append_notice, ListAgentsQuery};
+use super::{post_notice, ListAgentsQuery};
 use crate::api::{
     ensure_agent_exists, require_live_agent, require_live_persistent_agent, ApiError, AppState,
 };
 use crate::db::{self, AgentStatus};
 use crate::events::{self, SystemEvent};
 use crate::lifecycle::{self, StopError};
+use crate::prefix::notice::{inert, quoted_name};
+use crate::prefix::NoticeKind;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use genai::chat::ChatMessage;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -322,19 +323,39 @@ pub(super) async fn update_agent_handler(
             ),
         }
     }
-    // A rename notice so the LLM adopts its new name.
     if title_changing {
         let notice = format!(
-            "[SYSTEM NOTICE] Your name has been changed from \"{}\" to \"{}\". Use the new name going forward.",
-            agent.title, updated.title,
+            "Your name has been changed from \"{}\" to \"{}\". Use the new name going forward.",
+            quoted_name(&agent.title),
+            quoted_name(&updated.title),
         );
-        append_notice(&state, &updated.id, ChatMessage::user(notice)).await;
+        post_notice(&state, &updated.id, NoticeKind::Identity, &notice).await;
+    }
+    let role = updated.role.as_deref().unwrap_or_default();
+    if role != agent.role.as_deref().unwrap_or_default() {
+        let notice = role_notice(role);
+        post_notice(&state, &updated.id, NoticeKind::Identity, &notice).await;
     }
     // Passive notice only, no dispatch; skip ephemeral forks (fan-out parity).
     if system_prompt_changing && updated.ephemeral_parent_id.is_none() {
         crate::api::settings::post_system_prompt_changed_notice(&state, &updated.id).await;
     }
     Ok(Json(updated).into_response())
+}
+
+/// Tells a role with its line breaks, or how much of it is left out.
+fn role_notice(role: &str) -> String {
+    const MAX: usize = 8_000;
+    if role.is_empty() {
+        return "Your role has been removed.".to_owned();
+    }
+    let shown: String = role.chars().take(MAX).collect();
+    let shown = inert(&shown.replace('\n', "\\n"));
+    let cut = match role.chars().count().saturating_sub(MAX) {
+        0 => String::new(),
+        left => format!("… ({left} more characters)"),
+    };
+    format!("Your role has been changed to: {shown}{cut}")
 }
 
 pub(super) async fn list_agents(
@@ -632,8 +653,15 @@ pub(super) async fn restore_agent_handler(
             "Agent left the terminated state before restore could complete",
         ));
     }
-    // Restore may have renamed the agent to avoid a title collision.
+    let old_title = agent.title;
     let agent = agent_or_404(&state.pool, &id).await?;
+    let renamed = (agent.title != old_title).then(|| {
+        format!(
+            "You were restored as \"{}\" because another agent has taken the name \"{}\".",
+            quoted_name(&agent.title),
+            quoted_name(&old_title),
+        )
+    });
 
     if state.config.workspace.enabled {
         if let Err(e) = crate::workspace::ensure_agent_owned_dir(
@@ -662,6 +690,9 @@ pub(super) async fn restore_agent_handler(
         &state.events,
         SystemEvent::status_changed(agent.id, AgentStatus::Idle),
     );
+    if let Some(notice) = renamed {
+        post_notice(&state, &id, NoticeKind::Identity, &notice).await;
+    }
     Ok(Json(json!({ "restored": true })))
 }
 

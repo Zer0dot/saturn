@@ -15,7 +15,7 @@ use saturn::dispatcher::{
 use saturn::events::EventBus;
 use saturn::skills::sync_wait;
 
-use crate::common::{create_test_agent, empty_interrupt_map, scalar, test_pool};
+use crate::common::{create_test_agent, empty_interrupt_map, exec, scalar, test_pool};
 
 const AGENTS: usize = 3;
 const USER: &str = "system";
@@ -907,7 +907,19 @@ async fn idle_dissolution_tracks_live_members_at_commit_not_at_scan() {
         assert!(back.unwrap());
     }
     assert!(db::force_terminate_agent(&pool, &b.id).await.unwrap());
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON pending_notices \
+                  BEGIN SELECT RAISE(ABORT, 'fixture'); END";
+    exec(&pool, refuse, &[]).await;
+    db::dissolve_idle_workstream(&pool, "group")
+        .await
+        .unwrap_err();
+    let members = db::get_workstream_agents(&pool, "group").await.unwrap();
+    assert_eq!(members.len(), 1, "nobody leaves without a notice");
+    exec(&pool, "DROP TRIGGER refuse", &[]).await;
     let released = db::dissolve_idle_workstream(&pool, "group").await.unwrap();
+    let told = "SELECT group_concat(agent_id) FROM pending_notices \
+                WHERE kind = 'workstream' AND body LIKE '%\"group\"%'";
+    assert_eq!(scalar::<String>(&pool, told, &[]).await, a.id);
     assert_eq!(released, [(a.id, a.title)]);
     let again = db::dissolve_idle_workstream(&pool, "group").await.unwrap();
     assert!(again.is_empty());

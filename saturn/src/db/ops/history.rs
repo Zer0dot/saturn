@@ -5,7 +5,7 @@ use tracing::warn;
 
 use super::{new_id, now};
 
-use crate::history_projection::HistoryOrigin;
+use crate::history_projection::{is_settled, HistoryOrigin};
 use crate::prefix::{media::MediaBlob, Notice};
 use genai::chat::ChatMessage;
 use std::collections::{BTreeSet, HashMap};
@@ -21,18 +21,50 @@ pub struct AppendedHistoryRow {
     pub origin: HistoryOrigin,
     pub task_labels: HashMap<String, String>,
     pub integration_ids: Vec<String>,
+    /// What readers see in place of the content.
+    pub shown: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-struct HistoryRevisionRow {
+pub(super) struct HistoryRevisionRow {
     seq: i64,
     id: String,
-    message_json: String,
-    message_id: Option<String>,
-    from_label: Option<String>,
+    pub message_json: String,
+    pub message_id: Option<String>,
+    pub from_label: Option<String>,
     created_at: i64,
     origin: Option<String>,
     notice: Option<String>,
+}
+
+impl HistoryRevisionRow {
+    /// The same row under a new identity, to be stored for another agent.
+    pub(super) fn copied(self) -> Self {
+        Self {
+            id: new_id(),
+            ..self
+        }
+    }
+
+    /// Appends the row to `agent_id`'s and returns its fresh seq.
+    pub(super) async fn store(
+        &self,
+        conn: &mut SqliteConnection,
+        agent_id: &str,
+    ) -> Result<i64, sqlx::Error> {
+        insert_row(
+            conn,
+            &self.id,
+            agent_id,
+            &self.message_json,
+            self.message_id.as_deref(),
+            self.from_label.as_deref(),
+            self.created_at,
+            self.origin.as_deref(),
+            self.notice.as_deref(),
+        )
+        .await
+    }
 }
 
 /// Exact database state underlying a compaction input.
@@ -77,8 +109,7 @@ impl HistoryRevision {
     /// dangling parent prompt plus the fork's question read as two user turns.
     fn visible_parent_rows(&self) -> &[HistoryRevisionRow] {
         let keep = self.parent_rows.iter().rposition(|row| {
-            matches!(row.from_label.as_deref(), Some("self" | "system"))
-                && !is_notice_json(&row.message_json)
+            is_settled(row.from_label.as_deref()) && !is_notice_json(&row.message_json)
         });
         &self.parent_rows[..keep.map_or(0, |index| index + 1)]
     }
@@ -91,41 +122,65 @@ pub struct HistorySnapshot {
     pub revision: HistoryRevision,
 }
 
+/// What the copy of a row in a side conversation keeps of it.
 pub(super) struct SnapshotMetadata {
+    /// Tells rows that an old version stored from newer ones.
+    pub created_at: i64,
+    pub notice: Option<String>,
+    /// What readers see in place of the content.
+    pub shown: Option<serde_json::Value>,
+    /// None for context, which was not delivered into the side conversation.
+    pub delivery: Option<Delivery>,
+}
+
+pub(super) struct Delivery {
     pub message_id: Option<String>,
     pub from_label: Option<String>,
-    pub created_at: i64,
     pub origin: Option<String>,
     pub task_labels: HashMap<String, String>,
 }
 
-impl HistorySnapshot {
-    pub(super) fn into_projectable_rows(
-        mut self,
-    ) -> Result<Vec<(ChatMessage, Option<SnapshotMetadata>)>, sqlx::Error> {
-        let inherited = self.messages.len() - self.revision.own_rows.len();
-        let own_messages = self.messages.split_off(inherited);
-        // Parent context is not a delivery into the side conversation.
-        let mut rows: Vec<_> = self
-            .messages
-            .into_iter()
-            .map(|message| (message, None))
-            .collect();
-        for (message, row) in own_messages.into_iter().zip(self.revision.own_rows) {
-            let json = serde_json::from_str(&row.message_json)
-                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-            rows.push((
-                message,
-                Some(SnapshotMetadata {
-                    message_id: row.message_id,
-                    from_label: row.from_label,
-                    created_at: row.created_at,
-                    origin: row.origin,
-                    task_labels: crate::tools::task_metadata::preserved_labels(&json),
-                }),
-            ));
+impl SnapshotMetadata {
+    pub(super) fn new(notice: Option<String>, shown: Option<serde_json::Value>) -> Self {
+        Self {
+            created_at: now(),
+            notice,
+            shown,
+            delivery: None,
         }
-        Ok(rows)
+    }
+}
+
+impl HistorySnapshot {
+    /// The rows to copy. Inherited ones are context for the copy, and so are
+    /// the agent's own unless it is an earlier round of the conversation.
+    pub(super) fn into_projectable_rows(
+        self,
+        is_round: bool,
+    ) -> Result<Vec<(ChatMessage, SnapshotMetadata)>, sqlx::Error> {
+        let inherited = self.revision.visible_parent_rows();
+        let rows = inherited.iter().chain(&self.revision.own_rows).enumerate();
+        let metadata = rows.map(|(at, row)| {
+            let mut json = serde_json::from_str(&row.message_json)
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            let mut metadata = SnapshotMetadata {
+                created_at: row.created_at,
+                notice: row.notice.clone(),
+                shown: crate::history_projection::take_shown(&mut json),
+                delivery: None,
+            };
+            if is_round && at >= inherited.len() {
+                metadata.delivery = Some(Delivery {
+                    message_id: row.message_id.clone(),
+                    from_label: row.from_label.clone(),
+                    origin: row.origin.clone(),
+                    task_labels: crate::tools::task_metadata::preserved_labels(&json),
+                });
+            }
+            Ok(metadata)
+        });
+        let metadata: Vec<_> = metadata.collect::<Result<_, sqlx::Error>>()?;
+        Ok(self.messages.into_iter().zip(metadata).collect())
     }
 }
 
@@ -153,7 +208,7 @@ fn serialize_error(e: serde_json::Error) -> sqlx::Error {
 }
 
 /// Inserts one row and returns its seq.
-async fn insert_row<'e>(
+pub(super) async fn insert_row<'e>(
     executor: impl SqliteExecutor<'e>,
     id: &str,
     agent_id: &str,
@@ -192,6 +247,8 @@ pub struct RowMeta<'a> {
     pub notice: Option<Notice>,
     pub task_labels: HashMap<String, String>,
     pub integration_ids: Vec<String>,
+    /// What readers see in place of the content.
+    pub shown: Option<serde_json::Value>,
     /// Remote integrations whose sign-in this agent now waits for.
     pub awaiting_authorization: &'a [String],
 }
@@ -243,6 +300,7 @@ pub async fn append_history_row(
     let mut value = serde_json::to_value(message).map_err(serialize_error)?;
     crate::tools::task_metadata::project(&mut value, &meta.task_labels);
     crate::history_projection::set_integration_ids(&mut value, &meta.integration_ids);
+    crate::history_projection::set_shown(&mut value, meta.shown.clone());
     let source = match meta.message_id {
         Some(id) => {
             sqlx::query_as::<_, (String, String, String)>(
@@ -298,15 +356,8 @@ pub async fn append_history_row(
         origin,
         task_labels: meta.task_labels,
         integration_ids: meta.integration_ids,
+        shown: meta.shown,
     })
-}
-
-pub(crate) async fn append_runtime_notice_on(
-    conn: &mut SqliteConnection,
-    agent_id: &str,
-    message: &ChatMessage,
-) -> Result<AppendedHistoryRow, sqlx::Error> {
-    insert_notice(conn, &new_id(), agent_id, message, None).await
 }
 
 /// Inserts a runtime row under `id`; `tag` is its [`crate::prefix::Notice`].
@@ -366,15 +417,6 @@ pub async fn get_latest_history_rowid(
         .bind(agent_id)
         .fetch_one(pool)
         .await
-}
-
-/// Most recent history row as `(message_json, from_label)`; dedupes appends
-/// without loading full history.
-pub async fn latest_history_entry(
-    pool: &SqlitePool,
-    agent_id: &str,
-) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
-    Ok(latest_history_entries(pool, agent_id, 1).await?.pop())
 }
 
 /// Newest `limit` rows as `(message_json, from_label)`, newest first.
@@ -496,6 +538,147 @@ async fn load_revision(
     }))
 }
 
+/// Every row that `agent_id` sends, inherited ones first.
+pub(super) async fn sent_rows(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+) -> Result<Vec<HistoryRevisionRow>, sqlx::Error> {
+    let revision = load_revision(conn, agent_id).await?;
+    let revision = revision.ok_or(sqlx::Error::RowNotFound)?;
+    Ok([revision.visible_parent_rows(), &revision.own_rows].concat())
+}
+
+/// The agent's own rows up to `bound`. A trailing prompt belongs to a message
+/// in flight, which a copy never receives.
+pub(super) async fn settled_rows(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+    bound: i64,
+) -> Result<Vec<HistoryRevisionRow>, sqlx::Error> {
+    let mut rows = fetch_rows(conn, agent_id, 0..=bound).await?;
+    let settled = |row: &HistoryRevisionRow| is_settled(row.from_label.as_deref());
+    rows.truncate(rows.iter().rposition(settled).map_or(0, |last| last + 1));
+    Ok(rows)
+}
+
+/// Makes the rows that `fork` inherits its own, before those it has, and
+/// `bound` its snapshot bound.
+pub(super) async fn own_inherited_rows(
+    conn: &mut SqliteConnection,
+    fork: &str,
+    bound: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    let revision = load_revision(conn, fork).await?;
+    let revision = revision.ok_or(sqlx::Error::RowNotFound)?;
+    sqlx::query("DELETE FROM agent_history WHERE agent_id = ?")
+        .bind(fork)
+        .execute(&mut *conn)
+        .await?;
+    let inherited = revision.visible_parent_rows().iter().cloned();
+    for row in inherited
+        .map(HistoryRevisionRow::copied)
+        .chain(revision.own_rows.iter().cloned())
+    {
+        row.store(conn, fork).await?;
+    }
+    sqlx::query("UPDATE agents SET ephemeral_history_snapshot_rowid = ? WHERE id = ?")
+        .bind(bound)
+        .bind(fork)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Call it before the rows of `agent_id` from `changed` on change: live forks
+/// that may have sent them keep them as they are.
+async fn detach_forks(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+    changed: i64,
+) -> Result<(), sqlx::Error> {
+    let forks: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM agents
+         WHERE ephemeral_parent_id = ? AND ephemeral_history_snapshot_rowid >= ?
+           AND status != 'terminated'
+           AND (status != 'idle' OR id IN (SELECT agent_id FROM agent_prefix))",
+    )
+    .bind(agent_id)
+    .bind(changed)
+    .fetch_all(&mut *conn)
+    .await?;
+    for fork in forks {
+        detach_fork(conn, &fork).await?;
+    }
+    Ok(())
+}
+
+async fn detach_fork(conn: &mut SqliteConnection, fork: &str) -> Result<(), sqlx::Error> {
+    // Zero still marks a history that began as its parent's.
+    own_inherited_rows(conn, fork, Some(0)).await?;
+    if !super::has_prefix(&mut *conn, fork).await? {
+        // It may join an epoch that its parent starts without these rows.
+        let thinking = survey_history(conn, fork).await?.thinking;
+        super::thinking_exclusions::record(conn, fork, &thinking).await?;
+    }
+    Ok(())
+}
+
+/// Gives a live `fork` the rows it inherits, which its parent may yet change.
+pub(crate) async fn keep_inherited_rows(pool: &SqlitePool, fork: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    detach_fork(&mut tx, fork).await?;
+    tx.commit().await
+}
+
+/// Who reads the row `seq` of `agent_id`: that one and its live forks.
+pub(crate) async fn history_readers(
+    pool: &SqlitePool,
+    agent_id: &str,
+    seq: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM agents WHERE id = ?1 OR ephemeral_parent_id = ?1
+           AND ephemeral_history_snapshot_rowid >= ?2 AND status != 'terminated'",
+    )
+    .bind(agent_id)
+    .bind(seq)
+    .fetch_all(pool)
+    .await
+}
+
+/// What a message of a running turn does not say of its row.
+pub(super) struct Marked {
+    /// Its public form.
+    pub message: serde_json::Value,
+    pub notice: Option<String>,
+    pub shown: Option<serde_json::Value>,
+}
+
+/// The rows of `agent_id` that may have a notice tag or show readers something
+/// else, in order.
+pub(super) async fn marked_rows(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+) -> Result<Vec<Marked>, sqlx::Error> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT message_json, notice FROM agent_history WHERE agent_id = ?
+           AND (instr(message_json, '\"System\"') OR instr(message_json, '\"shown\":')) ORDER BY seq",
+    )
+    .bind(agent_id)
+    .fetch_all(conn)
+    .await?;
+    let marked = rows.into_iter().filter_map(|(json, notice)| {
+        let message = crate::ask_snapshot::public_message(serde_json::from_str(&json).ok()?)?;
+        let mut row = serde_json::from_str(&json).ok()?;
+        Some(Marked {
+            message: serde_json::json!(message),
+            notice,
+            shown: crate::history_projection::take_shown(&mut row),
+        })
+    });
+    Ok(marked.collect())
+}
+
 /// What a new prefix must know of the history it will precede.
 #[derive(Default)]
 pub(super) struct HistorySurvey {
@@ -572,19 +755,8 @@ pub async fn get_history_messages(
         return Ok(Vec::new());
     };
     let mut out = Vec::with_capacity(revision.row_count());
-    for row in revision.visible_parent_rows() {
-        match serde_json::from_str(&row.message_json) {
-            // The parent's process notes describe the parent's processes.
-            Ok(m)
-                if row.from_label.as_deref() == Some("system")
-                    && crate::agent_processes::is_note(&m) => {}
-            Ok(m) => out.push(m),
-            Err(e) => {
-                warn!(agent_id = %agent_id, error = %e, "Corrupted inherited history entry, skipping")
-            }
-        }
-    }
-    for row in &revision.own_rows {
+    let inherited = revision.visible_parent_rows().iter();
+    for row in inherited.chain(&revision.own_rows) {
         match serde_json::from_str(&row.message_json) {
             Ok(m) => out.push(m),
             Err(e) => warn!(agent_id = %agent_id, error = %e, "Corrupted history entry, skipping"),
@@ -690,6 +862,7 @@ impl RawRow {
         let row = AppendedHistoryRow {
             seq,
             created_at,
+            shown: crate::history_projection::take_shown(&mut val),
             origin: HistoryOrigin::persisted(
                 origin.as_deref(),
                 from_label.as_deref(),
@@ -826,6 +999,16 @@ async fn revert_history_from_anchor(
     let Some(seq) = row_seq(&mut tx, agent_id, row_id).await? else {
         return Ok(None);
     };
+    detach_forks(&mut tx, agent_id, seq).await?;
+    // Ended forks lose rows that their thinking followed: see promotion.
+    sqlx::query(
+        "UPDATE agent_prefix SET reason = 'cut' WHERE agent_id IN (SELECT id FROM agents
+           WHERE ephemeral_parent_id = ? AND ephemeral_history_snapshot_rowid >= ?)",
+    )
+    .bind(agent_id)
+    .bind(seq)
+    .execute(&mut *tx)
+    .await?;
     let deleted = sqlx::query("DELETE FROM agent_history WHERE agent_id = ? AND seq >= ?")
         .bind(agent_id)
         .bind(seq)
@@ -863,6 +1046,7 @@ async fn rewrite_history(
         .map(|row| row.created_at)
         .min()
         .map_or_else(now, |earliest| earliest.saturating_sub(1));
+    detach_forks(conn, agent_id, 1).await?;
     sqlx::query("DELETE FROM agent_history WHERE agent_id = ?")
         .bind(agent_id)
         .execute(&mut *conn)
@@ -889,18 +1073,7 @@ async fn rewrite_history(
     let mut seq_map = Vec::with_capacity(tail.len());
     let mut exclusions = BTreeSet::new();
     for row in tail {
-        let new_seq = insert_row(
-            &mut *conn,
-            &row.id,
-            agent_id,
-            &row.message_json,
-            row.message_id.as_deref(),
-            row.from_label.as_deref(),
-            row.created_at,
-            row.origin.as_deref(),
-            row.notice.as_deref(),
-        )
-        .await?;
+        let new_seq = row.store(conn, agent_id).await?;
         // A new summary changes the prefix of every retained signed block.
         let digests = serde_json::from_str(&row.message_json)
             .map(|message| crate::reasoning::native_thinking_digests(&message))
@@ -914,7 +1087,7 @@ async fn rewrite_history(
     // any pre-compaction bound.
     let forks: Vec<(String, i64, bool)> = sqlx::query_as(
         "SELECT id, ephemeral_history_snapshot_rowid, status != 'terminated' FROM agents
-         WHERE ephemeral_parent_id = ? AND ephemeral_history_snapshot_rowid IS NOT NULL",
+         WHERE ephemeral_parent_id = ? AND ephemeral_history_snapshot_rowid > 0",
     )
     .bind(agent_id)
     .fetch_all(&mut *conn)
@@ -1056,14 +1229,7 @@ async fn commit_history_compaction_inner(
                 .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
             let mut projected =
                 serde_json::to_value(message).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-            crate::tools::task_metadata::project(
-                &mut projected,
-                &crate::tools::task_metadata::preserved_labels(&original),
-            );
-            crate::history_projection::set_integration_ids(
-                &mut projected,
-                &crate::history_projection::integration_ids(&original),
-            );
+            crate::history_projection::carry(&original, &mut projected);
             row.message_json = projected.to_string();
         }
     }
@@ -1126,32 +1292,151 @@ mod tests {
         assert_eq!(visible[1].from_label.as_deref(), Some("self"));
     }
 
+    async fn say(pool: &SqlitePool, agent: &str, text: &str) -> i64 {
+        let msg = ChatMessage::assistant(text);
+        let row = append_history_message(pool, agent, &msg, None, Some("self"));
+        row.await.unwrap().seq
+    }
+
+    async fn fork(pool: &SqlitePool, parent: &str, snapshot: i64) -> Agent {
+        let snapshot = Some(snapshot);
+        crate::db::create_ephemeral_agent(
+            pool, "fork", None, None, None, None, None, None, parent, snapshot,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn texts(pool: &SqlitePool, agent: &str) -> Vec<String> {
+        let rows = get_history_messages(pool, agent).await.unwrap();
+        let texts = rows.iter().map(|row| row.content.joined_texts().unwrap());
+        texts.collect()
+    }
+
+    #[tokio::test]
+    async fn forks_that_may_have_sent_changed_rows_keep_them() {
+        use crate::prefix::{Baked, NoticeKind};
+        for compacts in [true, false] {
+            let pool = crate::test_support::pool().await;
+            let parent = crate::test_support::agent(&pool, "parent").await.id;
+            say(&pool, &parent, "p1").await;
+            let meta = RowMeta {
+                from_label: Some("system"),
+                notice: Some(Notice {
+                    kind: NoticeKind::Github,
+                    value: serde_json::json!(["a/b"]),
+                }),
+                ..Default::default()
+            };
+            let told = ChatMessage::system("p2");
+            let told = append_history_row(&pool, &parent, &told, &[], meta).await;
+            let snapshot = say(&pool, &parent, "p3").await;
+
+            let [sent, sending, fresh, ended] = [
+                fork(&pool, &parent, snapshot).await.id,
+                fork(&pool, &parent, snapshot).await.id,
+                fork(&pool, &parent, snapshot).await.id,
+                fork(&pool, &parent, snapshot).await.id,
+            ];
+            let mut own = Vec::new();
+            for id in [&sent, &sending, &fresh, &ended] {
+                let seq = say(&pool, id, "own").await;
+                own.push(get_history_row_id_by_seq(&pool, id, seq).await.unwrap());
+            }
+            for id in [&sent, &ended] {
+                let new = crate::db::NewPrefix {
+                    instructions: &Default::default(),
+                    system: "system",
+                    tools: "tools",
+                    baked: &Baked::new(),
+                    idle: false,
+                };
+                let stored = crate::db::commit_prefix(&pool, id, None, new).await;
+                assert_eq!(stored.unwrap(), crate::db::Committed::Stored);
+            }
+            let status = "UPDATE agents SET status = ? WHERE id = ?";
+            for (status_is, id) in [("executing", &sending), ("terminated", &ended)] {
+                let update = sqlx::query(status).bind(status_is).bind(id);
+                update.execute(&pool).await.unwrap();
+            }
+
+            let summary = ChatMessage::system("summary");
+            let (left, replaced) = if compacts {
+                let tail = replace_history_prefix_with_summary(&pool, &parent, &summary, snapshot);
+                tail.await.unwrap();
+                (vec!["summary", "p3", "own"], ["summary", "p3"].as_slice())
+            } else {
+                let anchor = get_history_row_id_by_seq(&pool, &parent, told.unwrap().seq);
+                let anchor = anchor.await.unwrap().unwrap();
+                let cut = revert_history_from_row_id(&pool, &parent, &anchor).await;
+                assert_eq!(cut.unwrap().unwrap().0, 2);
+                (vec!["p1", "own"], ["p1"].as_slice())
+            };
+            assert_eq!(texts(&pool, &parent).await, replaced);
+            for id in [&fresh, &ended] {
+                assert_eq!(texts(&pool, id).await, left, "{id} sends what is left");
+            }
+            for again in [false, true] {
+                for (id, own) in [(&sent, &own[0]), (&sending, &own[1])] {
+                    assert_eq!(texts(&pool, id).await, ["p1", "p2", "p3", "own"]);
+                    let fact = crate::db::latest_notice(&pool, id, NoticeKind::Github);
+                    assert_eq!(fact.await.unwrap(), Some(serde_json::json!(["a/b"])));
+                    let last = get_latest_history_rowid(&pool, id).await.unwrap().unwrap();
+                    let last = get_history_row_id_by_seq(&pool, id, last).await.unwrap();
+                    assert_eq!(&last, own, "its own rows keep their identity");
+                }
+                if !again {
+                    // Ended ones have to survive it, too.
+                    let end = sqlx::query(status).bind("terminated").bind(&sent);
+                    end.execute(&pool).await.unwrap();
+                    let whole = replace_history_with_summary(&pool, &parent, &summary);
+                    whole.await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_still_see_all_of_the_rows_that_a_compaction_keeps() {
+        let pool = crate::test_support::pool().await;
+        let id = crate::test_support::agent(&pool, "agent").await.id;
+        say(&pool, &id, "summarized").await;
+        let meta = RowMeta {
+            from_label: Some("self"),
+            shown: Some(serde_json::json!([{"Text":"cut before"}])),
+            ..Default::default()
+        };
+        let excerpt = ChatMessage::assistant("excerpt");
+        let kept = append_history_row(&pool, &id, &excerpt, &[], meta).await;
+        say(&pool, &id, "cut now").await;
+        say(&pool, &id, "a call").await;
+        let snapshot = get_history_snapshot(&pool, &id).await.unwrap().unwrap();
+        let mode = HistoryCompactionMode::PrefixKeepTail {
+            tail_start_seq: kept.unwrap().seq,
+        };
+        // A tool row becomes a record, which has another role.
+        let tail = [excerpt.clone(), excerpt, ChatMessage::user("a record")];
+        let summary = ChatMessage::system("summary");
+        let revision = &snapshot.revision;
+        commit_history_compaction_with_tail(&pool, revision, &summary, mode, &tail)
+            .await
+            .unwrap();
+        let sent = ["summary", "excerpt", "excerpt", "a record"];
+        assert_eq!(texts(&pool, &id).await, sent);
+        let entries = get_history_entries(&pool, &id, 10, 0, HistoryOrder::Asc);
+        let entries = entries.await.unwrap();
+        let shown = entries.iter().map(|entry| &entry["content"][0]["Text"]);
+        assert!(shown.eq(["summary", "cut before", "cut now", "a record"]));
+    }
+
     #[tokio::test]
     async fn corrupt_rows_are_skipped_by_messages_and_fatal_to_snapshots() {
-        async fn say(pool: &SqlitePool, agent: &str, text: &str) -> i64 {
-            let msg = ChatMessage::assistant(text);
-            let row = append_history_message(pool, agent, &msg, None, Some("self"));
-            row.await.unwrap().seq
-        }
         let pool = crate::test_support::pool().await;
         let parent = crate::test_support::agent(&pool, "parent").await;
         say(&pool, &parent.id, "p1").await;
         let bad_parent = say(&pool, &parent.id, "lost").await;
         let snapshot = say(&pool, &parent.id, "p2").await;
-        let fork = crate::db::create_ephemeral_agent(
-            &pool,
-            "fork",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &parent.id,
-            Some(snapshot),
-        )
-        .await
-        .unwrap();
+        let fork = fork(&pool, &parent.id, snapshot).await;
         say(&pool, &fork.id, "o1").await;
         let bad_own = say(&pool, &fork.id, "lost").await;
         say(&pool, &fork.id, "o2").await;

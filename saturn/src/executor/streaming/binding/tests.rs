@@ -1,7 +1,7 @@
 use super::*;
 use crate::executor::{ExecutorContext, ExecutorError};
 use crate::{interrupt::InterruptCause, test_support};
-use genai::chat::ChatRole;
+use genai::chat::{ChatMessage, ChatRole};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use tokio::sync::watch;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -24,11 +24,10 @@ fn executor(pool: &db::SqlitePool, server: &MockServer, model: &str) -> Executor
         .with_service_target_resolver(ServiceTargetResolver::from_resolver_fn(resolve))
         .build()
         .unwrap();
-    executor
-        .provider_keys
-        .write()
-        .unwrap()
-        .set(ProviderName::Anthropic, "test-key".into());
+    for provider in [ProviderName::Anthropic, ProviderName::OpenAI] {
+        let mut keys = executor.provider_keys.write().unwrap();
+        keys.set(provider, "test-key".into());
+    }
     executor
 }
 
@@ -52,13 +51,23 @@ fn response(
     drops: Vec<Value>,
     final_report: Option<Vec<Value>>,
 ) -> ResponseTemplate {
+    let tells_usage = !drops.is_empty();
+    answer(blocks, drops, final_report, tells_usage)
+}
+
+fn answer(
+    blocks: Vec<Value>,
+    drops: Vec<Value>,
+    final_report: Option<Vec<Value>>,
+    tells_usage: bool,
+) -> ResponseTemplate {
     let mut body = String::new();
     let mut frame = |event: &str, mut data: Value| {
         data["type"] = json!(event);
         body.push_str(&format!("event: {event}\ndata: {data}\n\n"));
     };
     let mut message = json!({"input_transformations":drops});
-    if !drops.is_empty() {
+    if tells_usage {
         message["usage"] = json!({"input_tokens": 500_000, "output_tokens": 5});
     }
     frame("message_start", json!({"message":message}));
@@ -251,12 +260,35 @@ async fn tool_round_retries_only_the_request_and_remembers_drops_after_restart()
 
 #[tokio::test]
 async fn binding_rejection_is_terminal_on_recovery_and_ignored_on_other_routes() {
-    for (model, custom, message, count) in [
-        (OPUS, false, ERROR, 2),
-        (OPUS, true, ERROR, 1),
-        ("claude-opus-5-5", false, ERROR, 1),
-        ("claude-sonnet-5-6", false, "Invalid signature", 1),
-    ] {
+    let endpoint = || config::ModelOverride {
+        endpoint: Some("https://gateway.test/v1/".into()),
+        ..Default::default()
+    };
+    let key = || config::ModelOverride {
+        resolved_key: Some("own-key".into()),
+        ..Default::default()
+    };
+    let documented = [
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+    ];
+    let every = documented.map(|model| (model, None, ERROR, 2));
+    let routes = [
+        (OPUS, Some(endpoint()), ERROR, 1),
+        (OPUS, Some(key()), ERROR, 2),
+        ("claude-haiku-5-5-20260915", None, ERROR, 2),
+        ("claude-opus-4-8", None, ERROR, 1),
+        ("claude-sonnet-5-6", None, "Invalid signature", 1),
+    ];
+    for (model, entry, message, count) in every.into_iter().chain(routes) {
+        let bound = is_bound(model) && entry.as_ref().is_none_or(|it| it.endpoint.is_none());
         let pool = test_support::pool().await;
         let agent = test_support::agent(&pool, "reject").await;
         let server = MockServer::start().await;
@@ -266,14 +298,9 @@ async fn binding_rejection_is_terminal_on_recovery_and_ignored_on_other_routes()
             .mount(&server)
             .await;
         let turn = executor(&pool, &server, model);
-        if custom {
-            turn.models_overrides.write().unwrap().insert(
-                model.into(),
-                config::ModelOverride {
-                    endpoint: Some(server.uri()),
-                    ..Default::default()
-                },
-            );
+        if let Some(entry) = entry {
+            let mut overrides = turn.models_overrides.write().unwrap();
+            overrides.insert(model.into(), entry);
         }
         queue(&pool, &agent.id).await;
         let (_tx, rx) = watch::channel(None);
@@ -286,10 +313,29 @@ async fn binding_rejection_is_terminal_on_recovery_and_ignored_on_other_routes()
             .is_empty());
         let requests = server.received_requests().await.unwrap();
         let body = requests[0].body_json::<Value>().unwrap();
-        assert_eq!(
-            body.pointer(CONTROL).is_some(),
-            !custom && model != "claude-opus-5-5"
-        );
+        assert_eq!(body.pointer(CONTROL).is_some(), bound, "{model}");
+        let sent = requests[0].headers.get("anthropic-beta");
+        let mut betas = Vec::new();
+        if config::anthropic_wants_refusal_fallback(model) {
+            betas.push(config::ANTHROPIC_FALLBACK_BETA);
+        }
+        betas.extend(bound.then_some(BETA));
+        assert_eq!(sent.map_or("", |it| it.to_str().unwrap()), betas.join(","));
+    }
+}
+
+#[test]
+fn only_the_documented_models_bind_their_thinking() {
+    for model in BOUND {
+        for name in [model, &format!("anthropic::{model}-20261001")] {
+            assert!(is_bound(name), "{name}");
+        }
+        for name in [&format!("{model}0"), &format!("{model}-fast")] {
+            assert!(!is_bound(name), "{name}");
+        }
+    }
+    for name in ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", ""] {
+        assert!(!is_bound(name), "{name}");
     }
 }
 
@@ -359,12 +405,53 @@ async fn an_in_stream_provider_error_cannot_switch_binding_mode() {
         .is_empty());
 }
 
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Gets what this thread logs while the guard lives.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines about `agent_id` that say `text`.
+    fn lines(&self, agent_id: &str, text: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let lines = log
+            .lines()
+            .filter(|it| it.contains(agent_id) && it.contains(text));
+        lines.map(str::to_string).collect()
+    }
+}
+
+/// While an epoch keeps `drop_block`, only its first request says so, and the
+/// usage of any request that lost nothing is that of all of it. No other test
+/// may reach the warning: a thread without a subscriber would keep it out.
 #[tokio::test]
 async fn upgrade_keeps_valid_blocks_and_ambiguous_fallback_never_guesses() {
+    let (log, _guard) = Log::capture();
     let pool = test_support::pool().await;
     let agent = test_support::agent(&pool, "upgrade").await;
     let server = MockServer::start().await;
     let text = json!({"type":"text","text":"answer"});
+    let call = json!({"type":"tool_use","id":"call","name":"search_integrations","input":{}});
     let model_only = json!({"type":"thinking_dropped","reason":"model_binding_mismatch","path":"messages.1.content.0"});
     let replies = Mutex::new(
         vec![
@@ -378,34 +465,39 @@ async fn upgrade_keeps_valid_blocks_and_ambiguous_fallback_never_guesses() {
             ),
             response(vec![text.clone()], vec![], None),
             rejection(ERROR),
-            response(
-                vec![text.clone()],
-                vec![drop_at(1, 0)],
-                Some(vec![model_only]),
-            ),
-            rejection(ERROR),
+            response(vec![call], vec![drop_at(1, 0)], Some(vec![model_only])),
+            response(vec![text.clone()], vec![], None),
             response(
                 vec![text.clone()],
                 vec![drop_at(1, 0), drop_at(99, 9)],
                 None,
             ),
+            answer(vec![text.clone()], vec![], None, true),
+            response(vec![text.clone()], vec![drop_at(1, 0)], None),
             response(vec![text], vec![], None),
         ]
         .into_iter(),
     );
     Mock::given(wiremock::matchers::method("POST"))
         .respond_with(move |_: &Request| replies.lock().unwrap().next().unwrap())
-        .expect(7)
+        .expect(9)
         .mount(&server)
         .await;
     let (_tx, rx) = watch::channel(None);
-    for model in ["claude-opus-5-5", OPUS, OPUS, OPUS, OPUS] {
+    let early = executor(&pool, &server, "claude-opus-5-5");
+    let turn = executor(&pool, &server, OPUS);
+    let prior = turn.token_ratio.get();
+    for (index, turn) in [&early, &turn, &turn, &turn, &turn, &turn, &turn]
+        .into_iter()
+        .enumerate()
+    {
         queue(&pool, &agent.id).await;
-        executor(&pool, &server, model)
-            .execute(agent.clone(), rx.clone())
-            .await
-            .unwrap();
+        turn.execute(agent.clone(), rx.clone()).await.unwrap();
+        // The fifth turn is the first whose usage counts all that was sent.
+        assert_eq!(turn.token_ratio.get() == prior, index < 4, "{index}");
     }
+    let warned = log.lines(&agent.id, "No verifiable Anthropic prefix drops");
+    assert_eq!(warned.len(), 1, "{warned:?}");
     for (index, request) in server
         .received_requests()
         .await
@@ -415,20 +507,85 @@ async fn upgrade_keeps_valid_blocks_and_ambiguous_fallback_never_guesses() {
         .skip(1)
     {
         let body = request.body_json::<Value>().unwrap();
-        assert_eq!(body["messages"][1]["content"][0]["signature"], "keep");
-        assert_eq!(
-            body.pointer(CONTROL).unwrap(),
-            if matches!(index, 3 | 5) {
-                "drop_block"
-            } else {
-                "error"
-            }
-        );
+        // Only the last report names the block; until then no 400 comes back.
+        let (mode, first) = match index {
+            3..=7 => ("drop_block", "keep"),
+            8 => ("error", ""),
+            _ => ("error", "keep"),
+        };
+        assert_eq!(body.pointer(CONTROL).unwrap(), mode, "{index}");
+        let sent = &body["messages"][1]["content"][0]["signature"];
+        assert_eq!(sent.as_str().unwrap_or_default(), first, "{index}");
     }
-    assert!(db::thinking_exclusions(&pool, &agent.id)
-        .await
-        .unwrap()
-        .is_empty());
+    let excluded = db::thinking_exclusions(&pool, &agent.id).await.unwrap();
+    assert_eq!(excluded.len(), 1);
+}
+
+/// The request succeeded, so a report changes nothing but the log.
+#[tokio::test]
+async fn reasoning_that_openai_leaves_out_is_logged_once() {
+    let (log, _guard) = Log::capture();
+    let pool = test_support::pool().await;
+    let server = MockServer::start().await;
+    for (reason, is_old, level) in [
+        ("turn_boundary", false, "DEBUG"),
+        ("model_mismatch", false, "INFO"),
+        ("prefix_mismatch", true, "INFO"),
+        ("prefix_mismatch", false, "ERROR"),
+        ("organization_mismatch", false, "ERROR"),
+        ("end_user_mismatch", false, "ERROR"),
+        ("something_new", false, "ERROR"),
+    ] {
+        let agent = test_support::agent(&pool, &format!("{reason} {is_old}")).await;
+        let thought = |id: &str| json!({"type":"reasoning", "id":id, "summary":[], "encrypted_content":"opaque-thought"});
+        if is_old {
+            let thought = genai::chat::ContentPart::from_custom(thought("rs_old"), None);
+            let row = ChatMessage::assistant(vec![thought]);
+            let row = db::append_history_message(&pool, &agent.id, &row, None, Some("self"));
+            row.await.unwrap();
+            let sql = "UPDATE agent_history SET created_at = created_at - 60";
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let output = json!([thought("rs_1"),
+            {"type":"message", "id":"msg_1", "role":"assistant", "status":"completed",
+                "content":[{"type":"output_text", "text":"done", "annotations":[]}]}]);
+        let removed = json!([{"type":"reasoning", "id":if is_old { "rs_old" } else { "rs_1" },
+            "action":"removed", "reason":reason}]);
+        let answer = move |request: &Request| {
+            // Nothing is gone before it was sent.
+            let is_sent = String::from_utf8_lossy(&request.body).contains("opaque-thought");
+            let removed = if is_sent { &removed } else { &json!([]) };
+            let end = json!({"type":"response.completed", "response":{"id":"fixture",
+                "status":"completed", "model":"gpt-5.6", "output":output,
+                "reasoning":{"context":"all_turns"}, "input_transformations":removed}});
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!("event: response.completed\ndata: {end}\n\n"))
+        };
+        server.reset().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(answer)
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (_tx, rx) = watch::channel(None);
+        for _ in 0..3 {
+            let turn = executor(&pool, &server, "gpt-5.6");
+            queue(&pool, &agent.id).await;
+            turn.execute(agent.clone(), rx.clone()).await.unwrap();
+        }
+        let lines = log.lines(&agent.id, "answered without earlier reasoning");
+        let [line] = &lines[..] else {
+            panic!("{reason} {lines:?}");
+        };
+        for part in [level, reason, "removed=1", "all_turns"] {
+            assert!(line.contains(part), "{part} {line}");
+        }
+        let excluded = db::thinking_exclusions(&pool, &agent.id).await.unwrap();
+        assert!(excluded.is_empty());
+    }
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("opaque-thought"), "{log}");
 }
 
 proptest::proptest! {

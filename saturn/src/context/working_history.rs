@@ -198,13 +198,12 @@ fn compact_tools(history: &[ChatMessage]) -> Vec<ChatMessage> {
                         text.len()
                     )));
                 }
-                ContentPart::Binary(binary) => {
-                    parts.push(ContentPart::Text(format!(
-                        "[Historical tool file: {} ({}); body omitted]",
-                        bounded_text(binary.name.as_deref().unwrap_or("unnamed"), ID_TOKENS),
-                        bounded_text(&binary.content_type, ID_TOKENS)
-                    )));
-                }
+                ContentPart::Binary(binary) => parts.push(ContentPart::Text(format!(
+                    "[Historical tool file: {}; body omitted]",
+                    bounded_text(&super::file_of(binary), METADATA_TOKENS)
+                ))),
+                // Protocol state, which only its provider reads.
+                ContentPart::Custom(custom) if custom.typ().is_some() => {}
                 ContentPart::Custom(_) => parts.push(ContentPart::Text(
                     "[Historical tool metadata omitted]".into(),
                 )),
@@ -321,6 +320,19 @@ mod tests {
 
     fn text(message: &ChatMessage) -> String {
         message_to_text(message)
+    }
+
+    #[test]
+    fn protocol_state_beside_a_call_leaves_no_trace() {
+        let state = json!({"type":"reasoning", "encrypted_content":"opaque"});
+        let header = json!({"type":"openai_resp_item", "item":{"type":"function_call"}});
+        let row = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::from_custom(state, None),
+            ContentPart::from_custom(header, None),
+            call_part("call", json!({"path":"a"})),
+        ]));
+        let compacted = compact_tools(&[row, response("call", "{}")]);
+        assert_eq!(text(&compacted[0]), r#"tool#0 write_file {"path":"a"}"#);
     }
 
     /// Rows retained by one compaction, in source order. The production UI

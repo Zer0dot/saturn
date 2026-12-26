@@ -1,4 +1,5 @@
 use crate::db::models::*;
+use crate::prefix::{notice, NoticeKind};
 use sqlx::SqlitePool;
 
 use super::agents::{row_to_agent, AGENT_COLUMNS};
@@ -41,12 +42,14 @@ pub async fn list_idle_workstreams(pool: &SqlitePool) -> Result<Vec<String>, sql
 }
 
 /// Clears the workstream only if every live member is still idle: a
-/// candidate scan can race with a member waking up or joining.
+/// candidate scan can race with a member waking up or joining. Each member's
+/// notice is queued in the same commit.
 pub async fn dissolve_idle_workstream(
     pool: &SqlitePool,
     workstream: &str,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let freed: Vec<(String, String)> = sqlx::query_as(
         "UPDATE agents SET workstream = NULL
          WHERE workstream = ?1 AND status != 'terminated'
            AND NOT EXISTS (
@@ -56,6 +59,16 @@ pub async fn dissolve_idle_workstream(
          RETURNING id, title",
     )
     .bind(workstream)
-    .fetch_all(pool)
-    .await
+    .fetch_all(&mut *tx)
+    .await?;
+    let name = notice::quoted_name(workstream);
+    let body = format!(
+        "Your workstream \"{name}\" was dissolved because all its members were idle. \
+         You receive all your messages again."
+    );
+    for (id, _) in &freed {
+        notice::queue_on(&mut tx, id, NoticeKind::Workstream, &body).await?;
+    }
+    tx.commit().await?;
+    Ok(freed)
 }

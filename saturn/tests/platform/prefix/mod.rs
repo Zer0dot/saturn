@@ -14,10 +14,13 @@ mod forks;
 #[path = "../../common/prefix.rs"]
 mod kit;
 mod notices;
+mod openai;
 mod random;
+mod refused;
 mod replay;
 mod system;
 mod tools;
+mod upgrade;
 
 use kit::{Drift, Part, Talk, Wire};
 use saturn::db::{self, AttachedBy, Skill};
@@ -25,46 +28,8 @@ use sqlx::SqlitePool;
 
 /// Violations the runtime still has. A suffix marks the half of one that a
 /// separate change fixes; `-notice` is the message the agent has to get.
-const KNOWN_VIOLATIONS: &[(&str, &str)] = &[
-    ("V1", "parallel tool results are regrouped on reload"),
-    ("V2", "rows of other tasks land between sent messages"),
-    ("V3", "system rows are lifted into the system prompt"),
-    ("V4", "live shells are listed in the prompt"),
-    ("V4-notice", "shells lost at a restart are not reported"),
-    ("V5", "a fork's guidance is lifted into the prompt"),
-    ("V6", "a fork renders its own state, not its parent's"),
-    ("V7", "media turns into a file reference"),
-    ("V8", "integration changes edit the tool list"),
-    ("V9", "MCP connection state edits the tool list"),
-    ("V10", "OpenAI joins text blocks without a marker"),
-    ("V11", "adjacent user messages are merged"),
-    ("V12", "the GitHub section follows live access"),
-    ("V13", "the workstream line in the prompt"),
-    ("V13-notice", "a dissolved workstream is not reported"),
-    ("V14", "skills reach the prompt a turn after compaction"),
-    ("V14-tools", "tools reach the list a turn after compaction"),
-    ("V15", "the skills section is rebuilt at restart"),
-    ("V16", "the prompt follows launcher configuration"),
-    ("V16-tools", "builtin tools follow launcher configuration"),
-    ("V17", "oversized parts are cut after they were sent"),
-    ("V18", "the continue message is sent but not stored"),
-    ("V19", "title and role are live in the prompt"),
-    ("V19-notice", "a new role or restored name is not reported"),
-    ("V20", "the prompt follows the approval mode"),
-    ("V21", "tool definitions change in place"),
-    ("V22", "a failed read drops integration tools"),
-    ("V23", "archive names are random per process"),
-    ("V24", "an overflow cut is redone every turn"),
-    ("V25", "a parent's compaction rewrites a live fork"),
-    ("V25-revert", "a parent's revert cuts a live fork"),
-    ("V26", "copies and promotions render a new prompt"),
-    ("V26-ask", "every ask follow-up lifts one more seed"),
-    ("V27", "thinking bound to another prefix is dropped"),
-    ("V28", "tool call ids are rewritten on reload"),
-    ("V28-gemini", "Gemini call ids repeat within a response"),
-    ("V29", "old rows are converted again on every load"),
-    ("V30", "a fallback block is not sent back"),
-];
+const KNOWN_VIOLATIONS: &[(&str, &str)] =
+    &[("V11-strict", "wires that may refuse user runs merge them")];
 
 /// What a violation the runtime still has is about.
 fn known(id: &str) -> Option<&'static str> {
@@ -85,10 +50,6 @@ const ALL_WIRES: [Wire; 6] = [
 
 /// Adapters that lift `System` rows out of the conversation.
 const LIFTING: &[Wire] = &[Wire::Anthropic, Wire::Gemini];
-/// Adapters that keep them where they are.
-const INLINE: &[Wire] = &[Wire::Responses, Wire::Chat, Wire::DeepSeek, Wire::Moonshot];
-/// Models that take OpenAI cache breakpoints.
-const OPENAI: &[Wire] = &[Wire::Responses, Wire::Chat];
 
 /// A drift one violation causes: where it shows, and text its change contains.
 #[derive(Clone, Copy)]
@@ -111,9 +72,6 @@ const fn cause(id: &'static str, part: Part, shows: &'static str) -> Cause {
         maskable: false,
     }
 }
-
-/// A marked multi-part user turn that later goes out as one joined string.
-const JOINED: Cause = cause("V10", Part::Joined, "").on(OPENAI).maskable();
 
 impl Cause {
     const fn on(self, on: &'static [Wire]) -> Self {
@@ -141,7 +99,7 @@ impl Cause {
 
 /// Explains every drift since the last verdict by a cause that is a known
 /// violation, and requires each known cause to show. Lost thinking and a 400
-/// need no cause of their own after a known drift; without one they are `V27`.
+/// need no cause of their own after a known drift; without one they fail.
 /// Judge an agent before a fork or copy continues it.
 #[track_caller]
 fn verdict(talk: &mut Talk, causes: &[Cause]) {
@@ -158,6 +116,7 @@ fn verdict(talk: &mut Talk, causes: &[Cause]) {
         }
         talk.broken = true;
     }
+    assert_eq!(talk.alarms(), 0, "the runtime raised a false alarm");
     let rejected = talk.seen.iter().position(|request| request.rejected);
     assert!(
         talk.broken || rejected.is_none(),
@@ -183,10 +142,6 @@ fn verdict(talk: &mut Talk, causes: &[Cause]) {
 /// `times` messages of their own; while a `-notice` id is listed, it must not.
 #[track_caller]
 fn told(talk: &Talk, ids: &[&str], text: &str, times: usize) {
-    // V3 lifts a notice out of the messages, V11 merges it into another.
-    if known("V3").or(known("V11")).is_some() {
-        return;
-    }
     let count = talk.canon().notices(text);
     match ids.iter().find(|id| known(id).is_some()) {
         None => assert_eq!(count, times, "told {text:?}"),

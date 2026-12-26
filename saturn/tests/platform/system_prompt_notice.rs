@@ -8,6 +8,7 @@
 use crate::common::{
     create_test_agent, exec, say, test_app_authed, test_app_with_events, Api, Tap,
 };
+use crate::support::set_executing;
 use genai::chat::ChatRole;
 use saturn::db::{self, HistoryOrder, MessageType};
 use serde_json::{json, Value};
@@ -230,7 +231,6 @@ async fn per_agent_put_without_a_prompt_change_notifies_nobody() {
             json!({ "system_prompt": "Speak in haiku." }),
             "unchanged prompt",
         ),
-        (&prompted, json!({ "role": "poet" }), "role-only PUT"),
         (
             &unset,
             json!({ "system_prompt": "" }),
@@ -245,6 +245,51 @@ async fn per_agent_put_without_a_prompt_change_notifies_nobody() {
         put_agent(&api, &agent.id, body).await;
         assert_eq!(notices(&pool, &agent.id, "").await, 0, "{why}");
     }
+}
+
+#[tokio::test]
+async fn a_new_role_is_told_once_and_is_no_prompt_change() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let api = Api::new(&app, &cookie);
+    let a = create_test_agent(&pool, "alpha", None).await;
+    let long = "sing ".repeat(2_000);
+    for (role, told, total) in [
+        ("", "role", 0),
+        ("poet", "changed to: poet", 1),
+        ("poet", "changed to: poet", 1),
+        ("", "role has been removed", 2),
+        // The escapes of the notice, themselves in JSON.
+        ("Poet.\nRhyme.\u{200b}", r"to: Poet.\\nRhyme.\\u200b", 3),
+        (&long, "sing … (2000 more characters)", 4),
+    ] {
+        put_agent(&api, &a.id, json!({ "role": role })).await;
+        assert_eq!(notices(&pool, &a.id, "").await, total, "{role:?}");
+        assert_eq!(notices(&pool, &a.id, told).await, total.min(1), "{role:?}");
+    }
+    assert_eq!(notices(&pool, &a.id, SYSPROMPT).await, 0);
+    assert_not_dispatch_ready(&pool, &a.id).await;
+}
+
+/// During a turn only its owner may append: edits wait, and dedup there too.
+#[tokio::test]
+async fn notices_wait_for_the_running_turn_and_dedup_in_the_queue() {
+    let (app, pool, events) = test_app_with_events().await;
+    let api = Api::login(&app, "editor").await;
+    let a = create_test_agent(&pool, "alpha", None).await;
+    set_executing(&pool, &a.id).await;
+    let mut tap = Tap::new(&events, &[&a.id]);
+
+    set_global(&api, "First rule.").await;
+    set_global(&api, "Second rule.").await;
+    put_agent(&api, &a.id, json!({ "title": "beta" })).await;
+    set_global(&api, "Third rule.").await;
+    assert_eq!(notices(&pool, &a.id, "").await, 0);
+    assert!(tap.drain_history().is_empty());
+
+    let stored = db::append_queued_notices(&pool, &a.id).await.unwrap();
+    let texts = stored.iter().map(|(row, _)| row.content.first_text());
+    let told = texts.map(|text| text.unwrap().contains(SYSPROMPT));
+    assert_eq!(told.collect::<Vec<_>>(), [true, false, true]);
 }
 
 /// A change dedups only against an immediately preceding sysprompt notice: a

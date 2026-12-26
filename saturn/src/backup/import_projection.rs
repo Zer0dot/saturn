@@ -1,7 +1,7 @@
 //! Import-as-new uses archive rows as data, never as a runnable database.
 
 use super::BackupError;
-use crate::history_projection::HistoryOrigin;
+use crate::history_projection::{HistoryOrigin, SHOWN};
 use futures::TryStreamExt;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -994,7 +994,8 @@ fn transcript(raw: &Value) -> Result<String, BackupError> {
         Some(role) if role.eq_ignore_ascii_case("tool") => "Tool",
         _ => return Err(BackupError::IntegrityFailed),
     };
-    let content = raw.get("content").ok_or(BackupError::IntegrityFailed)?;
+    let content = raw.get(SHOWN).or_else(|| raw.get("content"));
+    let content = content.ok_or(BackupError::IntegrityFailed)?;
     let parts: &[Value] = match content {
         Value::Array(parts) if parts.len() <= MAX_HISTORY_PARTS => parts,
         Value::Array(_) => return Err(BackupError::IntegrityFailed),

@@ -2,7 +2,9 @@
 
 use super::super::resolve_attachment;
 use super::*;
+use crate::prefix::media::Blobs;
 use base64::Engine as _;
+pub(super) use genai::chat::MessageContent;
 use std::path::{Path, PathBuf};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -50,13 +52,43 @@ pub(super) fn attach(path: &Path) -> Vec<ContentPart> {
     resolve_attachment(&path.to_string_lossy()).unwrap()
 }
 
-/// The outgoing copy of a user turn that attaches `path`.
+/// The row of a message that holds `parts`.
+pub(super) fn row<'m>(
+    parts: Vec<ContentPart>,
+    model: impl Into<MediaTarget<'m>>,
+    uploads: &str,
+    sources: &[String],
+) -> ChatMessage {
+    let parts = row_of_media(parts, model, uploads, sources);
+    ChatMessage::user(MessageContent::from_parts(parts))
+}
+
+/// What a request carries for a `row` that holds its own bytes.
+pub(super) fn sent(row: &ChatMessage) -> ChatMessage {
+    let mut sent = row.clone();
+    Blobs::default().attach(&mut sent);
+    sent
+}
+
+/// What a request to `model` carries for `parts`.
+pub(super) fn prepared<'m>(
+    parts: Vec<ContentPart>,
+    model: impl Into<MediaTarget<'m>>,
+    uploads: &str,
+    sources: &[String],
+) -> Vec<ContentPart> {
+    sent(&row(parts, model, uploads, sources))
+        .content
+        .into_parts()
+}
+
+/// The request message of a user turn that attaches `path`.
 pub(super) fn outgoing<'m>(
     path: &Path,
     model: impl Into<MediaTarget<'m>>,
     uploads: &Path,
 ) -> ChatMessage {
-    split_binary_message(attach(path), model, uploads.to_str().unwrap(), &[], &[]).1
+    sent(&row(attach(path), model, uploads.to_str().unwrap(), &[]))
 }
 
 /// A legacy history row embedding `bytes` as `name`, normalized for `model`:

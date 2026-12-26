@@ -6,7 +6,7 @@ mod common;
 use common::{exec, scalar};
 use saturn::{
     config::{BashConfig, DatabaseConfig},
-    db::user_store,
+    db::{append_queued_notices, user_store},
     tool_catalog::*,
     tools::{protected::ProtectedPaths, sandbox::SandboxPolicy},
 };
@@ -243,6 +243,12 @@ async fn publishing_rejects_links_special_files_protected_descendants_and_oversi
     bad["input_schema"]["$ref"] = json!("https://invalid.example/schema");
     fs::write(dir.join("tool.json"), bad.to_string()).unwrap();
     assert!(publish(&pool, root, "alpha", None).await.is_err());
+    // Neither may pass for one of the agent's own tools.
+    for name in ["tool:alpha", "mcp:alpha"] {
+        fs::write(dir.join("tool.json"), manifest(name).to_string()).unwrap();
+        let refused = publish(&pool, root, "alpha", None).await.unwrap_err();
+        assert!(refused.contains("name must match"), "{refused}");
+    }
     fs::write(dir.join("tool.json"), declared.to_string()).unwrap();
     let tool = publish(&pool, root, "alpha", None).await.unwrap();
     assert!(validate_value(&tool.input_schema, &json!({"count":2})).is_ok());
@@ -281,10 +287,9 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
     };
     assert!(recommend(&db, OWNER, "alpha", "review").await.is_err());
     assert!(recommend(&db, scout, "absent", "review").await.is_err());
-    let suggestion = recommend(&db, scout, "alpha", "compare these photos")
+    recommend(&db, scout, "alpha", "compare these photos")
         .await
         .unwrap();
-    assert_eq!(suggestion.target, "owner");
     assert!(pins(&db, "a", "owner").await.unwrap().is_empty());
     assert!(change_pin(&db, "a", scout, PinAction::Attach("alpha"))
         .await
@@ -318,8 +323,9 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
     )
     .await
     .unwrap());
-    let drained = drain_notices(&db, "a", 32).await.unwrap();
-    assert_eq!(drained.len(), 2);
+    drain_notices(&db, "a", 32).await.unwrap();
+    let stored = append_queued_notices(&db, "owner").await.unwrap();
+    assert_eq!(stored.len(), 3);
     let entries: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT rowid,message_json,origin FROM agent_history WHERE agent_id='owner' ORDER BY rowid",
     )
@@ -327,11 +333,11 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
     .await
     .unwrap();
     assert_eq!(entries.len(), 3);
-    for (notice, (seq, json, origin)) in std::iter::once(suggestion).chain(drained).zip(entries) {
-        assert_eq!(seq, notice.row.seq);
+    for ((message, row), (seq, json, origin)) in stored.into_iter().zip(entries) {
+        assert_eq!(seq, row.seq);
         assert_eq!(
             serde_json::from_str::<Value>(&json).unwrap(),
-            serde_json::to_value(notice.message).unwrap()
+            serde_json::to_value(message).unwrap()
         );
         assert_eq!(origin, "runtime");
     }
@@ -352,6 +358,72 @@ async fn scout_curation_commits_receipts_with_pins_and_ends_at_callback_settleme
     );
     assert!(browse(&db, "late", 1).await.unwrap().is_empty());
     assert_eq!(pins(&db, "a", "owner").await.unwrap()[0].name, "forked");
+}
+
+/// A running turn stores its own notices, so both the pin intent and the
+/// receipt end up in its queue, in order.
+#[tokio::test]
+async fn curation_during_a_turn_leaves_its_notices_to_that_turn() {
+    let root = tempdir().unwrap();
+    let root = root.path();
+    let db = pool(root, "a", true).await;
+    write_package(root, "alpha");
+    publish(&db, root, "alpha", None).await.unwrap();
+    sqlx::raw_sql("INSERT INTO agents(id,title,ephemeral_parent_id,created_at,last_activity) VALUES('review','Review','owner',0,0);
+      INSERT INTO callbacks(id,sender_kind,to_agent,created_at,purpose) VALUES('run','system','review',0,'tool_scout');
+      UPDATE agents SET spawn_callback_id='run' WHERE id='review';
+      UPDATE agents SET status='executing' WHERE id='owner';").execute(&db).await.unwrap();
+    let scout = Actor::Scout {
+        id: "review",
+        parent: "owner",
+    };
+    let attached = change_pin(&db, "a", scout, PinAction::Attach("alpha")).await;
+    assert!(attached.unwrap());
+    drain_notices(&db, "a", 32).await.unwrap();
+    recommend(&db, scout, "alpha", "fits").await.unwrap();
+    for (table, rows) in [("tool_pin_notices", 0), ("agent_history", 0)] {
+        let count = format!("SELECT COUNT(*) FROM {table}");
+        assert_eq!(scalar::<i64>(&db, &count, &[]).await, rows, "{table}");
+    }
+
+    let stored = append_queued_notices(&db, "owner").await.unwrap();
+    let texts: Vec<_> = stored
+        .iter()
+        .filter_map(|(message, _)| message.content.first_text())
+        .collect();
+    let expected = [
+        "[Tool scout] Pinned `alpha`",
+        "[Tool scout] Suggested `alpha` — fits",
+    ];
+    assert_eq!(texts, expected);
+    drain_notices(&db, "a", 32).await.unwrap();
+    let again = append_queued_notices(&db, "owner").await.unwrap();
+    assert!(again.is_empty());
+}
+
+/// Between its two commits a drain holds no lock, so the row it queued can be
+/// stored before the intent is gone. The next drain must not queue it again.
+#[tokio::test]
+async fn a_pin_notice_taken_before_its_ack_is_told_once() {
+    let root = tempdir().unwrap();
+    let root = root.path();
+    let db = pool(root, "a", true).await;
+    write_package(root, "alpha");
+    publish(&db, root, "alpha", None).await.unwrap();
+    let pinned = change_pin(&db, "a", OWNER, PinAction::Attach("alpha")).await;
+    assert!(pinned.unwrap());
+    // A drain that got as far as its queue commit.
+    exec(&db, "CREATE TRIGGER us.stop_ack BEFORE DELETE ON tool_pin_notices BEGIN SELECT RAISE(ABORT,'fixture'); END", &[]).await;
+    assert!(drain_notices(&db, "a", 32).await.is_err());
+    exec(&db, "DROP TRIGGER us.stop_ack", &[]).await;
+
+    let taken = append_queued_notices(&db, "owner").await.unwrap();
+    assert_eq!(taken.len(), 1);
+    drain_notices(&db, "a", 32).await.unwrap();
+    let again = append_queued_notices(&db, "owner").await.unwrap();
+    assert!(again.is_empty());
+    let history = "SELECT COUNT(*) FROM agent_history";
+    assert_eq!(scalar::<i64>(&db, history, &[]).await, 1);
 }
 
 #[tokio::test]
@@ -398,28 +470,29 @@ async fn scoped_pin_intents_survive_restart_and_replay_without_duplicate_history
     assert!(change_pin(&a, "a", OWNER, PinAction::Attach("alpha"))
         .await
         .unwrap());
-    // Restart after the shared intent committed, before attempting local history.
+    // Restart after the shared intent committed, before the local queue has it.
     a.close().await;
     let a = pool(root, "a", true).await;
-    assert!(drain_notices(&b, "b", 32).await.unwrap().is_empty());
+    let queued = "SELECT COUNT(*) FROM pending_notices WHERE agent_id='owner'";
+    drain_notices(&b, "b", 32).await.unwrap();
+    assert_eq!(scalar::<i64>(&b, queued, &[]).await, 0);
     exec(&a, "CREATE TRIGGER us.stop_ack BEFORE DELETE ON tool_pin_notices BEGIN SELECT RAISE(ABORT,'fixture'); END", &[]).await;
     assert!(drain_notices(&a, "a", 32).await.is_err());
-    let before: i64 = scalar(
-        &a,
-        "SELECT h.rowid FROM agent_history h
-        JOIN tool_pin_notices n ON n.id=h.id WHERE n.canvas='a' AND h.agent_id='owner'",
-        &[],
-    )
-    .await;
-    // The local history is durable before the ACK. Recovery emits its exact seq.
+    // The local queue has it before the ACK. Recovery neither loses nor repeats it.
+    let history = "SELECT COUNT(*) FROM agent_history";
+    assert_eq!(scalar::<i64>(&a, queued, &[]).await, 1);
+    assert_eq!(scalar::<i64>(&a, history, &[]).await, 0);
     a.close().await;
     let a = pool(root, "a", true).await;
     exec(&a, "DROP TRIGGER us.stop_ack", &[]).await;
-    let recovered = drain_notices(&a, "a", 32).await.unwrap();
+    drain_notices(&a, "a", 32).await.unwrap();
+    let recovered = append_queued_notices(&a, "owner").await.unwrap();
     assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].row.seq, before);
-    assert!(drain_notices(&a, "a", 32).await.unwrap().is_empty());
-    let history = "SELECT COUNT(*) FROM agent_history";
+    let stored = "SELECT rowid FROM agent_history WHERE agent_id='owner'";
+    let (_, row) = &recovered[0];
+    assert_eq!(row.seq, scalar::<i64>(&a, stored, &[]).await);
+    drain_notices(&a, "a", 32).await.unwrap();
     assert_eq!(scalar::<i64>(&a, history, &[]).await, 1);
+    assert_eq!(scalar::<i64>(&a, queued, &[]).await, 0);
     assert_eq!(pins(&a, "a", "owner").await.unwrap().len(), 1);
 }

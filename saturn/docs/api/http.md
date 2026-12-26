@@ -226,11 +226,12 @@ Body:
 | PUT `*_scout_reasoning_effort` | Effort enum; `null` uses the chat's explicit effort, else the model or tier default |
 | PUT `approval_scout_*` | Does not change the tool-approval judge |
 | PUT `avatar_*` | Opaque; only a malformed transform is rejected |
-| PUT `system_prompt` | A change appends a passive `system` history notice (`agent.history_updated`, no `message.sent`, no dispatch) |
+| PUT `title`, `role`, `system_prompt` | A change appends a passive `system` history notice (`agent.history_updated`, no `message.sent`, no dispatch) |
+| Notices during a turn | Any [runtime notice](models.md#runtime-notices) (these, skills, pins, scout receipts) waits for the end of the current tool round, else of the turn; its row and event come then |
 | Terminate | Fails pending obligations (`callback.failed{responder_terminated}`), cancels its `ask_user` callbacks, fails its outbound asks (`asker_terminated`); forks cascade |
 | Restore | Persistent agents only; counts against the persistent cap |
 | Restore: state | Keeps id and history; `idle_timeout_secs = 0`; fresh empty workspace; queued inbox drained; old obligations stay failed |
-| Restore: taken title | Becomes `"<title> (N)"` (first free N, carried by `agent.restored.title`) |
+| Restore: taken title | Becomes `"<title> (N)"` (first free N, carried by `agent.restored.title`); a history notice tells the agent |
 | Stop: turn | Interrupted (`[Turn stopped by operator...]` history row); status returns to idle via executor cleanup |
 | Stop: inbound obligations | Fail (`responder_stopped`): agent askers get an inbox notice + interrupt, user askers `user.callback_failed` |
 | Stop: kept | Workspace and unrelated asks |
@@ -239,10 +240,11 @@ Body:
 | Retry | Only `errored` persistent agents; the failed message stays queued and reruns |
 | Retry after a compaction halt | Drops oldest history until it fits and adds `[TRUNCATED HISTORY - N oldest messages dropped…]` |
 | Duplicate: source | A live persistent agent; becomes the copy's `parent_id` |
-| Duplicate: copied | Config, avatar, settled history (`message_id` nulled; a trailing unanswered prompt trimmed), HTTP/MCP integrations, skill loadout |
+| Duplicate: copied | Config, avatar, stored system prompt (a `system` row states the new name; the prompt itself changes at the next compaction), settled history (`message_id` nulled; a trailing unanswered prompt trimmed), HTTP/MCP integrations, skill loadout |
 | Duplicate: not copied | Inbox, callbacks, errors, schedule/webhook/watcher attachments, files |
 | Duplicate: request | `up_to_seq` is an inclusive cutoff. `title` defaults to `"<title> (copy)"`, then `(copy N)` |
 | Revert, rewind: order | Stop; up to 3 settle → clear-inbox → recheck loops of ≤10 s (`revert_timeout`); delete own rows `seq ≥ anchor` in one transaction; clear any error |
+| Revert, rewind: live forks | Keep the deleted rows as their own copies |
 | Revert, rewind: later failure | Inbox clearing is not rolled back |
 | Rewind | `message_id` is the inbox message UUID on the caller's own ordinary human history row; anything else → `404 editable_message_not_found` before any side effect. No message is resent |
 
@@ -264,7 +266,7 @@ Body:
 | `exchange_id` | The first callback id; follow-ups and continue accept any fork id of the exchange |
 | `request_id` | Required, 1–128 bytes; same key + body replays the accepted ids with no new events; a different body or sender → `request_conflict` |
 | Continue | Promotes the whole exchange into one persistent agent; idempotent, survives restart |
-| Continue: result | Same `parent_id` level as the target; inherits config, avatar, tool and skill attachments (not schedules/webhooks/watchers); empty workspace |
+| Continue: result | Same `parent_id` level as the target; inherits config, avatar, tool and skill attachments (not schedules/webhooks/watchers); keeps the fork's system prompt until its next compaction; empty workspace |
 | Continue: `title` | Defaults to `"<title> (continued)"`, then `(continued N)` |
 
 ## Messages
@@ -365,7 +367,8 @@ Body:
 |---|---|
 | Paging | `?order=desc&limit=50`, then `before_seq=<last seq>` with `offset=0`. Never compute cursors: `seq` has gaps |
 | Refetch | After `agent.compaction_completed` or `agent.history_reverted` (fresh `seq`s) |
-| Binary parts | Read back as `[File: name (mime)]`; fetch via `GET /files/{name}`. Eligible legacy Base64 parts become uploads on read (`self` → `self:delivered`) |
+| Refetch: live forks | When its target compacts or reverts, or its own `system_prompt` changes, a fork gets copies of the rows it inherited: its history then starts with them, and all its rows have fresh `seq`s. No event tells it; the next sync answers `replace` |
+| Binary parts | Read back as `[File: name (mime)]`; fetch via `GET /files/{name}`. Eligible legacy Base64 parts become uploads (`self` → `self:delivered`) on read, or for good once their agent runs |
 | Sync request | `limit` 10–50 (default 50); ≤32 receipt ids of 1–128 bytes; sequences and cursors are decimal i64 strings |
 | Sync receipts | The viewer's own sends to this agent: `recorded`, `processed`, `pending`, else `unknown` |
 | Sync errors | Never advance a checkpoint after one |
@@ -480,10 +483,10 @@ Body:
 | Validation: directory | ≤ `max_skill_size_bytes` (default 1 MiB) |
 | Delete | Moves the directory to `_archived/{name}-{date}-{uuid}/` before dropping the index row |
 | Fork | Copies files, rewrites the frontmatter `name`, sets `forked_from`; operator-owned, unattached |
-| Loadout | Only attached skills render in the agent's prompt (from its next compaction); invocation is never gated |
+| Loadout | Only attached skills render in the agent's prompt (from its next compaction or instruction edit); invocation is never gated |
 | Attach, detach | Append a system history row and emit `skill.attached`/`skill.detached`; only DELETE removes `attached_by: "user"` rows |
 | `use_skill` | User invocation on host `{id}`; honours `user_invocable`, ignores `disable_model_invocation` |
-| `use_skill`: `mode` | `contextual` (inherits host history) or `isolated`; `inline` → `invalid_mode` |
+| `use_skill`: `mode` | `contextual` (inherits host history and system prompt) or `isolated`; `inline` → `invalid_mode` |
 | `use_skill`: `inputs` | Fill `$k` and `$ARGUMENTS`; required when the skill takes arguments (`missing_inputs`); no matching key for a named-slot body → `unmatched_inputs` |
 | `use_skill`: events | `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`; answer → `user.callback_fulfilled` |
 
@@ -497,7 +500,7 @@ Body:
 | `GET /agents/{id}/integrations` | — | 200 `IntegrationSummary[]` | 404 | |
 | `POST /agents/{id}/integrations` | `kind: "http"` body (below) | 201 `Integration` | 400 `invalid_url` · `invalid_header` · `invalid_tool_name` · `invalid_response_limit` · `invalid_config`; 404; 422 `use_agent_tool`; 501 `credential_persistence_not_wired` | `integration.created` |
 | `GET /agents/{id}/integrations/{int_id}` | — | 200 `Integration` | 404 `not_found` | |
-| `PUT /agents/{id}/integrations/{int_id}` | `{name?, config_patch?}` | 200 `Integration` | 400 as POST · `kind_mismatch` · `catalog_tool`; 403 `private_artifact_owner_required`; 404 `not_found` · `integration_unavailable`; 409 `integration_changed_retry` · `integration_update_failed`; 422 `kind_not_yet_implemented` | `integration.updated{fields_changed}` |
+| `PUT /agents/{id}/integrations/{int_id}` | `{name?, config_patch?}` | 200 `Integration` | 400 as POST · `kind_mismatch` · `catalog_tool` · `invalid_name` (MCP: 1–32 of `A-Za-z0-9_-`, unique for the agent); 403 `private_artifact_owner_required`; 404 `not_found` · `integration_unavailable`; 409 `integration_changed_retry` · `integration_update_failed`; 422 `kind_not_yet_implemented` | `integration.updated{fields_changed}` |
 | `DELETE /agents/{id}/integrations/{int_id}` | — | 204 | 404 `not_found` | `integration.deleted` |
 | `POST /agents/{id}/integrations/{int_id}/attach` | — | 200 `{status:"connected"/"already_connected", integration_id, kind, message, tool_name?}` | 400 `cannot_attach` · `agent_terminated` · `agent_is_ephemeral_fork`; 403 `private_artifact_owner`; 404 `agent_not_found` · `not_found` | `integration.updated{fields_changed:["attachments"]}`; idempotent |
 | `DELETE /agents/{id}/integrations/{int_id}/attachment` | — | 200 `{status:"detached"/"deleted", integration_id}` | 400 `agent_terminated` · `agent_is_ephemeral_fork`; 404 `agent_not_found` · `not_found` · `not_attached` | `integration.detached` or `.deleted` (last attachment) |
@@ -656,7 +659,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `mode` | `auto` when `[selfhost] native = true`, else `off`. `off` in native mode → `409 native_requires_approval` unless `selfhost.allow_unapproved_native` |
 | `rules.allow` | Command prefixes (default `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `grep`, `echo`) |
 | `rules.allow`: rule shorter than the command | Matches only if the extra words are non-option paths inside the allowed dirs, run from inside them, with no chaining, pipes, redirection, expansion, globs or quoting |
-| `rules.allow_tools` | Exact MCP tool names that skip judgment (default empty); HTTP-integration calls, `use_tool`, `save_tool` are always judged |
+| `rules.allow_tools` | Exact MCP tool names that skip judgment (default empty); HTTP-integration calls, `save_tool` and packages run by `use_tool` are always judged. A `use_tool` call of `tool:<name>` counts as a call of `<name>` |
 | `rules.deny` | Case-insensitive regexes over the command (or `tool args-json`); a match always blocks |
 | `second_layer` | `{enabled: true, model: "cheap"}`; `cheap` follows the cheap tier, else a registered model id (`invalid_second_layer` otherwise) |
 | `jev_allow_below` | `0.2`; with the second layer on, Jev `p` below it allows, everything else goes to the LLM |
@@ -740,7 +743,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | Discovery: refresh | Success replaces that provider's slice; failure keeps the last set (persisted). A background failure with nothing listed yet is retried once, after 30 s |
 | Discovery: owned names | Operator-entry and DB custom-provider names are not advertised as native |
 | Checklist | `listed` = in the latest result; `new` = first listed by the latest changing run; `retired` = listed earlier, not now; hidden ids are per canvas and survive catalog churn |
-| Modality override | Per canvas, keyed by `genai_name`; beats provider reports and the built-in table; `true` for a modality the wire cannot carry → `unsupported_modality`; an all-automatic body deletes it |
+| Modality override | Per canvas, keyed by `genai_name`; beats provider reports and the built-in table; `true` for a modality the wire cannot carry → `unsupported_modality`; an all-automatic body deletes it. Attachments already sent keep their form |
 
 ### Tiers
 
@@ -901,4 +904,4 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `processes` tool (`list`, `stop`, `keep`, `unkeep`) | Sees only the caller's processes; never touches terminal, GUI or shared-server (tmux, screen, …) ones |
 | Termination | SIGTERMs an agent's processes, SIGKILL after 3 s |
 | Process sweep | Every 30 s: reaps terminated agents' processes, and unkept ones of idle/errored agents after `[tools.bash] idle_process_reap_secs` (default 1800; 0 disables) unless work is pending |
-| Background-process notice | A changed set of live background processes adds a `[runtime]` history row: user role, `from: "system"`, `origin: "runtime"`, no message id, never in the inbox |
+| Background-process notice | A changed set of live background processes or running shell handles adds a history row when the next turn starts, an interrupted one resumes or a compaction within a turn dropped the last one; it also names, once, handles lost in a restart. The row: `system` role, `from: "system"`, `origin: "runtime"`, no message id, never in the inbox |

@@ -196,7 +196,6 @@ pub fn test_executor(state: &AppState, model: &str, endpoint: &str) -> ExecutorC
         model_context: Default::default(),
         discovered_models: Default::default(),
         scout_tracker: saturn::skills::scout::new_tracker(),
-        skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
         sync_parked: saturn::skills::sync_wait::new_parked(),
         watcher_runtime: state.watcher.clone(),
         github_config: state.config.github.clone(),

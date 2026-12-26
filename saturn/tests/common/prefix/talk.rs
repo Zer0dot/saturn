@@ -1,9 +1,10 @@
 //! Conversations on one canvas, run turn by turn against the mock provider.
 
 use super::provider::{answer, Desk, Reply};
-use super::{drifts, is_thinking, Canon, Drift, Seen, Wire};
+use super::{drifts, is_thinking, omit_reasoning_items, Canon, Drift, Seen, Wire};
 use crate::common::{
-    agent_row, create_test_message, test_app_with_config_and_state, test_config, test_executor, Api,
+    agent_row, create_test_message, scalar, test_app_with_config_and_state, test_config,
+    test_executor, wait_until, Api, Tap, WAIT_DEADLINE,
 };
 use axum::http::StatusCode;
 use genai::adapter::AdapterKind;
@@ -16,6 +17,7 @@ use saturn::executor::{ExecutorContext, ExecutorError};
 use saturn::provider_keys::ProviderName;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,7 +48,6 @@ fn client(uri: &str) -> genai::Client {
 
 /// Caches the dispatcher keeps for as long as its process lives.
 struct Process {
-    skills: saturn::skills::prompt_cache::SkillsPromptCache,
     scouts: saturn::skills::scout::ScoutTracker,
     workspace: saturn::config::WorkspaceConfig,
 }
@@ -54,7 +55,6 @@ struct Process {
 impl Process {
     fn new(config: &Config) -> Self {
         Self {
-            skills: saturn::skills::prompt_cache::new_cache(),
             scouts: saturn::skills::scout::new_tracker(),
             workspace: saturn::config::WorkspaceConfig {
                 shells: Default::default(),
@@ -89,6 +89,7 @@ impl World {
     }
 
     pub async fn with(wire: Wire, configure: impl FnOnce(&mut Config)) -> Arc<Self> {
+        super::alarms::listen();
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config();
         for (field, name) in [
@@ -118,7 +119,11 @@ impl World {
             script: VecDeque::new(),
             seen: Vec::new(),
             new_prompt: false,
+            moved: false,
+            demands_reasoning: false,
             compacting: false,
+            summaries: Vec::new(),
+            judging: None,
             calls: 0,
         }));
         let provider = axum::Router::new()
@@ -192,7 +197,7 @@ impl World {
 
     /// The assistant message that answers the newest hand-built request.
     pub fn reply(&self) -> Option<Value> {
-        self.desk.lock().unwrap().seen.last()?.reply.clone()
+        self.desk.lock().unwrap().seen.last()?.reply.last().cloned()
     }
 
     /// Takes the requests recorded outside any turn.
@@ -206,10 +211,37 @@ impl World {
         self.desk.lock().unwrap().new_prompt = true;
     }
 
+    /// Serves the model from `endpoint`, or its own again. The next request may
+    /// lose or regain private reasoning, but must keep all else.
+    pub fn move_to(&self, endpoint: Option<String>) {
+        let mut desk = self.desk.lock().unwrap();
+        desk.moved = true;
+        let mut overrides = self.state.models_overrides.write().unwrap();
+        let entry = overrides.entry(desk.wire.model().into()).or_default();
+        entry.endpoint = endpoint;
+    }
+
+    /// From now on DeepSeek and Moonshot refuse a tool call without reasoning.
+    pub fn demand_reasoning(&self) {
+        let mut desk = self.desk.lock().unwrap();
+        desk.demands_reasoning = matches!(desk.wire, Wire::DeepSeek | Wire::Moonshot);
+    }
+
     /// The next turn has to compact, once; a compaction not announced this way
     /// is a drift.
     pub fn expect_compaction(&self) {
         self.desk.lock().unwrap().compacting = true;
+    }
+
+    /// The next approval judge allows its call once `work` is done.
+    pub fn allow_after(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.desk.lock().unwrap().judging = Some(Box::pin(work));
+    }
+
+    /// The newest request for a compaction summary.
+    pub fn summarized(&self) -> String {
+        let summaries = &self.desk.lock().unwrap().summaries;
+        summaries.last().expect("no summary yet").clone()
     }
 
     /// The context the dispatcher would build for `agent`'s next turn.
@@ -220,7 +252,6 @@ impl World {
             client: client(&self.uri),
             reasoning_effort: Arc::new("high".into()),
             workspace_config: process.workspace.clone(),
-            skills_prompt_cache: process.skills.clone(),
             scout_tracker: process.scouts.clone(),
             token_ratio: TokenRatio::for_agent(reading_agent(agent), model),
             ..test_executor(&self.state, model, &self.uri)
@@ -306,6 +337,46 @@ impl Talk {
         reply.body
     }
 
+    /// Interrupts the running turn with the priority message `urgent-news`; its
+    /// answer then waits for good.
+    pub fn barge_in(&self) -> impl Future<Output = ()> + Send + 'static {
+        let uri = format!("/api/v1/agents/{}/priority", self.id);
+        let api = self.world.api.clone();
+        async move {
+            // The interrupt cancels this answer, but must not cancel the post.
+            tokio::spawn(async move { api.post(&uri, json!({"payload":"urgent-news"})).await });
+            std::future::pending().await
+        }
+    }
+
+    /// [`Self::barge_in`], but only once the runtime has read all of `said` from
+    /// the running answer. It shows no text before it has 80 bytes.
+    pub fn barge_in_after(&self, said: &str) -> impl Future<Output = ()> + Send + 'static {
+        assert!(said.len() >= 80, "too short to be seen: {said}");
+        let mut tap = Tap::new(&self.world.state.events, &[&self.id]);
+        let (said, barge_in) = (said.to_string(), self.barge_in());
+        async move {
+            let mut read = String::new();
+            while read != said {
+                let event = tap.next().await;
+                if event["type"] == "agent_stream_chunk" {
+                    read += event["content"].as_str().unwrap();
+                }
+            }
+            barge_in.await
+        }
+    }
+
+    /// Answers the message of [`Self::barge_in`] with `reply`.
+    pub async fn answer_barge_in(&mut self, reply: Reply) {
+        let sql = "SELECT COUNT(*) FROM messages WHERE to_agent = ? AND processed = 0";
+        wait_until("the priority message", WAIT_DEADLINE, || async {
+            scalar::<i64>(&self.world.state.pool, sql, &[&self.id]).await == 1
+        })
+        .await;
+        self.resume(vec![reply]).await.unwrap();
+    }
+
     /// Clears the error that halted the agent, as the operator's retry does.
     pub async fn retry(&self) {
         self.post("retry", json!({})).await;
@@ -331,7 +402,8 @@ impl Talk {
                 _ => seen.body["messages"].as_array_mut(),
             };
             let rows = rows.unwrap();
-            rows.retain(|row| row["type"] != "reasoning");
+            omit_reasoning_items(rows);
+            omit_reasoning_items(&mut seen.reply);
             for blocks in rows
                 .iter_mut()
                 .chain(&mut seen.reply)
@@ -348,6 +420,11 @@ impl Talk {
         let mut found = drifts(&self.seen);
         found.retain(|drift| drift.at.0 >= self.judged);
         found
+    }
+
+    /// How often the runtime itself told of a drift since the last call.
+    pub fn alarms(&self) -> usize {
+        super::alarms::take(&self.id)
     }
 
     pub fn last(&self) -> &Seen {

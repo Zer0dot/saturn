@@ -1022,7 +1022,7 @@ async fn dispatcher_preserves_full_custom_policy_across_opus_and_sol_model_switc
 }
 
 #[tokio::test]
-async fn oversized_custom_policy_compacts_then_recovers_without_sharing_or_losing_settings() {
+async fn oversized_custom_policy_is_excerpted_without_sharing_or_losing_settings() {
     for (workspace, max_tool_rounds) in [(true, 1), (false, 2)] {
         let (directory, server, _, mut context, mut agent) = fixture().await;
         let pool = context.pool.clone();
@@ -1042,8 +1042,8 @@ async fn oversized_custom_policy_compacts_then_recovers_without_sharing_or_losin
         let requests = llm_requests(&server).await;
         assert_eq!(
             requests.len() - streamed(&requests).len(),
-            2,
-            "existing compaction must run before truncating custom policy"
+            0,
+            "no compaction makes room for a policy that is over the window alone"
         );
         let request = streamed(&requests)[0];
         let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
@@ -1096,7 +1096,8 @@ async fn smaller_model_budget_recovers_custom_policy_after_history_compaction() 
         .unwrap()
         .contains(&policy));
     context.model = Arc::new("openai::gpt-6.1-sol".into());
-    context.context_config.max_tokens = 24_000;
+    // About 4,000 more than the least that has room for an excerpt.
+    context.context_config.max_tokens = 28_000;
     context.context_config.compact_threshold = 9_600;
     let queued = create_test_message(
         &pool,
@@ -1629,9 +1630,9 @@ async fn signed_loop_completes(
 async fn long_signed_thinking_turn_compacts_repeatedly_instead_of_halting() {
     // A signed-thinking turn crossing the threshold a third time must compact
     // again: the last-resort projection refuses signed history and halts.
-    // Production default shape: threshold == input budget (40k window - 20k
-    // reservation).
-    assert!(signed_loop_completes(40_000, 20_000, 24, 500, 0).await >= 3);
+    // Production default shape: threshold == input budget (43k window - 20k
+    // reservation), 3k above the least that fits the tail beside the prompt.
+    assert!(signed_loop_completes(43_000, 23_000, 30, 500, 0).await >= 3);
 }
 
 #[tokio::test]

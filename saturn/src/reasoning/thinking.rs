@@ -71,8 +71,9 @@ fn blocks(parts: &[ContentPart]) -> Vec<Option<String>> {
     for part in parts {
         match part {
             ContentPart::ThoughtSignature(_) => blocks.extend(signed.next()),
-            // genai never sends these to Anthropic, so they hold no position.
-            ContentPart::Custom(_) if super::is_gateway_reasoning(part) => (),
+            // genai sends none of these as a block, so they hold no position.
+            ContentPart::Custom(_)
+                if super::is_gateway_reasoning(part) || super::is_header(part) => {}
             ContentPart::Custom(_) => blocks.push(custom(part)),
             ContentPart::Text(_) | ContentPart::ToolCall(_) => blocks.push(None),
             ContentPart::Binary(_)
@@ -98,7 +99,14 @@ pub(crate) fn exclude_thinking(messages: &mut [ChatMessage], exclusions: &BTreeS
         return;
     }
     let excluded = |digest: Option<String>| digest.is_some_and(|d| exclusions.contains(&d));
-    for message in messages.iter_mut().filter(|m| native(m)) {
+    for message in messages
+        .iter_mut()
+        .filter(|m| m.role == ChatRole::Assistant)
+    {
+        if !native(message) {
+            exclude_encrypted(message, excluded);
+            continue;
+        }
         let (_, values) = paired(message.content.parts());
         let remove: Vec<_> = values.into_iter().map(|s| excluded(signature(s))).collect();
         // Never shorten a malformed mirror into a newly valid signed set.
@@ -121,11 +129,86 @@ pub(crate) fn exclude_thinking(messages: &mut [ChatMessage], exclusions: &BTreeS
             }
             _ => true,
         });
-        if !parts.iter().any(super::needs_provenance) {
-            parts.retain(|part| !super::is_provenance(part));
-        }
-        message.content = MessageContent::from_parts(parts);
+        message.content = without_idle_marker(parts);
     }
+}
+
+/// `parts`, which keep their provenance only while it says something.
+fn without_idle_marker(mut parts: Vec<ContentPart>) -> MessageContent {
+    if !parts.iter().any(super::needs_provenance) {
+        parts.retain(|part| !super::is_provenance(part));
+    }
+    MessageContent::from_parts(parts)
+}
+
+fn encrypted(value: &str) -> Option<String> {
+    digest("reasoning\0", value)
+}
+
+/// OpenAI's encrypted reasoning in `parts`, with its copies on tool calls.
+fn encrypted_values(parts: &[ContentPart]) -> impl Iterator<Item = &str> {
+    parts.iter().flat_map(|part| {
+        let copies = part
+            .as_tool_call()
+            .and_then(|c| c.thought_signatures.as_ref());
+        let copies = copies.into_iter().flatten().map(String::as_str);
+        part.as_thought_signature().into_iter().chain(copies)
+    })
+}
+
+/// All reasoning that `chat` replays to OpenAI.
+pub(crate) fn encrypted_digests(chat: &ChatRequest) -> BTreeSet<String> {
+    let rows = chat.messages.iter().map(|row| row.content.parts());
+    rows.flat_map(|parts| encrypted_values(parts))
+        .filter_map(encrypted)
+        .collect()
+}
+
+/// The id of an OpenAI item that no reasoning came before. genai leaves out
+/// that of any other item once the reasoning is gone.
+pub(crate) fn free_id(part: &ContentPart) -> Option<&str> {
+    let header = part.as_custom()?;
+    let id = header.openai_resp_item()?["id"].as_str()?;
+    header.data.get("reasoning").is_none().then_some(id)
+}
+
+fn free_id_digest(part: &ContentPart) -> Option<String> {
+    digest("item\0", free_id(part)?)
+}
+
+/// Every such id that `chat` replays.
+pub(crate) fn free_id_digests(chat: &ChatRequest) -> BTreeSet<String> {
+    let parts = chat.messages.iter().flat_map(|row| row.content.parts());
+    parts.filter_map(free_id_digest).collect()
+}
+
+fn exclude_encrypted(message: &mut ChatMessage, excluded: impl Fn(Option<String>) -> bool) {
+    let is_refused = |value: &str| excluded(encrypted(value));
+    let parts = message.content.parts();
+    if !encrypted_values(parts).any(is_refused)
+        && !parts.iter().any(|it| excluded(free_id_digest(it)))
+    {
+        return;
+    }
+    let mut parts = std::mem::take(&mut message.content).into_parts();
+    parts.retain_mut(|part| {
+        let has_refused_id = excluded(free_id_digest(part));
+        match part {
+            ContentPart::ToolCall(call) => {
+                if let Some(copies) = &mut call.thought_signatures {
+                    copies.retain(|copy| !is_refused(copy));
+                }
+                call.thought_signatures.take_if(|copies| copies.is_empty());
+            }
+            ContentPart::Custom(header) if has_refused_id => {
+                let item = header.data["item"].as_object_mut();
+                item.map(|item| item.shift_remove("id"));
+            }
+            _ => {}
+        }
+        !part.as_thought_signature().is_some_and(is_refused)
+    });
+    message.content = without_idle_marker(parts);
 }
 
 // Paths address the prepared request, after provenance and empty rows are gone.
@@ -133,14 +216,19 @@ pub(crate) fn confirmed_drops(chat: &ChatRequest, paths: &[String]) -> Option<BT
     let mut pending: BTreeSet<_> = paths.iter().map(String::as_str).collect();
     let mut seen = BTreeSet::new();
     let mut confirmed = BTreeSet::new();
+    let openai_item = |part: &ContentPart| {
+        let custom = part.as_custom();
+        custom.is_some_and(|custom| custom.openai_resp_item().is_some())
+    };
     let messages = chat.messages.iter().filter(|m| match m.role {
         ChatRole::System => false,
+        // genai omits a message that has nothing but these.
+        _ if !m.content.is_empty() && m.content.parts().iter().all(openai_item) => false,
         // genai omits a tool message only when none of its parts is sendable.
-        ChatRole::Tool => m.content.parts().iter().any(|p| {
-            matches!(
-                p,
-                ContentPart::ToolResponse(_) | ContentPart::Custom(_) | ContentPart::Text(_)
-            )
+        ChatRole::Tool => m.content.parts().iter().any(|part| match part {
+            ContentPart::ToolResponse(_) | ContentPart::Text(_) => true,
+            ContentPart::Custom(_) => !super::is_header(part),
+            _ => false,
         }),
         _ => true,
     });

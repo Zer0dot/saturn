@@ -3,6 +3,7 @@
 
 use crate::db::{self, RepoPoolMode, RepoScope};
 use crate::github_app::{self, AppCreds, GithubAuth, GithubTokenCache};
+use serde_json::{json, Value};
 
 /// The GitHub access an agent has for one turn.
 pub(crate) enum GithubAccess {
@@ -13,9 +14,26 @@ pub(crate) enum GithubAccess {
         account_login: String,
     },
     Unavailable,
+    /// It could not be read or minted now, which says nothing about the access.
+    Unknown,
 }
 
 impl GithubAccess {
+    /// What the prompt states of it, for comparison; none when unknown.
+    pub(super) fn fact(&self) -> Option<Value> {
+        match self {
+            GithubAccess::Granted(auth) => Some(json!({
+                "account": auth.account_login, "bot": auth.bot_login,
+                "pat": auth.pat, "repos": auth.effective_repos,
+            })),
+            GithubAccess::NoRepositories { account_login } => {
+                Some(json!({ "account": account_login }))
+            }
+            GithubAccess::Unavailable => Some(Value::Null),
+            GithubAccess::Unknown => None,
+        }
+    }
+
     pub(crate) fn auth(&self) -> Option<&GithubAuth> {
         match self {
             GithubAccess::Granted(auth) => Some(auth),
@@ -54,7 +72,7 @@ pub(crate) async fn resolve_github_access(
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(error = %e, "failed to read GitHub PAT; skipping GitHub auth");
-            return GithubAccess::Unavailable;
+            return GithubAccess::Unknown;
         }
     };
     if let Some(pat) = pat_row.filter(|pat| pat.active) {
@@ -75,7 +93,7 @@ pub(crate) async fn resolve_github_access(
             }
             Err(_) => {
                 tracing::warn!("GitHub PAT unreadable; skipping GitHub auth this turn");
-                GithubAccess::Unavailable
+                GithubAccess::Unknown
             }
         };
     }
@@ -86,27 +104,36 @@ pub(crate) async fn resolve_github_access(
         github_app::Resolve::Resolved(c) => c,
         github_app::Resolve::Unreadable => {
             tracing::warn!("GitHub App credentials unreadable; skipping GitHub auth this turn");
-            return GithubAccess::Unavailable;
+            return GithubAccess::Unknown;
         }
         github_app::Resolve::NotProvisioned => return GithubAccess::Unavailable,
     };
-    let Some(inst) = db::get_github_installation(pool).await.ok().flatten() else {
-        return GithubAccess::Unavailable;
+    let inst = match db::get_github_installation(pool).await {
+        Ok(Some(inst)) => inst,
+        Ok(None) => return GithubAccess::Unavailable,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read GitHub installation; skipping GitHub auth");
+            return GithubAccess::Unknown;
+        }
     };
     let default_canvas = github_config.canvas_id == db::DEFAULT_CANVAS_ID;
 
     // A read failure must not widen App authority.
-    let scope = match db::get_repo_scope(pool, inst.installation_id, default_canvas).await {
-        Ok(scope) => scope,
+    let scope = async {
+        let scope = db::get_repo_scope(pool, inst.installation_id, default_canvas).await?;
+        agent_scope(pool, scope, agent_id).await
+    };
+    let (mut repo_ids, mut effective_repos) = match scope.await {
+        Ok(Some(scope)) => scope,
+        Ok(None) => {
+            return GithubAccess::NoRepositories {
+                account_login: inst.account_login,
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, "failed to read GitHub repo pool; skipping GitHub auth");
-            return GithubAccess::Unavailable;
+            return GithubAccess::Unknown;
         }
-    };
-    let Some((mut repo_ids, mut effective_repos)) = agent_scope(pool, scope, agent_id).await else {
-        return GithubAccess::NoRepositories {
-            account_login: inst.account_login,
-        };
     };
 
     let mut minted = token_cache
@@ -135,7 +162,7 @@ pub(crate) async fn resolve_github_access(
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, "failed to mint GitHub installation token");
-            return GithubAccess::Unavailable;
+            return GithubAccess::Unknown;
         }
     };
     // Bot commit email: `{id}+{login}@users.noreply...`, slug-only if id unknown.
@@ -162,22 +189,20 @@ async fn agent_scope(
     pool: &sqlx::SqlitePool,
     scope: RepoScope,
     agent_id: &str,
-) -> Option<AgentScope> {
+) -> Result<Option<AgentScope>, sqlx::Error> {
     if scope.mode == RepoPoolMode::All {
-        return Some((Vec::new(), None));
+        return Ok(Some((Vec::new(), None)));
     }
-    let grants = db::get_agent_repo_extras(pool, agent_id)
-        .await
-        .unwrap_or_default();
+    let grants = db::get_agent_repo_extras(pool, agent_id).await?;
     let mut by_id = std::collections::BTreeMap::new();
     for repo in scope.repos.into_iter().chain(grants) {
         by_id.entry(repo.id).or_insert(repo.full_name);
     }
     if by_id.is_empty() {
-        return None;
+        return Ok(None);
     }
     let ids = by_id.keys().copied().collect();
-    Some((ids, Some(by_id.into_values().collect())))
+    Ok(Some((ids, Some(by_id.into_values().collect()))))
 }
 
 /// Prunes this canvas's pool and grants to the installation's repositories
@@ -203,15 +228,17 @@ async fn heal_scope(
         }
     };
     let ids: Vec<i64> = universe.iter().map(|repo| repo.id).collect();
-    match db::prune_repo_scope(pool, installation_id, default_canvas, &ids).await {
-        Ok(Some(scope)) => Some(agent_scope(pool, scope, agent_id).await),
-        // Another installation was connected meanwhile; mint nothing for this one.
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to prune the GitHub repo pool");
-            None
+    let healed = async {
+        match db::prune_repo_scope(pool, installation_id, default_canvas, &ids).await? {
+            Some(scope) => agent_scope(pool, scope, agent_id).await.map(Some),
+            // Another installation was connected meanwhile; mint nothing for this one.
+            None => Ok(None),
         }
-    }
+    };
+    healed.await.unwrap_or_else(|e: sqlx::Error| {
+        tracing::warn!(error = %e, "failed to prune the GitHub repo pool");
+        None
+    })
 }
 
 #[cfg(test)]

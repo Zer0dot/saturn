@@ -77,7 +77,6 @@ pub(super) fn executor_for(pool: SqlitePool, endpoint: String, model: &str) -> E
         model_context: Default::default(),
         discovered_models: Default::default(),
         scout_tracker: saturn::skills::scout::new_tracker(),
-        skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
         sync_parked: saturn::skills::sync_wait::new_parked(),
         demos: Default::default(),
         watcher_runtime: saturn::watcher::WatcherRuntime::new(),

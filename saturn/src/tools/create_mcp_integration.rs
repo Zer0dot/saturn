@@ -7,13 +7,14 @@
 
 use super::{
     integration_auth::{create_attached_integration, request_integration_credential},
+    tool_package::callable_now,
     Args, ToolContext, ToolOut,
 };
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::mcp::command_allowlist as allowlist;
-use crate::mcp::McpServerSpec;
+use crate::mcp::{McpNamespace, McpServerSpec};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -218,8 +219,8 @@ async fn request_command_approval(
 pub fn tool() -> Tool {
     Tool::new("create_mcp_integration")
         .with_description(
-            "Register a stdio MCP (Model Context Protocol) server; its tools become callable \
-             next turn prefixed `mcp_<name>_`. \
+            "Register a stdio MCP (Model Context Protocol) server; its tools \
+             (`mcp_<name>_<tool>`) become callable through `use_tool` by your next turn. \
              **VERIFY THE PACKAGE EXISTS BEFORE CALLING.** Don't guess npm names: run \
              `npm view <pkg> name version` (E404 = fake), else `search_web` or the \
              server's GitHub README for the real run command. \
@@ -268,53 +269,55 @@ pub fn tool() -> Tool {
         }))
 }
 
-/// The agent-supplied MCP `name`: non-empty, ≤32 chars, `[A-Za-z0-9_-]`.
+/// The agent-supplied MCP `name`.
 pub(crate) fn mcp_name(args: &Value) -> Result<&str, String> {
     let name = args.nonempty_str("name").map_err(|e| e.0)?;
+    check_mcp_name(name)?;
+    Ok(name)
+}
+
+/// An MCP name is part of tool names, so at most 32 of `[A-Za-z0-9_-]`.
+fn check_mcp_name(name: &str) -> Result<(), String> {
     if name.len() > 32 {
         return Err(
             "name must be 32 characters or fewer (becomes part of tool names which are capped at 64)".into(),
         );
     }
-    if !name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-    {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if name.is_empty() || !name.chars().all(allowed) {
         return Err(
             "name must contain only alphanumeric characters, underscores, and hyphens".into(),
         );
     }
-    Ok(name)
+    Ok(())
 }
 
-/// Namespaced names `candidate`'s live catalog shares with another MCP
-/// integration in `rows`; those dispatch to neither.
-pub(crate) async fn clashing_tool_names(
-    mcp: &crate::mcp::McpSupervisor,
+/// The namespaced names of `row`'s tools.
+pub(super) fn tool_names(row: &db::Integration) -> Vec<String> {
+    let catalog = db::mcp_tools(row);
+    let named = catalog
+        .iter()
+        .map(|tool| format!("mcp_{}_{}", row.title, tool.name));
+    named.collect()
+}
+
+/// Names of `candidate`'s tools that another MCP integration in `rows` also
+/// produces; those dispatch to neither.
+pub(super) fn clashing_tool_names(
     rows: &[db::Integration],
     candidate: &db::Integration,
 ) -> Vec<String> {
-    let mut all: Vec<db::Integration> = rows
-        .iter()
-        .filter(|row| row.id != candidate.id)
-        .cloned()
-        .collect();
-    all.push(candidate.clone());
-    let namespace = mcp.namespace(&all).await;
-    let mut clashes: Vec<String> = mcp
-        .list_tools(&candidate.id)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .map(|t| format!("mcp_{}_{}", candidate.title, t.name))
-        .filter(|name| namespace.ambiguous.contains(name))
-        .collect();
+    let others = rows.iter().filter(|row| row.id != candidate.id);
+    let all: Vec<_> = others.chain([candidate]).cloned().collect();
+    let ambiguous = McpNamespace::of(&all).ambiguous;
+    let mut clashes = tool_names(candidate);
+    clashes.retain(|name| ambiguous.contains(name));
     clashes.dedup();
     clashes
 }
 
 /// A just-connected integration's callable `mcp_<name>_*` tools, plus a note
-/// suffix naming those another MCP integration also produces.
+/// on how to call them and which ones another MCP integration also produces.
 pub(crate) async fn connected_tools(
     ctx: &ToolContext<'_>,
     integration: &db::Integration,
@@ -323,26 +326,37 @@ pub(crate) async fn connected_tools(
     let rows = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
         .await
         .unwrap_or_default();
-    let clashes = clashing_tool_names(ctx.mcp, &rows, integration).await;
+    let connected = rows.iter().find(|row| row.id == integration.id);
+    let clashes = clashing_tool_names(&rows, connected.unwrap_or(integration));
     let names = tools
         .iter()
         .map(|t| format!("mcp_{}_{}", integration.title, t.name))
         .filter(|n| !clashes.contains(n))
         .collect();
-    if clashes.is_empty() {
-        return (names, String::new());
+    let mut note = callable_now(&format!("mcp_{}_<tool>", integration.title));
+    if !clashes.is_empty() {
+        note.push_str(&format!(
+            " Unavailable because another MCP integration produces the same name: {}.",
+            clashes.join(", ")
+        ));
     }
-    let note = format!(
-        " Unavailable because another MCP integration produces the same name: {}.",
-        clashes.join(", ")
-    );
     (names, note)
 }
 
 /// Refuses a name already used by the caller's MCP integrations or one whose
 /// `mcp_<name>_` prefix would shadow an HTTP-integration tool.
 pub(crate) async fn check_mcp_name_free(ctx: &ToolContext<'_>, name: &str) -> Result<(), String> {
-    let existing = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
+    check_new_mcp_name(ctx.pool, ctx.agent_id, name).await
+}
+
+/// Whether an MCP integration of `agent_id` may take `name`.
+pub(crate) async fn check_new_mcp_name(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    check_mcp_name(name)?;
+    let existing = db::get_integrations_for_agent(pool, agent_id)
         .await
         .map_err(|e| format!("DB error checking name collision: {}", e))?;
     if existing.iter().any(|e| e.kind == "mcp" && e.title == name) {
@@ -442,18 +456,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
                     tool_count = tools.len(),
                     "create_mcp_integration: registered (no credentials needed)"
                 );
-                let (prefixed, clash_note) = connected_tools(ctx, &integration, &tools).await;
+                let (prefixed, how) = connected_tools(ctx, &integration, &tools).await;
                 Ok(json!({
                     "status": "connected",
                     "integration_id": integration.id,
                     "tool_names": prefixed,
                     "note": format!(
-                        "MCP integration '{}' connected. {} tool(s) available immediately — \
-                         you can call `mcp_{}_<tool>` in this same turn.{}",
+                        "MCP integration '{}' connected, {} tool(s). {}",
                         name,
                         prefixed.len(),
-                        name,
-                        clash_note
+                        how
                     ),
                 }))
             }
@@ -522,8 +534,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
         "note": format!(
             "MCP integration '{}' created. {} credential prompt(s) sent to the user via \
              ask_user. End your turn — when the LAST credential is answered, Saturn spawns \
-             the server, handshakes, and the tools become available next turn (prefixed \
-             `mcp_{}_`).",
+             the server, handshakes, and the tools (`mcp_{}_<tool>`) are announced to you \
+             next turn.",
             name, pending.len(), name
         ),
     }))
@@ -557,8 +569,18 @@ mod tests {
         title: &str,
         tools: &[&str],
     ) -> (db::Integration, Vec<rmcp::model::Tool>) {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let row = attached(rig, agent, "mcp", title, json!({})).await;
+        let tools = connect(rig, &row.id, tools).await.unwrap();
+        (row, tools)
+    }
+
+    /// Has the integration `id` connect to an in-process server offering `tools`.
+    async fn connect(
+        rig: &Rig,
+        id: &str,
+        tools: &[&str],
+    ) -> Result<Vec<rmcp::model::Tool>, crate::mcp::McpError> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let catalog: Vec<Value> = tools
             .iter()
             .map(|name| json!({"name": name, "inputSchema": {"type": "object"}}))
@@ -586,13 +608,42 @@ mod tests {
             }
         });
         let spec = McpServerSpec {
-            integration_id: row.id.clone(),
+            integration_id: id.into(),
             command: "in-process".into(),
             args: Vec::new(),
             env: HashMap::new(),
         };
-        let tools = rig.mcp.register_with_transport(spec, client).await.unwrap();
-        (row, tools)
+        rig.mcp.register_with_transport(spec, client).await
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_tools_could_not_be_stored_is_not_connected() {
+        let pool = pool().await;
+        let caller = agent(&pool, "Caller").await;
+        let rig = Rig::new(&pool);
+        let row = attached(&rig, &caller.id, "mcp", "notes", json!({})).await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail BEFORE UPDATE ON integrations
+             WHEN json_extract(NEW.config, '$.tool_definitions') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let status = || async {
+            let row = db::get_integration(&pool, &row.id).await.unwrap().unwrap();
+            (row.config["status"].clone(), db::mcp_tools(&row).len())
+        };
+        assert!(connect(&rig, &row.id, &["list"]).await.is_err());
+        assert_eq!(rig.mcp.registered_count().await, 0);
+        assert_eq!(status().await, (json!("error"), 0));
+
+        sqlx::raw_sql("DROP TRIGGER fail")
+            .execute(&pool)
+            .await
+            .unwrap();
+        connect(&rig, &row.id, &["list"]).await.unwrap();
+        assert_eq!(status().await, (json!("connected"), 1));
     }
 
     #[tokio::test]
@@ -604,15 +655,19 @@ mod tests {
         let ctx = rig.ctx(&caller.id);
         assert_eq!(
             connected_tools(&ctx, &first, &tools).await,
-            (vec!["mcp_a_b_c".to_string()], String::new())
+            (
+                vec!["mcp_a_b_c".to_string()],
+                callable_now("mcp_a_b_<tool>")
+            )
         );
         let (second, tools) = connected(&rig, &caller.id, "a", &["b_c", "d"]).await;
         assert_eq!(
             connected_tools(&ctx, &second, &tools).await,
             (
                 vec!["mcp_a_d".to_string()],
-                " Unavailable because another MCP integration produces the same name: mcp_a_b_c."
-                    .to_string()
+                callable_now("mcp_a_<tool>")
+                    + " Unavailable because another MCP integration produces the same name: \
+                       mcp_a_b_c."
             )
         );
 

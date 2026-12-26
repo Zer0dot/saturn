@@ -7,7 +7,7 @@ mod dispatch;
 pub mod remote;
 mod spawn;
 
-pub use dispatch::{translate_tool, translate_tool_as, translate_tool_namespaced, McpNamespace};
+pub use dispatch::{translate_tool, translate_tool_as, McpNamespace};
 pub use spawn::{McpServerSpec, McpSpawnConfig};
 
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use std::time::Duration;
 use rmcp::model::Tool as McpTool;
 use rmcp::service::{RoleClient, ServiceError};
 use rmcp::transport::IntoTransport;
+use serde_json::json;
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -84,6 +85,8 @@ pub enum McpError {
     /// Auto mode refused to start an agent-created server whose code changed.
     #[error("{0}")]
     Unapproved(String),
+    #[error("the tools it lists could not be stored: {0}")]
+    ToolsNotStored(#[source] sqlx::Error),
     #[error("failed to list credentials for integration {integration_id}: {source}")]
     CredentialList {
         integration_id: String,
@@ -307,7 +310,7 @@ impl McpSupervisor {
         // Best-effort: a missing row makes this a no-op.
         let _ = db::set_mcp_status(&self.inner.pool, int_id, status::CONNECTING, None).await;
 
-        match fut.await {
+        match self.with_stored_tools(int_id, fut).await {
             Ok(handle) => {
                 let tools = handle.tools.clone();
                 self.inner
@@ -328,6 +331,23 @@ impl McpSupervisor {
                 Err(e)
             }
         }
+    }
+
+    /// Connects through `start` and stores the tools the server lists. Turns
+    /// read only that copy: a server without it does not count as connected.
+    async fn with_stored_tools(
+        &self,
+        integration_id: &str,
+        start: impl std::future::Future<Output = Result<McpHandle, McpError>>,
+    ) -> Result<McpHandle, McpError> {
+        let handle = start.await?;
+        let tools = remote::url_secret::redact_json(json!(handle.tools), &handle.secrets);
+        let mut waits = [100, 1_000].into_iter().map(Duration::from_millis);
+        while let Err(error) = db::set_mcp_tools(&self.inner.pool, integration_id, &tools).await {
+            let wait = waits.next().ok_or(McpError::ToolsNotStored(error))?;
+            tokio::time::sleep(wait).await;
+        }
+        Ok(handle)
     }
 
     /// Stops an integration; idempotent. Dropping the handle kills the child.

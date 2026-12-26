@@ -6,7 +6,7 @@ mod package;
 mod schema;
 #[cfg(target_os = "linux")]
 mod snapshot;
-pub use curation::{change_pin, recommend, Actor, Notice, PinAction};
+pub use curation::{change_pin, recommend, Actor, PinAction};
 pub use notices::drain_notices;
 pub use package::{Manifest, Package, PackageFile, Requirements};
 pub use schema::{file_references, validate_value};

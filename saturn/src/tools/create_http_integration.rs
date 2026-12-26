@@ -2,11 +2,12 @@
 //!
 //! Registers an HTTP integration; if `auth_kind != "none"`, asks the user for
 //! the credential via `ask_user` (persisted in `handle_callback_response` on
-//! answer). Row is written immediately; the tool becomes callable next turn.
+//! answer). Row is written immediately; the tool is callable from then on.
 
 use super::{
     http_integration::private_artifact as artifact,
     integration_auth::{create_attached_integration, request_integration_credential},
+    tool_package::callable_now,
     Args, ToolContext, ToolOut,
 };
 use crate::api::integrations::{
@@ -23,7 +24,7 @@ pub fn tool() -> Tool {
     Tool::new("create_http_integration")
         .with_description(
             "Register an HTTP integration for an API you call repeatedly, instead of shell \
-             pipelines; `auth_kind: \"none\"` for unauthenticated APIs. Becomes a callable tool on your next turn. \
+             pipelines; `auth_kind: \"none\"` for unauthenticated APIs. Becomes a tool you can call through `use_tool`. \
              If `auth_kind != \"none\"`, the user is asked for the credential via ask_user; \
              tool returns `status: \"pending_credential\"`.",
         )
@@ -175,10 +176,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
             "status": "created",
             "integration_id": integration.id,
             "ready": true,
-            "note": format!(
-                "Integration registered. Tool '{}' is available immediately — you can call it in this same turn.",
-                tool_name
-            ),
+            "note": format!("Integration registered. {}", callable_now(tool_name)),
         }));
     }
 

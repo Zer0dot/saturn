@@ -1,4 +1,6 @@
 use crate::db::models::*;
+use rmcp::model::Tool as McpTool;
+use serde_json::{json, Value};
 use sqlx::sqlite::SqliteRow;
 use sqlx::SqlitePool;
 
@@ -480,7 +482,25 @@ pub async fn create_agent_integration(
     })
 }
 
+/// What is attached to `agent_id`, oldest attachment first.
 pub async fn get_integrations_for_agent(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<Vec<Integration>, sqlx::Error> {
+    attached_to("?1", pool, agent_id).await
+}
+
+/// What a turn of `agent_id` may call: a fork uses its parent's integrations.
+pub async fn get_integrations_for_turn(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<Vec<Integration>, sqlx::Error> {
+    let owner = "COALESCE((SELECT ephemeral_parent_id FROM agents WHERE id = ?1), ?1)";
+    attached_to(owner, pool, agent_id).await
+}
+
+async fn attached_to(
+    owner: &str,
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Vec<Integration>, sqlx::Error> {
@@ -488,11 +508,46 @@ pub async fn get_integrations_for_agent(
         "SELECT {INTEGRATION_COLUMNS_I} \
          FROM integrations i \
          JOIN agent_integrations ai ON ai.integration_id = i.id \
-         WHERE ai.agent_id = ?"
+         WHERE ai.agent_id = {owner} ORDER BY ai.rowid"
     ))
     .bind(agent_id)
     .fetch_all(pool)
     .await
+}
+
+/// Remembers the tools an MCP server lists, for when it is not connected.
+/// Stored as text: nested, their schemas would be searched for secrets.
+pub async fn set_mcp_tools(
+    pool: &SqlitePool,
+    integration_id: &str,
+    tools: &Value,
+) -> Result<(), sqlx::Error> {
+    let tools = || tools.as_array().into_iter().flatten();
+    let names: Vec<_> = tools().map(|tool| &tool["name"]).collect();
+    let definition = |tool: &Value| {
+        json!({"name": tool["name"], "description": tool["description"],
+            "inputSchema": tool["inputSchema"]})
+    };
+    let tools: Vec<_> = tools().map(definition).collect();
+    sqlx::query(
+        "UPDATE integrations SET config =
+         json_set(config, '$.tool_definitions', ?, '$.available_tools', json(?)) WHERE id = ?",
+    )
+    .bind(json!(tools).to_string())
+    .bind(json!(names).to_string())
+    .bind(integration_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The tools the MCP server of `row` offered when it last connected.
+pub fn mcp_tools(row: &Integration) -> Vec<McpTool> {
+    let stored = row.config["tool_definitions"].as_str().unwrap_or("[]");
+    serde_json::from_str(stored).unwrap_or_else(|error| {
+        tracing::warn!(integration_id = %row.id, %error, "Stored MCP tools are unreadable");
+        Vec::new()
+    })
 }
 
 /// Creator display_name is None for agent creators or deleted users.

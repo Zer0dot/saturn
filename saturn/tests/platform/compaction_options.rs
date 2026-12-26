@@ -1428,7 +1428,7 @@ async fn summarized_anchor_is_rejected_before_stop_or_inbox_side_effects() {
 
 #[tokio::test]
 async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
-    const NOTICE: &str = "[SYSTEM NOTICE] Your name has been changed";
+    const NOTICE: &str = "Your name has been changed";
     let (server, mut started, attempts) = racing_server().await;
     let (app, state) = app().await;
     let pool = &state.pool;
@@ -1471,7 +1471,8 @@ async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
         summaries, 1,
         "append-only notice must not repeat the provider summary"
     );
-    assert_eq!(bodies[1].matches(NOTICE).count(), 1, "{}", bodies[1]);
+    let sent = format!("[runtime] {NOTICE}");
+    assert_eq!(bodies[1].matches(&sent).count(), 1, "{}", bodies[1]);
     assert!(bodies[1].contains("ONLY-QUEUED-MESSAGE"));
 
     let rendered = rendered(&history_entries(pool, &agent_id).await);
@@ -1733,14 +1734,24 @@ async fn compacted_unanswered_tool_history_redispatches_and_fork_answers_only_mo
         );
         let request: Value = serde_json::from_str(&bodies[0]).unwrap();
         assert_eq!(request["stream"], true, "{case}");
+        // A message without a cache marker is sent as a plain string.
+        let texts = |message: &Value| match &message["content"] {
+            Value::String(text) => vec![text.clone()],
+            blocks => {
+                let blocks = blocks.as_array().unwrap().iter();
+                let text = blocks.map(|block| {
+                    assert_eq!(block["type"], "text", "{case}: {block}");
+                    block["text"].as_str().unwrap().to_owned()
+                });
+                text.collect()
+            }
+        };
+        let sent = request["messages"].as_array().unwrap().iter();
+        let sent: Vec<String> = sent.flat_map(texts).collect();
         assert!(
-            request["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|m| m["content"].as_array().unwrap())
-                .all(|p| p["type"] == "text"),
-            "{case}"
+            sent.iter()
+                .any(|text| text.contains("finish the operation")),
+            "{case}: {sent:?}"
         );
         assert!(processed(pool, &message.id).await, "{case}");
         let inbox = db::get_agent_inbox(pool, &source.id, false).await.unwrap();

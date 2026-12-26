@@ -188,6 +188,7 @@ async fn turn_rig(pool: SqlitePool) -> (TurnDeps, ResolvedTiers, Arc<SandboxPoli
     ));
     let (events, _) = EventBus::channel(16);
     let deps = TurnDeps {
+        uploads_dir: canonicalize_uploads_dir(&config.uploads.dir),
         pool: pool.clone(),
         config,
         events,
@@ -205,7 +206,6 @@ async fn turn_rig(pool: SqlitePool) -> (TurnDeps, ResolvedTiers, Arc<SandboxPoli
         model_context: Default::default(),
         discovered_models: Default::default(),
         scout_tracker: crate::skills::scout::new_tracker(),
-        skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
         sync_parked: crate::skills::sync_wait::new_parked(),
         github_token_cache: crate::github_app::GithubTokenCache::new(),
         work: Default::default(),
@@ -282,6 +282,52 @@ async fn a_schedule_at_the_end_of_time_leaves_the_maintenance_cadence_alone() {
     let next = maintenance::Maintenance::new().tick(&deps, &sandbox).await;
     let poll = Duration::from_millis(deps.config.dispatcher.poll_interval_ms);
     assert_eq!(next, poll);
+}
+
+#[tokio::test]
+async fn housekeeping_delivers_late_notices_and_sweeps_old_media() {
+    let (deps, agent, _, sandbox) = turn_fixture("kimi-k2.6").await;
+    let (pool, id) = (&deps.pool, &agent.id);
+    let mut maintenance = maintenance::Maintenance::new();
+    let turn = async |from, to| {
+        let changed = db::transition_agent_status(pool, id, from, to).await;
+        assert!(changed.unwrap());
+    };
+    turn(AgentStatus::Idle, AgentStatus::Executing).await;
+    let kind = crate::prefix::NoticeKind::Identity;
+    db::post_notice(pool, id, kind, "now B").await.unwrap();
+    let tap = crate::test_support::tap(&deps.events, id).await;
+    let store = async |age: i64| {
+        sqlx::query("INSERT INTO media_blobs VALUES (?1, 'image/png', X'00', unixepoch() - ?1)")
+            .bind(age)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    store(90_000).await;
+    store(80_000).await;
+
+    maintenance.tick(&deps, &sandbox).await;
+    assert!(maintenance.media_swept().await);
+    assert!(crate::test_support::queued(&tap).is_empty(), "a turn runs");
+    turn(AgentStatus::Executing, AgentStatus::Idle).await;
+    maintenance.tick(&deps, &sandbox).await;
+    let live = crate::test_support::queued(&tap);
+    let entry = serde_json::json!([{"Text": "now B"}]);
+    assert!(matches!(&live[..], [event] if event["entry"]["content"] == entry));
+    maintenance.tick(&deps, &sandbox).await;
+    assert!(crate::test_support::queued(&tap).is_empty(), "told once");
+
+    let left = async || -> Vec<String> {
+        let left = sqlx::query_scalar("SELECT sha256 FROM media_blobs");
+        left.fetch_all(pool).await.unwrap()
+    };
+    assert_eq!(left().await, ["80000"], "younger than a day");
+
+    store(90_000).await;
+    maintenance.tick(&deps, &sandbox).await;
+    assert!(!maintenance.media_swept().await, "the next is a day away");
+    assert_eq!(left().await.len(), 2);
 }
 
 /// A settings write through the shared `model_context` Arc must land in
@@ -783,8 +829,9 @@ async fn attach_http_tool(pool: &SqlitePool, agent_id: &str, name: &str, tool: &
 async fn turn_tool_names(pool: SqlitePool, agent: &Agent) -> Vec<String> {
     let (deps, tiers, sandbox) = turn_rig(pool).await;
     let ctx = build_turn_context(&deps, agent, tiers, sandbox, None, None);
-    let (tools, _, _, _) = ctx.build_tool_artifacts(agent).await;
-    tools.iter().map(|t| t.name.to_string()).collect()
+    let tools = ctx.render_tools(agent).await.unwrap();
+    let names = tools.definitions().iter().map(|t| t.name.to_string());
+    names.collect()
 }
 
 /// Forks own no `agent_integrations` rows; without the parent lookup a

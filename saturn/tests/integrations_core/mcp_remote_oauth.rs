@@ -334,6 +334,13 @@ async fn stored_grant(pool: &sqlx::SqlitePool, id: &str) -> String {
     saturn::credentials::decrypt(&common::test_credential_key(), &blob).unwrap()
 }
 
+/// The tools that the server of `id` offered when it last connected.
+async fn offered(pool: &db::SqlitePool, id: &str) -> Vec<String> {
+    let row = db::get_integration(pool, id).await.unwrap().unwrap();
+    let tools = db::mcp_tools(&row).into_iter();
+    tools.map(|tool| tool.name.to_string()).collect()
+}
+
 #[tokio::test]
 async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
     let mocks = mocks(None).await;
@@ -388,8 +395,7 @@ async fn oauth_flow_discovers_registers_exchanges_refreshes_and_revokes() {
     let (status, page) = callback(&app, &browser, &query).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(status_of(&pool, &row.id).await, "connected");
-    let tools = state.mcp.list_tools(&row.id).await.unwrap();
-    assert_eq!(tools[0].name, "echo");
+    assert_eq!(offered(&pool, &row.id).await, ["echo"]);
     assert!(next_message(&pool, &agent.id, None).await.is_none());
 
     let (blob, _) = db::get_mcp_oauth_record(&pool, &row.id)
@@ -1192,7 +1198,7 @@ async fn failed_connects_retry_with_backoff_for_oauth_and_bearer_servers() {
         .await
         .is_err());
     wait_for_status(&pool, &row.id, "connected").await;
-    assert_eq!(supervisor.list_tools(&row.id).await.unwrap().len(), 1);
+    assert_eq!(offered(&pool, &row.id).await.len(), 1);
 
     let (_bearer, bearer_url) = open_server(OpenMcp {
         failures_left: Arc::new(Mutex::new(1)),
@@ -1268,7 +1274,7 @@ async fn deleting_during_connect_drops_the_connection() {
     db::delete_integration(&pool, &row.id).await.unwrap();
     assert!(connecting.await.unwrap().is_err());
     assert!(matches!(
-        supervisor.list_tools(&row.id).await,
+        supervisor.call_tool(&row.id, "echo", None).await,
         Err(McpError::NotRegistered(_))
     ));
 }

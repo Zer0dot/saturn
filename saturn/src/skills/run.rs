@@ -7,6 +7,7 @@
 
 use crate::db::{self, Agent, Callback, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, EventBus, SystemEvent};
+use crate::fork_guidance;
 use crate::skills::invoke;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use std::path::Path;
@@ -60,23 +61,35 @@ pub async fn spawn_skill_fork(
     events: &EventBus,
     p: SkillForkParams<'_>,
 ) -> Result<(Agent, Callback), SkillForkError> {
-    // Fork title = skill name (prompt-cache friendly); no persona addendum — runs clean.
+    let create = |error| SkillForkError::Create(format!("Failed to create skill fork: {error}"));
+    let host = match p.snapshot {
+        Some(_) => db::get_agent(pool, p.parent_agent_id)
+            .await
+            .map_err(create)?,
+        None => None,
+    };
+    // Only a child of its host gets a prompt of its own.
+    let (parent_id, instructions) = match &host {
+        Some(host) => (host.parent_id.as_deref(), host.system_prompt.as_deref()),
+        None => (Some(p.parent_agent_id), None),
+    };
+    let title = format!("{} (skill)", p.skill_name);
     let fork = db::create_ephemeral_agent_with_model_tier(
         pool,
-        &format!("{} (skill)", p.skill_name),
+        &title,
         None,
-        Some(p.parent_agent_id),
-        None,
+        parent_id,
+        instructions,
         p.model,
         p.model_tier,
-        // Skill forks run clean → use the global default reasoning effort, not the host's.
+        // The global default effort, not the host's.
         None,
         p.workstream,
         p.parent_agent_id,
         p.snapshot,
     )
     .await
-    .map_err(|e| SkillForkError::Create(format!("Failed to create skill fork: {}", e)))?;
+    .map_err(create)?;
 
     // Supporting files are staged into `./skill/` for on-demand reads;
     // best-effort, so a failure only changes the seed's note.
@@ -95,12 +108,15 @@ pub async fn spawn_skill_fork(
 
     let setup = async {
         // Seeds procedure as a `from_label='system'` row, sorted after inherited history.
-        let seed = invoke::build_fork_seed(
+        let mut seed = invoke::build_fork_seed(
             p.skill_name,
             p.rendered_body,
             p.allowed_tools,
             files_note.as_deref(),
         );
+        if let Some(host) = &host {
+            seed = fork_guidance::skill_seed(&seed, &title, &host.title);
+        }
         let marker = ChatMessage {
             role: ChatRole::System,
             content: MessageContent::from_text(seed),
@@ -219,6 +235,55 @@ mod tests {
     use super::*;
     use crate::test_support;
 
+    fn params<'a>(host: &'a Agent, asker: MessageSender, label: &str) -> SkillForkParams<'a> {
+        SkillForkParams {
+            skill_name: "notes",
+            rendered_body: "Write notes.",
+            allowed_tools: &[],
+            asker,
+            caller_label: label.into(),
+            parent_agent_id: &host.id,
+            snapshot: None,
+            model: None,
+            model_tier: None,
+            workstream: None,
+            callback_ping_interval: 0,
+            skills_dir: "/nonexistent",
+            workspace_root: None,
+            bash_user: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_isolated_run_is_a_child_of_its_host() {
+        let pool = test_support::pool().await;
+        let lead = test_support::agent(&pool, "lead").await;
+        let new = db::NewAgent {
+            parent_id: Some(&lead.id),
+            system_prompt: Some("Host rules."),
+            ..db::NewAgent::new("host")
+        };
+        let host = db::create_agent(&pool, new).await.unwrap();
+        let (events, _rx) = EventBus::channel(16);
+        for (snapshot, parent) in [(None, &host.id), (Some(1), &lead.id)] {
+            let params = SkillForkParams {
+                snapshot,
+                ..params(&host, MessageSender::System, "system")
+            };
+            let Ok((fork, _)) = spawn_skill_fork(&pool, &events, params).await else {
+                panic!("skill fork setup failed");
+            };
+            assert_eq!(fork.parent_id.as_ref(), Some(parent));
+            assert_eq!(fork.ephemeral_parent_id.as_ref(), Some(&host.id));
+            let rules = snapshot.and(host.system_prompt.as_ref());
+            assert_eq!(fork.system_prompt.as_ref(), rules);
+            let rows = db::get_history_messages(&pool, &fork.id).await.unwrap();
+            let seed = rows[0].content.first_text().unwrap();
+            assert!(seed.ends_with("--- PROCEDURE ---\nWrite notes."));
+            assert_eq!(seed.contains("those of 'host'"), snapshot.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn fork_events_name_the_asker_and_the_fork() {
         let pool = test_support::pool().await;
@@ -233,22 +298,7 @@ mod tests {
             (MessageSender::Agent(host.id.clone()), host.id.clone()),
             (MessageSender::User("u1".into()), "user:u1".to_string()),
         ] {
-            let params = SkillForkParams {
-                skill_name: "notes",
-                rendered_body: "Write notes.",
-                allowed_tools: &[],
-                asker,
-                caller_label: label.clone(),
-                parent_agent_id: &host.id,
-                snapshot: None,
-                model: None,
-                model_tier: None,
-                workstream: None,
-                callback_ping_interval: 0,
-                skills_dir: "/nonexistent",
-                workspace_root: None,
-                bash_user: None,
-            };
+            let params = params(&host, asker, &label);
             let Ok((fork, callback)) = spawn_skill_fork(&pool, &events, params).await else {
                 panic!("skill fork setup failed");
             };

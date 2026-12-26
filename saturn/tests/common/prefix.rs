@@ -4,18 +4,21 @@
 //! A request is compared as tools, system, then one unit per message, each its
 //! JSON with keys in the order sent. Only what a moving cache marker does is
 //! tolerated: the marker key, and a string where the marked form is one text
-//! block. Same-role messages are never joined and text is never trimmed.
+//! block, except where OpenAI's own API is sent blocks alone. Same-role
+//! messages are never joined and text is never trimmed.
 
 use genai::chat::{ContentPart, MessageContent};
 use serde_json::{json, Value};
 use std::fmt;
 
+#[path = "prefix/alarms.rs"]
+mod alarms;
 #[path = "prefix/provider.rs"]
 mod provider;
 #[path = "prefix/talk.rs"]
 mod talk;
 
-pub use provider::{blocks, call, calls, failure, raw, search, text};
+pub use provider::{blocks, call, calls, failure, raw, refusal, search, text, Reply};
 pub use talk::{quick_shells, Talk, World};
 
 /// Provider dialects Saturn speaks, each with the model that selects it.
@@ -34,7 +37,7 @@ impl Wire {
     pub fn model(self) -> &'static str {
         match self {
             Self::Anthropic => "claude-opus-5-6",
-            Self::Responses => "openai_resp::gpt-5.6",
+            Self::Responses => "gpt-5.6",
             Self::Chat => "openai::gpt-5.6",
             Self::Gemini => "gemini-3.7-flash",
             Self::DeepSeek => "deepseek::deepseek-v4-pro",
@@ -53,10 +56,13 @@ pub struct Canon {
 
 const MARKERS: [&str; 2] = ["cache_control", "prompt_cache_breakpoint"];
 
-/// `blocks` without cache markers; a string becomes one `kind` text block.
-fn plain(blocks: &Value, kind: &str) -> Value {
+/// `blocks` without cache markers; a string becomes one text block if `wire`
+/// may send that for it.
+fn plain(blocks: &Value, wire: Wire) -> Value {
     match blocks {
-        Value::String(text) => json!([{"type": kind, "text": text}]),
+        Value::String(text) if !matches!(wire, Wire::Responses | Wire::Chat) => {
+            json!([{"type": "text", "text": text}])
+        }
         Value::Array(blocks) => blocks
             .iter()
             .cloned()
@@ -74,15 +80,10 @@ fn plain(blocks: &Value, kind: &str) -> Value {
 impl Canon {
     pub fn of(wire: Wire, body: &Value) -> Self {
         let row = |row: &Value| {
-            let kind = match (wire, row["role"].as_str()) {
-                (Wire::Responses, Some("assistant")) => "output_text",
-                (Wire::Responses, _) => "input_text",
-                _ => "text",
-            };
             let mut row = row.clone();
             for field in ["content", "output"] {
                 if let Some(blocks) = row.get_mut(field) {
-                    *blocks = plain(blocks, kind);
+                    *blocks = plain(blocks, wire);
                 }
             }
             row
@@ -94,13 +95,13 @@ impl Canon {
         };
         let mut messages: Vec<Value> = body[field].as_array().unwrap().iter().map(row).collect();
         let system = match wire {
-            Wire::Anthropic => plain(&body["system"], "text"),
+            Wire::Anthropic => plain(&body["system"], wire),
             Wire::Gemini => body["systemInstruction"].clone(),
             _ if messages[0]["role"] == "system" => messages.remove(0),
             _ => Value::Null,
         };
         Self {
-            tools: plain(&body["tools"], "text"),
+            tools: plain(&body["tools"], wire),
             system,
             messages,
         }
@@ -137,6 +138,41 @@ impl Canon {
         }
         (json!(thinking), self)
     }
+}
+
+/// `canon` without what only the destination that issued it may read.
+fn public(mut canon: Canon) -> Canon {
+    omit_reasoning_items(&mut canon.messages);
+    for row in &mut canon.messages {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("reasoning_content");
+        }
+        for field in ["content", "parts"] {
+            if let Some(blocks) = row.get_mut(field).and_then(Value::as_array_mut) {
+                blocks.retain(|block| !is_thinking(block));
+                for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
+                    block.remove("thoughtSignature");
+                }
+            }
+        }
+    }
+    canon
+}
+
+/// Leaves out Responses reasoning, and the id of each item it came before in
+/// the same answer.
+fn omit_reasoning_items(rows: &mut Vec<Value>) {
+    let mut reasoned = false;
+    rows.retain_mut(|row| {
+        let kind = row["type"].as_str().unwrap_or_default();
+        let answers = kind == "function_call" || row["role"] == "assistant";
+        let is_reasoning = kind == "reasoning";
+        reasoned = is_reasoning || (reasoned && answers);
+        if let Some(row) = row.as_object_mut().filter(|_| reasoned) {
+            row.shift_remove("id");
+        }
+        !is_reasoning
+    });
 }
 
 fn is_thinking(block: &Value) -> bool {
@@ -188,6 +224,8 @@ enum Rebuild {
     Nothing,
     /// System prompt and tools, after an instruction edit.
     Prompt,
+    /// Private reasoning, after a move to another destination.
+    Reasoning,
     /// Anything, after a compaction the scenario announced.
     Everything,
 }
@@ -202,9 +240,11 @@ pub struct Seen {
     allowed: Rebuild,
     /// The prefix check answered 400.
     pub rejected: bool,
-    /// The assistant message that must come back next: only for Anthropic,
-    /// whose replies and requests share one shape, and only when kept.
-    reply: Option<Value>,
+    /// The messages that must come back next: only for Anthropic and
+    /// Responses, whose replies and requests share one shape, and when kept.
+    pub reply: Vec<Value>,
+    /// Holds Responses reasoning that is bound to another prefix.
+    stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +256,7 @@ pub enum Part {
     Merged,
     /// The text blocks of one message, sent as a single block.
     Joined,
-    /// Thinking Saturn stopped replaying after a rejected request.
+    /// Thinking Saturn stopped replaying after a new prefix or a 400.
     Thinking,
     /// A compaction the scenario did not announce.
     Rebuild,
@@ -308,18 +348,17 @@ pub fn drifts(seen: &[Seen]) -> Vec<Drift> {
         let mut sent = Canon::of(old.wire, &old.body);
         let mut now = Canon::of(request.wire, &request.body);
         sent.messages.extend(old.reply.clone());
+        if request.allowed == Rebuild::Reasoning {
+            (sent, now) = (public(sent), public(now));
+        }
         if now.text().starts_with(&sent.text()) {
+            let rebuilt = |old: &Seen| old.allowed != Rebuild::Nothing;
+            if request.stale && !seen[..=at].iter().any(rebuilt) {
+                drift(Part::Thinking, 0, String::new(), "removed".into());
+            }
             continue;
         }
-        if new_prompt || seen[..at].iter().any(|old| old.rejected) {
-            let (thought, thinks);
-            (thought, sent) = sent.split_thinking();
-            (thinks, now) = now.split_thinking();
-            if thought != thinks && !new_prompt {
-                let (thought, thinks) = (thought.to_string(), thinks.to_string());
-                drift(Part::Thinking, 0, thought, thinks);
-            }
-        }
+        let rebuilt = sent.tools != now.tools || sent.system != now.system;
         for (part, sent, now) in [
             (Part::Tools, &sent.tools, &now.tools),
             (Part::System, &sent.system, &now.system),
@@ -327,6 +366,16 @@ pub fn drifts(seen: &[Seen]) -> Vec<Drift> {
             let (sent, now) = (sent.to_string(), now.to_string());
             if sent != now && !new_prompt {
                 drift(part, 0, sent, now);
+            }
+        }
+        // A new prefix leaves out the thinking bound to the old one.
+        if new_prompt || rebuilt || seen[..at].iter().any(|old| old.rejected) {
+            let (thought, thinks);
+            (thought, sent) = sent.split_thinking();
+            (thinks, now) = now.split_thinking();
+            if thought != thinks && !new_prompt {
+                let (thought, thinks) = (thought.to_string(), thinks.to_string());
+                drift(Part::Thinking, 0, thought, thinks);
             }
         }
         for (index, message) in sent.messages.iter().enumerate() {

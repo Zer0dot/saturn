@@ -9,6 +9,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
+pub(crate) use super::create_mcp_integration::check_new_mcp_name;
 use super::{http_integration, registry, Args, ToolContext, ToolResult};
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
@@ -25,7 +26,7 @@ pub(crate) fn validate_tool_name(name: &str) -> Result<(), &'static str> {
     }
     if !name
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
         return Err(
             "tool_name must contain only alphanumeric characters, underscores, and hyphens",
@@ -53,16 +54,17 @@ pub async fn validate_http_integration_tool_name(
         ));
     }
     // A duplicate tool_name would silently shadow an entry at dispatch.
-    if let Ok(existing) = crate::db::get_integrations_for_agent(pool, agent_id).await {
-        if existing
-            .iter()
-            .any(|row| row.config.opt_str("tool_name") == Some(tool_name))
-        {
-            return Err(format!(
-                "You already have an integration with tool_name '{}'",
-                tool_name
-            ));
-        }
+    let existing = crate::db::get_integrations_for_agent(pool, agent_id)
+        .await
+        .map_err(|error| format!("DB error checking tool names: {error}"))?;
+    if existing
+        .iter()
+        .any(|row| row.config.opt_str("tool_name") == Some(tool_name))
+    {
+        return Err(format!(
+            "You already have an integration with tool_name '{}'",
+            tool_name
+        ));
     }
     Ok(())
 }
@@ -242,6 +244,10 @@ async fn call_mcp(
                 ToolResult::Error(msg)
             }
         }
+        Err(crate::mcp::McpError::NotRegistered(_)) => ToolResult::Error(format!(
+            "The MCP server of '{name}' is not connected, so nothing was sent. Saturn may \
+             still be reconnecting it: try again later, or ask the user to check the integration."
+        )),
         Err(e) => ToolResult::Error(format!(
             "MCP call failed (transport / server error): {}. The integration may have \
              crashed or never connected; check its status and recreate if needed.",

@@ -1,6 +1,7 @@
 use crate::common::{
-    anthropic_sse, create_test_agent, create_test_message, fork, llm_requests, run_turn,
-    sse_events, test_app_with_config_and_state, test_config, test_executor, InOrder,
+    agent_row, anthropic_sse, ask_callback, callback_row, create_test_agent, create_test_message,
+    fork, llm_requests, run_turn, sse_events, test_app_with_config_and_state, test_config,
+    test_executor, InOrder,
 };
 use crate::support::attached_integration;
 use genai::chat::ChatRole;
@@ -103,6 +104,34 @@ async fn a_length_stop_continues_within_the_same_turn() {
             first + 3,
             "the turn ends on the answer: {rows:?}"
         );
+    }
+}
+
+/// Whoever asked a fork gets both halves, however long the first one is.
+#[tokio::test]
+async fn a_long_answer_that_was_cut_off_reaches_the_asker_whole() {
+    let first = "first half ".repeat(8_000);
+    for reply in [vec![text(&first)], vec![text(&first), cut_call()]] {
+        let server = server(vec![
+            anthropic_sse(&reply, Some("max_tokens")),
+            anthropic_sse(&[text("second half")], Some("end_turn")),
+        ])
+        .await;
+        let (state, mut ctx) = setup(&server).await;
+        let uploads = tempfile::tempdir().unwrap();
+        ctx.uploads_dir = uploads.path().display().to_string();
+        let pool = &state.pool;
+        let target = create_test_agent(pool, "writer", None).await;
+        let id = fork(pool, "fork", &target, None).await.id;
+        let asker = db::MessageSender::System;
+        let ask = ask_callback(pool, &asker, Some(&id), 60, "all of it?").await;
+        db::set_agent_spawn_callback_id(pool, &id, &ask.id)
+            .await
+            .unwrap();
+        run(&ctx, &agent_row(pool, &id).await).await;
+        let answer = callback_row(pool, &ask.id).await.response_payload.unwrap();
+        assert!(answer.starts_with(first.trim_end()), "{answer:.200}");
+        assert!(answer.ends_with("second half"));
     }
 }
 
@@ -246,12 +275,11 @@ async fn unsigned_thinking_cut_off_is_dropped_before_continuing() {
         replay.iter().all(|m| m["role"] != "assistant"),
         "an empty assistant turn is a 400: {replay:?}"
     );
-    assert!(
-        replay
-            .windows(2)
-            .all(|pair| pair[0]["role"] != pair[1]["role"]),
-        "roles must alternate: {replay:?}"
-    );
+    assert_eq!(replay.len(), 2, "one message for each row: {replay:?}");
+    for (message, text) in replay.iter().zip(["write it all", NOTICE]) {
+        assert_eq!(message["role"], "user", "{replay:?}");
+        assert!(message["content"].to_string().contains(text), "{replay:?}");
+    }
     let stored = db::get_history_messages(&state.pool, &agent.id)
         .await
         .unwrap();
@@ -538,7 +566,8 @@ async fn a_content_filter_ends_the_turn_with_the_notice() {
         assert_eq!(turn.posts, Vec::<Value>::new(), "{case}");
         assert_eq!(turn.requests.len(), requests, "{case}");
         let rows = history(&turn.state.pool, &turn.agent.id).await;
-        assert!(rows.last().unwrap().1.contains(NOTICE), "{case}: {rows:?}");
+        let notice = &rows.last().unwrap().1;
+        assert!(notice.contains("content filter"), "{case}: {rows:?}");
         let said: Vec<_> = rows
             .iter()
             .filter(|(role, _)| role == "Assistant")

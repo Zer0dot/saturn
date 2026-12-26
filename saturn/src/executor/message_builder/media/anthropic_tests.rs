@@ -79,14 +79,9 @@ async fn anthropic_references_unsupported_files_without_document_parts() {
     let names = ["repository.bundle", "archive.tar.gz"];
     for name in names {
         let path = attachment_fixture(name);
-        let (_, outgoing) = split_binary_message(
-            attach(&path),
-            "claude-opus-4-8",
-            "/unused",
-            &[],
-            &[path.to_string_lossy().into_owned()],
-        );
-        send_anthropic_fixture(&client, outgoing).await;
+        let source = path.to_string_lossy().into_owned();
+        let row = row(attach(&path), "claude-opus-4-8", "/unused", &[source]);
+        send_anthropic_fixture(&client, sent(&row)).await;
     }
     let bodies = message_bodies(&server).await;
     assert_eq!(bodies.len(), 2);
@@ -101,7 +96,7 @@ async fn anthropic_references_unsupported_files_without_document_parts() {
 #[test]
 fn unknown_mime_does_not_relabel_pdf_bytes() {
     let part = binary("application/octet-stream", PDF, Some("renamed.bin"));
-    let prepared = prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[]);
+    let prepared = prepared(vec![part], "claude-opus-4-8", "/unused", &[]);
     let reference = prepared[0]
         .as_text()
         .expect("unknown type stays a reference");
@@ -115,7 +110,7 @@ fn anthropic_does_not_trust_pdf_extension_for_binary_bytes() {
     let bytes = include_bytes!("../../../../tests/fixtures/anthropic_attachments/archive.tar.gz");
     let path = write(temp.path(), "not-really.pdf", bytes);
     let part = binary("application/pdf", bytes, Some("not-really.pdf"));
-    let prepared = prepare_binaries_for_provider(
+    let prepared = prepared(
         vec![part],
         "claude-opus-4-8",
         "/unused",
@@ -227,7 +222,7 @@ async fn future_opus_family_and_exception_use_actual_wire_and_source_paths() {
         ("anthropic::claude-opus-10-2", true),
         ("anthropic::claude-opus-10-2-text", false),
     ] {
-        let prepared = prepare_binaries_for_provider(
+        let prepared = prepared(
             attach(Path::new(&source)),
             model,
             uploads.path().to_str().unwrap(),
@@ -258,13 +253,8 @@ async fn uploaded_svg_on_image_capable_anthropic_models_uses_actual_path_referen
         let parts = crate::tools::read_file::read_as_content_parts(&image).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].as_binary().unwrap().content_type, "image/svg+xml");
-        let (_, outgoing) = split_binary_message(
-            parts,
-            model,
-            uploads.path().to_str().unwrap(),
-            &[],
-            std::slice::from_ref(&path),
-        );
+        let uploads = uploads.path().to_str().unwrap();
+        let outgoing = sent(&row(parts, model, uploads, std::slice::from_ref(&path)));
         let reference = outgoing.content.parts()[0].as_text().unwrap();
         assert!(reference.contains(&path), "{model}: {reference}");
         assert!(reference.contains("image/svg+xml"), "{model}: {reference}");

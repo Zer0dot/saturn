@@ -10,6 +10,7 @@ use saturn::config::WorkspaceConfig;
 use saturn::db::{self, Agent, AgentStatus};
 use saturn::events::{EventBus, SystemEvent};
 use saturn::interrupt::{self, InterruptCause, InterruptEntry};
+use saturn::prefix::{notice, NoticeKind};
 use saturn::skills::scout::{self, Review};
 use saturn::tools::{execute_tool, ToolContext, ToolResult};
 use serde_json::{json, Value};
@@ -256,7 +257,11 @@ impl Harness {
         exec(&self.pool, sql, &[&self.parent.id, name]).await;
     }
 
+    /// The receipts in the parent's history, once those due to it are stored.
     async fn receipts(&self) -> Vec<String> {
+        notice::deliver_to_idle(&self.pool, &self.rig.tools.events)
+            .await
+            .unwrap();
         let history = db::get_history_messages(&self.pool, &self.parent.id)
             .await
             .unwrap();
@@ -270,7 +275,7 @@ impl Harness {
 
     async fn block_receipts(&self, block: bool) {
         let sql = if block {
-            "CREATE TRIGGER reject_receipt BEFORE INSERT ON agent_history BEGIN SELECT RAISE(ABORT, 'receipt blocked'); END"
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON pending_notices BEGIN SELECT RAISE(ABORT, 'receipt blocked'); END"
         } else {
             "DROP TRIGGER reject_receipt"
         };
@@ -403,6 +408,77 @@ async fn standalone_attach_then_detach_keeps_both_receipts() {
     assert!(recent
         .iter()
         .any(|(name, rationale, _)| name == "existing" && rationale == "No recurring need"));
+}
+
+/// No tool shows the receipt it leaves, so none may store one either.
+#[tokio::test]
+async fn every_receipt_is_shown_live_behind_the_notices_that_waited() {
+    let h = Harness::new().await;
+    let status = "UPDATE agents SET status = ? WHERE id = ?";
+    exec(&h.pool, status, &["executing", &h.parent.id]).await;
+    let renamed = db::post_notice(&h.pool, &h.parent.id, NoticeKind::Identity, "renamed");
+    assert!(renamed.await.unwrap().is_empty());
+    exec(&h.pool, status, &["idle", &h.parent.id]).await;
+
+    let mut tap = Tap::new(&h.rig.tools.events, &[&h.parent.id]);
+    let mut due = vec!["renamed".to_string()];
+    for (tool, args, receipt) in [
+        (
+            "create_skill",
+            json!({"name": "pin", "description": "d", "body": "one", "force": true}),
+            "created `pin`",
+        ),
+        (
+            "update_skill",
+            json!({"name": "pin", "body": "two"}),
+            "updated `pin`",
+        ),
+        (
+            "recommend_skill",
+            json!({"name": "pin", "reason": "fits"}),
+            "recommended `pin` — fits",
+        ),
+        (
+            "detach_skill",
+            json!({"name": "pin", "rationale": "stale"}),
+            "detached `pin` — stale",
+        ),
+        ("attach_skill", json!({"name": "pin"}), "attached `pin`"),
+    ] {
+        h.backdate("pin").await;
+        h.scout(tool, args).await.ok();
+        assert!(tap.drain_history().is_empty(), "{tool}");
+        h.receipts().await;
+        due.push(format!("[Skill scout] {receipt}"));
+        let shown = tap.drain_history().into_iter();
+        let shown: Vec<_> = shown.map(|row| row["content"][0]["Text"].clone()).collect();
+        assert_eq!(shown, due, "{tool}");
+        due.clear();
+    }
+}
+
+/// The next review must know of it, or it could attach the skill again.
+#[tokio::test]
+async fn a_detach_during_the_parents_turn_is_recent_before_its_receipt_is_stored() {
+    let h = Harness::new().await;
+    let executing = "UPDATE agents SET status = 'executing' WHERE id = ?";
+    for name in ["first", "second"] {
+        h.seed(name).await;
+        h.scout("attach_skill", json!({ "name": name })).await.ok();
+        h.backdate(name).await;
+        let detach = json!({"name": name, "rationale": "stale"});
+        h.scout("detach_skill", detach).await.ok();
+        assert_eq!(
+            h.receipts().await.len(),
+            2,
+            "{name}: a turn has not stored it"
+        );
+        exec(&h.pool, executing, &[&h.parent.id]).await;
+    }
+    let recent = db::list_recent_scout_detaches(&h.pool, &h.parent.id, 10);
+    let recent = recent.await.unwrap();
+    let names: Vec<_> = recent.iter().map(|(name, ..)| name.as_str()).collect();
+    assert_eq!(names, ["second", "first"]);
 }
 
 #[tokio::test]
@@ -542,13 +618,13 @@ async fn recommendation_is_passive_and_does_not_pin_or_fabricate_missing_skills(
     let mut tap = Tap::new(&h.rig.tools.events, &[&h.parent.id]);
     let recommended = h.scout("recommend_skill", args.clone()).await.ok();
     assert_eq!(recommended["status"], "recommended");
-    let event = tap.next().await;
-    assert_eq!(event["type"], "agent_history_updated");
-    assert_eq!(event["agent_id"], h.parent.id);
     assert!(h.attached(name).await.is_none());
     assert_eq!(
         h.receipts().await,
         ["[Skill scout] recommended `verify-changes` — Use for this audit."]
     );
+    let event = tap.next().await;
+    assert_eq!(event["type"], "agent_history_updated");
+    assert_eq!(event["agent_id"], h.parent.id);
     h.parent("recommend_skill", args).await.err();
 }

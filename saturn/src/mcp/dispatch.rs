@@ -5,17 +5,9 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, Tool as McpTool};
 use serde_json::Value as JsonValue;
 
 use super::{McpError, McpSupervisor};
+use crate::db::{self, Integration};
 
 impl McpSupervisor {
-    /// Tool-catalog snapshot, cloned so no lock is held across an await.
-    pub async fn list_tools(&self, integration_id: &str) -> Result<Vec<McpTool>, McpError> {
-        let handles = self.inner.handles.read().await;
-        let handle = handles
-            .get(integration_id)
-            .ok_or_else(|| McpError::NotRegistered(integration_id.to_string()))?;
-        Ok(handle.tools.clone())
-    }
-
     /// Invokes an MCP tool without holding the handle lock across the call.
     pub async fn call_tool(
         &self,
@@ -99,11 +91,6 @@ pub fn translate_tool(t: &McpTool) -> genai::chat::Tool {
     translate_tool_as(&t.name, t)
 }
 
-/// Namespaced as `mcp_{integration}_{tool}`.
-pub fn translate_tool_namespaced(integration_name: &str, t: &McpTool) -> genai::chat::Tool {
-    translate_tool_as(&format!("mcp_{}_{}", integration_name, t.name), t)
-}
-
 /// An agent's namespaced MCP tools. A name two catalogs both produce is
 /// ambiguous: it dispatches to neither and approval fails it closed.
 #[derive(Debug, Default)]
@@ -133,18 +120,14 @@ impl McpNamespace {
         tools.retain(|(name, _, _)| !ambiguous.contains(name));
         Self { tools, ambiguous }
     }
-}
 
-impl McpSupervisor {
-    /// Resolves `rows`' MCP integrations against their live catalogs; rows
-    /// that are not registered contribute no tools.
-    pub async fn namespace(&self, rows: &[crate::db::Integration]) -> McpNamespace {
-        let handles = self.inner.handles.read().await;
+    /// The namespace of `rows` by what each server offered when it last
+    /// connected: a connection that is down takes no tool away.
+    pub fn of(rows: &[Integration]) -> Self {
         let mcp = rows.iter().filter(|row| row.kind == "mcp");
-        McpNamespace::from_catalogs(mcp.filter_map(|row| {
-            let tools = handles.get(&row.id)?.tools.clone();
-            Some((row.id.as_str(), row.title.as_str(), tools))
-        }))
+        Self::from_catalogs(
+            mcp.map(|row| (row.id.as_str(), row.title.as_str(), db::mcp_tools(row))),
+        )
     }
 }
 

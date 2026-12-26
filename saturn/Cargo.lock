@@ -1166,7 +1166,7 @@ dependencies = [
 [[package]]
 name = "genai"
 version = "0.7.7"
-source = "git+https://github.com/Zer0dot/rust-genai.git?rev=8d73371570846dbf483aa7c2f53502f84e73504c#8d73371570846dbf483aa7c2f53502f84e73504c"
+source = "git+https://github.com/Zer0dot/rust-genai.git?rev=d0fd06c25934f471cdb3c77861d5dab5d26c08fe#d0fd06c25934f471cdb3c77861d5dab5d26c08fe"
 dependencies = [
  "base64 0.23.1",
  "bytes",

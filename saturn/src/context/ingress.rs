@@ -1,6 +1,8 @@
-use super::{Cost, RequestAccounting};
-use genai::chat::{ChatMessage, ContentPart, Tool};
+use super::{transcript::json_len, Cost, RequestAccounting};
+use crate::reasoning::is_signed;
+use genai::chat::{Binary, BinarySource, ChatMessage, ChatRole, ContentPart, Tool};
 use sha2::{Digest, Sha256};
+use std::borrow::{Borrow, Cow};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -22,6 +24,28 @@ impl<'a> Archive<'a> {
             Self::Uploads(_) => format!("[File: {filename} (text/plain)]. Use read_upload or read_file"),
             Self::Workspace(root) => format!("{}. Use read_file with current file authorization; if inaccessible, ask the owner to share", root.join(filename).display()),
         }
+    }
+
+    /// Makes the file `filename` hold `bytes`. An intact file is left alone; any
+    /// other is replaced whole, so no reader finds a part and no link is followed.
+    fn keep(self, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
+        use crate::tools::agent_fs::{read_regular, read_upload};
+        let root = self.root();
+        let path = root.join(filename);
+        let kept = match self {
+            Self::Uploads(_) => read_upload(root, &path),
+            Self::Workspace(_) => read_regular(&path),
+        };
+        if kept.is_ok_and(|kept| kept == bytes) {
+            return Ok(());
+        }
+        // Created for its owner alone.
+        let mut file = tempfile::Builder::new()
+            .prefix(".context-")
+            .tempfile_in(root)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.persist(path)?;
+        Ok(())
     }
 }
 
@@ -92,61 +116,50 @@ pub(crate) fn bound_text(
     Ok(format!("{header}{}", &text[..end]))
 }
 
-/// Archives `text`; returns its sha256 and the reference that locates it.
+/// Archives `bytes` under a name made from their sha256; returns both.
+fn archive_bytes(
+    bytes: &[u8],
+    extension: &str,
+    archive: Archive<'_>,
+) -> std::io::Result<(String, String)> {
+    let digest = hex::encode(Sha256::digest(bytes));
+    let filename = format!("context-{digest}.{extension}");
+    crate::tools::agent_fs::with_agent_fs_blocking(None, || archive.keep(&filename, bytes))
+        .map_err(std::io::Error::other)??;
+    Ok((digest, filename))
+}
+
+/// Archives `text`; returns its sha256 and the reference that locates the file.
 fn archive_text(text: &str, archive: Option<Archive<'_>>) -> std::io::Result<(String, String)> {
-    static ARCHIVES: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
-    > = std::sync::LazyLock::new(Default::default);
-    let digest = hex::encode(Sha256::digest(text.as_bytes()));
     let archive = archive
         .ok_or_else(|| std::io::Error::other("oversized context requires an authorized archive"))?;
-    let root = archive.root();
-    let cache = || ARCHIVES.lock().unwrap_or_else(|error| error.into_inner());
-    // File IO stays outside the lock; racing callers adopt the first insert.
-    let filename = crate::tools::agent_fs::with_agent_fs_blocking(None, || {
-        let key = (root.to_string_lossy().into_owned(), digest.clone());
-        let cached = cache().get(&key).cloned();
-        if let Some(filename) = &cached {
-            let path = root.join(filename);
-            let original = match archive {
-                Archive::Uploads(_) => crate::tools::agent_fs::read_upload(root, &path),
-                Archive::Workspace(_) => crate::tools::agent_fs::read_regular(&path),
-            };
-            if original.ok().as_deref() == Some(text.as_bytes()) {
-                return Ok(filename.clone());
-            }
-        }
-        let filename = format!("context-{}-{digest}.txt", uuid::Uuid::new_v4());
-        match archive {
-            Archive::Uploads(_) => {
-                crate::tools::agent_fs::write_upload(root, Path::new(&filename), text.as_bytes())?
-            }
-            Archive::Workspace(_) => {
-                use std::io::Write;
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                options
-                    .open(root.join(&filename))?
-                    .write_all(text.as_bytes())?;
-            }
-        }
-        let mut cache = cache();
-        if let Some(winner) = cache.get(&key).filter(|now| Some(*now) != cached.as_ref()) {
-            return Ok(winner.clone());
-        }
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(key, filename.clone());
-        Ok::<_, std::io::Error>(filename)
-    })
-    .map_err(std::io::Error::other)??;
+    let (digest, filename) = archive_bytes(text.as_bytes(), "txt", archive)?;
     Ok((digest, archive.reference(&filename)))
+}
+
+/// Archives what `binary` embeds, `None` if nothing, and returns its path.
+pub(crate) fn archive_media(
+    binary: &Binary,
+    archive: Archive<'_>,
+) -> std::io::Result<Option<String>> {
+    use base64::Engine;
+    let BinarySource::Base64(encoded) = &binary.source else {
+        return Ok(None);
+    };
+    // The payload itself where it is damaged: no other copy exists.
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .unwrap_or_else(|_| encoded.as_bytes().to_vec());
+    let name = Path::new(binary.name.as_deref().unwrap_or_default());
+    // Uploads are served by extension: a name must not make one a web page.
+    let extension = name
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|_| crate::tools::read_file::is_binary_extension(name))
+        .unwrap_or("bin");
+    let (_, filename) = archive_bytes(&bytes, extension, archive)?;
+    let path = archive.root().join(filename);
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 pub(crate) fn archive_receipt(
@@ -161,12 +174,8 @@ pub(crate) fn archive_receipt(
     ))
 }
 
-fn attachment_receipt(
-    name: &str,
-    text: &str,
-    archive: Option<Archive<'_>>,
-) -> std::io::Result<String> {
-    let (digest, reference) = archive_text(text, archive)?;
+fn attachment_receipt(name: &str, text: &str, archive: Archive<'_>) -> std::io::Result<String> {
+    let (digest, reference) = archive_text(text, Some(archive))?;
     Ok(format!(
         "[Historical text attachment: {name}; {} bytes; sha256={digest}; {reference} explicitly.]",
         text.len()
@@ -201,7 +210,7 @@ fn latest_user_turn(messages: &[ChatMessage]) -> Option<ChatMessage> {
     messages
         .iter()
         .rev()
-        .filter(|message| message.role == genai::chat::ChatRole::User)
+        .filter(|message| message.role == ChatRole::User)
         .find_map(|message| {
             let parts: Vec<ContentPart> = message
                 .content
@@ -221,23 +230,22 @@ fn is_runtime_notice(text: &str) -> bool {
 }
 
 pub(crate) fn compaction_source(messages: &[ChatMessage]) -> std::io::Result<String> {
+    let name = |message| {
+        let text = |file: &str| format!("[Media body omitted from text archive: {file}]");
+        super::name_media(message, text).into_owned()
+    };
+    let mut source: Vec<_> = messages.iter().map(name).collect();
     // Opaque protocol state must never become readable archive or summary text.
-    let mut source = messages.to_vec();
     for message in &mut source {
         let parts = std::mem::take(&mut message.content)
             .into_parts()
             .into_iter()
-            .filter(|part| !crate::reasoning::is_private_part(part))
+            .filter(|part| !(part.is_custom() || part.is_thought_signature()))
             .map(|part| match part {
                 ContentPart::ToolCall(mut call) => {
                     call.thought_signatures = None;
                     ContentPart::ToolCall(call)
                 }
-                ContentPart::Binary(binary) => ContentPart::Text(format!(
-                    "[Media body omitted from text archive: {} ({})]",
-                    binary.name.as_deref().unwrap_or("unnamed"),
-                    binary.content_type
-                )),
                 other => other,
             })
             .collect::<Vec<_>>();
@@ -246,118 +254,264 @@ pub(crate) fn compaction_source(messages: &[ChatMessage]) -> std::io::Result<Str
     serde_json::to_string(&source).map_err(std::io::Error::other)
 }
 
+/// Begins a file that old versions put into the message it came with.
+const INLINE_FILE: &str = "\n--- File: ";
+
+/// Whether `message` holds a file the way old versions stored them.
+pub(crate) fn embeds_files(message: &ChatMessage) -> bool {
+    message.content.parts().iter().any(|part| match part {
+        ContentPart::Binary(binary) => matches!(binary.source, BinarySource::Base64(_)),
+        ContentPart::Text(text) => message.role == ChatRole::User && text.starts_with(INLINE_FILE),
+        _ => false,
+    })
+}
+
+pub(crate) fn json(message: &ChatMessage) -> String {
+    serde_json::to_string(message).unwrap_or_default()
+}
+
+/// Where the last reply starts, with the partial ones before it.
+pub(crate) fn last_reply<M: Borrow<ChatMessage>>(messages: &[M]) -> usize {
+    let is_reply = |message: &M| message.borrow().role == ChatRole::Assistant;
+    let end = messages.iter().rposition(is_reply).map_or(0, |at| at + 1);
+    let before = messages[..end].iter().rposition(|it| !is_reply(it));
+    before.map_or(0, |at| at + 1)
+}
+
+/// Begins what stands for compacted history.
+const SUMMARY: &str = "[COMPACTED HISTORY - ";
+/// Begins it where a compaction still did not fit.
+const CUT: &str = "[COMPACTED HISTORY - cut to a bounded record]\n";
+
+pub(crate) fn is_summary(message: &ChatMessage) -> bool {
+    let text = message.content.first_text();
+    text.is_some_and(|text| text.starts_with(SUMMARY))
+}
+
+pub(crate) fn is_cut(message: &ChatMessage) -> bool {
+    let text = message.content.first_text();
+    text.is_some_and(|text| text.starts_with(CUT))
+}
+
+/// A history row, and the queued message that it delivered.
+#[derive(sqlx::FromRow)]
+pub(crate) struct StoredRow {
+    pub(crate) seq: i64,
+    pub(crate) agent_id: String,
+    message_json: String,
+    from_label: Option<String>,
+    /// Its agent has no stored prompt yet: no request holds it as it is here.
+    pub(crate) unsent: bool,
+    /// Its own agent is a fork.
+    forked: bool,
+    attachments: Option<String>,
+    payload: Option<String>,
+}
+
+impl StoredRow {
+    /// The rows that `agent_id` can see, inherited ones first.
+    pub(crate) async fn all(
+        pool: &sqlx::SqlitePool,
+        agent_id: &str,
+    ) -> Result<Vec<(Self, ChatMessage)>, sqlx::Error> {
+        let rows: Vec<Self> = sqlx::query_as(
+            "SELECT h.seq, h.agent_id, h.message_json, h.from_label, m.attachments, m.payload,
+                    (SELECT ephemeral_parent_id FROM agents WHERE id = h.agent_id)
+                      IS NOT NULL AS forked,
+                    NOT EXISTS (SELECT 1 FROM agent_prefix p WHERE p.agent_id = h.agent_id)
+                      AS unsent
+             FROM agents a JOIN agent_history h ON h.agent_id IN (a.id, a.ephemeral_parent_id)
+             LEFT JOIN messages m ON m.id = h.message_id
+             WHERE a.id = ? AND (h.agent_id = a.id OR h.seq <= a.ephemeral_history_snapshot_rowid)
+             ORDER BY h.agent_id = a.id, h.seq",
+        )
+        .bind(agent_id)
+        .fetch_all(pool)
+        .await?;
+        // Corrupt rows are never sent.
+        let parsed = |row: Self| Some((serde_json::from_str(&row.message_json).ok()?, row));
+        let parsed = rows.into_iter().filter_map(parsed);
+        let mut rows: Vec<_> = parsed.map(|(message, row)| (row, message)).collect();
+        // A fork is not sent what its parent was asked last.
+        let own = rows.partition_point(|(row, _)| row.agent_id != agent_id);
+        let settled = |(row, message): &(Self, ChatMessage)| {
+            crate::history_projection::is_settled(row.from_label.as_deref())
+                && !crate::executor::is_truncation_notice(message)
+        };
+        let seen = rows[..own].iter().rposition(settled);
+        rows.drain(seen.map_or(0, |at| at + 1)..own);
+        Ok(rows)
+    }
+
+    /// Cuts `message`, but not a fork's replies: its asker reads those rows.
+    pub(crate) fn bound(
+        &self,
+        message: &mut ChatMessage,
+        archive: Archive<'_>,
+    ) -> std::io::Result<bool> {
+        let answers = self.forked && message.role == ChatRole::Assistant;
+        bound_parts(message, usize::MAX, Some(archive), answers)
+    }
+
+    /// The stored form and the label of `message` in the place of this row. Its
+    /// readers see what they saw: files that it embeds, if not larger than
+    /// `file_limit`, become uploads.
+    pub(crate) fn rewritten(
+        &self,
+        message: &ChatMessage,
+        uploads_dir: &str,
+        file_limit: usize,
+    ) -> std::io::Result<(String, Option<String>)> {
+        let mut was: serde_json::Value = serde_json::from_str(&self.message_json)?;
+        was["from"] = serde_json::json!(self.from_label);
+        let stored = crate::tools::agent_fs::with_agent_fs_blocking(None, || {
+            crate::history_projection::deliver_files(&mut was, uploads_dir, file_limit)
+        });
+        // GET /history retries the upload.
+        if let Err(error) = stored.map_err(std::io::Error::other).flatten() {
+            tracing::warn!(seq = self.seq, %error, "Embedded file not stored as an upload");
+        }
+        let mut now = serde_json::json!(message);
+        crate::history_projection::carry(&was, &mut now);
+        let label = was["from"].as_str().map(str::to_owned);
+        Ok((now.to_string(), label))
+    }
+
+    /// Stores `json`, the `blobs` that it names and `label` in the place of this
+    /// row, unless the row has changed since or, with `idle`, a turn of its
+    /// agent has begun: that has read it.
+    pub(crate) async fn replace(
+        &self,
+        pool: &sqlx::SqlitePool,
+        json: &str,
+        label: Option<&str>,
+        blobs: &[crate::prefix::media::MediaBlob],
+        idle: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for blob in blobs {
+            crate::db::put_media_blob(&mut *tx, blob).await?;
+        }
+        let updated = sqlx::query(
+            "UPDATE agent_history SET message_json = ?, from_label = ?
+             WHERE seq = ? AND message_json = ?
+               AND (NOT ? OR agent_id IN (SELECT id FROM agents WHERE status = 'idle'))",
+        )
+        .bind(json)
+        .bind(label)
+        .bind(self.seq)
+        .bind(&self.message_json)
+        .bind(idle)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    /// Archives the text files that an old version embedded in `message`, the
+    /// one of this row, and leaves a receipt for each. Only attachments that
+    /// the queued message lists qualify, never what it quotes.
+    pub(crate) fn reference_files(
+        &self,
+        message: &mut ChatMessage,
+        archive: Archive<'_>,
+    ) -> std::io::Result<()> {
+        let (Some(attachments), Some(payload)) = (&self.attachments, &self.payload) else {
+            return Ok(());
+        };
+        if message.role != ChatRole::User {
+            return Ok(());
+        }
+        let paths: Vec<String> = serde_json::from_str(attachments).unwrap_or_default();
+        for part in message.content.iter_mut() {
+            let receipt = match part {
+                ContentPart::Text(text) => {
+                    reference_text_attachment(text, &paths, payload, archive)?
+                }
+                ContentPart::Binary(binary) => reference_binary_text(binary, &paths, archive)?,
+                _ => None,
+            };
+            if let Some(receipt) = receipt {
+                *part = ContentPart::Text(receipt);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The text that the archive file at `path` held, from what readers see of the
+/// rows of `agent_id`: the file goes with the workspace, the rows stay.
+pub(crate) async fn archived_text(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    path: &Path,
+) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let digest = name.strip_prefix("context-")?.strip_suffix(".txt")?;
+    let is_it = |text: &&str| hex::encode(Sha256::digest(text)) == digest;
+    let rows = StoredRow::all(pool, agent_id).await.ok()?;
+    let mut rows = rows
+        .iter()
+        .filter(|(row, _)| row.message_json.contains(digest));
+    rows.find_map(|(row, _)| {
+        let mut entry = serde_json::from_str(&row.message_json).ok()?;
+        let shown = crate::history_projection::take_shown(&mut entry)?;
+        let shown: genai::chat::MessageContent = serde_json::from_value(shown).ok()?;
+        shown.parts().iter().filter_map(text_of).find_map(|text| {
+            let file = inline_file(&text).map(|(_, body)| body);
+            let mut held = [Some(&*text), file].into_iter().flatten();
+            held.find(is_it).map(str::to_owned)
+        })
+    })
+}
+
+/// The path among `paths` of the file called `name`.
+fn path_of<'a>(name: &str, paths: &'a [String]) -> Option<&'a Path> {
+    let mut paths = paths.iter().map(Path::new);
+    paths.find(|path| path.file_name().and_then(|it| it.to_str()) == Some(name))
+}
+
+/// The name and the text of a file that `text` is, as old versions put it.
+fn inline_file(text: &str) -> Option<(&str, &str)> {
+    let (name, body) = text.strip_prefix(INLINE_FILE)?.split_once(" ---\n")?;
+    Some((name, body.strip_suffix("\n--- End file ---")?))
+}
+
 fn reference_text_attachment(
     text: &str,
     paths: &[String],
     payload: &str,
-    archive: Option<Archive<'_>>,
+    archive: Archive<'_>,
 ) -> std::io::Result<Option<String>> {
-    let Some(attachment) = text.strip_prefix("\n--- File: ") else {
-        return Ok(None);
-    };
-    let Some((name, body)) = attachment.split_once(" ---\n") else {
-        return Ok(None);
-    };
-    let Some(body) = body.strip_suffix("\n--- End file ---") else {
-        return Ok(None);
-    };
-    if payload.contains(text)
-        || !paths
-            .iter()
-            .any(|path| Path::new(path).file_name().and_then(|name| name.to_str()) == Some(name))
-    {
-        return Ok(None);
+    match inline_file(text) {
+        Some((name, body)) if !payload.contains(text) && path_of(name, paths).is_some() => {
+            attachment_receipt(name, body, archive).map(Some)
+        }
+        _ => Ok(None),
     }
-    attachment_receipt(name, body, archive).map(Some)
 }
 
-fn automatic_provenance(
-    rows: Vec<(String, String, String)>,
-) -> std::collections::HashMap<String, (String, String)> {
-    let mut provenance = std::collections::HashMap::with_capacity(rows.len());
-    for (original, paths, payload) in rows {
-        let Ok(message) = serde_json::from_str::<ChatMessage>(&original) else {
-            continue;
-        };
-        let Ok(key) = serde_json::to_string(&message) else {
-            continue;
-        };
-        // First match wins: a duplicate later row never replaces the
-        // authoritative paths or payload.
-        provenance.entry(key).or_insert((paths, payload));
-    }
-    provenance
-}
-
-pub(crate) async fn reference_automatic_history(
-    pool: &sqlx::SqlitePool,
-    agent_id: &str,
-    messages: &mut [ChatMessage],
-    archive: Option<Archive<'_>>,
-) -> Result<(), super::CompactionError> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT COALESCE(a.ephemeral_parent_id, a.parent_id) FROM agents a JOIN lineage l ON a.id = l.id WHERE COALESCE(a.ephemeral_parent_id, a.parent_id) IS NOT NULL) SELECT h.message_json, m.attachments, m.payload FROM agent_history h JOIN messages m ON m.id = h.message_id JOIN lineage l ON l.id = h.agent_id WHERE m.attachments IS NOT NULL"
-    ).bind(agent_id).fetch_all(pool).await?;
-    // Canonical typed serialization tolerates JSON key order/omitted None
-    // fields while requiring the complete authoritative message shape.
-    let provenance = automatic_provenance(rows);
-    for message in messages {
-        if message.role != genai::chat::ChatRole::User {
-            continue;
+/// Older versions embedded HTML, XML and other text attachments as binary.
+fn reference_binary_text(
+    binary: &Binary,
+    paths: &[String],
+    archive: Archive<'_>,
+) -> std::io::Result<Option<String>> {
+    use base64::Engine;
+    let name = binary.name.as_deref().unwrap_or_default();
+    let (Some(path), BinarySource::Base64(encoded)) = (path_of(name, paths), &binary.source) else {
+        return Ok(None);
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) else {
+        return Ok(None);
+    };
+    let parts = crate::tools::read_file::attachment_parts_from_bytes(path, bytes.clone());
+    match std::str::from_utf8(&bytes) {
+        Ok(text) if matches!(parts.first(), Some(ContentPart::Text(_))) => {
+            attachment_receipt(name, text, archive).map(Some)
         }
-        let serialized = serde_json::to_string(message).map_err(std::io::Error::other)?;
-        let Some((paths, payload)) = provenance.get(&serialized) else {
-            continue;
-        };
-        let paths: Vec<String> = serde_json::from_str(paths).unwrap_or_default();
-        let mut parts = std::mem::take(&mut message.content).into_parts();
-        for part in &mut parts {
-            match part {
-                ContentPart::Text(text) => {
-                    if let Some(reference) =
-                        reference_text_attachment(text, &paths, payload, archive)?
-                    {
-                        *text = reference;
-                    }
-                }
-                ContentPart::Binary(binary) => {
-                    use base64::Engine;
-                    let Some(name) = binary.name.as_deref() else {
-                        continue;
-                    };
-                    let Some(path) = paths.iter().find(|path| {
-                        Path::new(path).file_name().and_then(|name| name.to_str()) == Some(name)
-                    }) else {
-                        continue;
-                    };
-                    let genai::chat::BinarySource::Base64(encoded) = &binary.source else {
-                        continue;
-                    };
-                    let Ok(bytes) =
-                        base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes())
-                    else {
-                        continue;
-                    };
-                    // Older versions encoded HTML/XML and unknown UTF-8 attachments as binary.
-                    // Only authoritative queued attachments qualify, never explicit tool reads.
-                    let candidate = crate::tools::read_file::attachment_parts_from_bytes(
-                        Path::new(path),
-                        bytes.clone(),
-                    );
-                    if !matches!(candidate.first(), Some(ContentPart::Text(_))) {
-                        continue;
-                    }
-                    let Ok(text) = std::str::from_utf8(&bytes) else {
-                        continue;
-                    };
-                    *part = ContentPart::Text(attachment_receipt(name, text, archive)?);
-                }
-                _ => {}
-            }
-        }
-        message.content = genai::chat::MessageContent::from_parts(parts);
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 /// Bound external parts first, then collapse a reducible aggregate into an
@@ -371,9 +525,9 @@ pub(crate) fn bound_messages(
     // A failed per-part reduction leaves `messages` partly rewritten, and
     // aggregate recovery must archive the complete original.
     let original = messages.clone();
-    match bound_request(messages, &RequestTools::NONE, input_budget, archive) {
+    match bound_request(messages, input_budget, archive) {
         Ok(()) => return Ok(false),
-        Err(error) if original.iter().any(crate::reasoning::has_private_state) => {
+        Err(error) if original.iter().any(is_signed) => {
             *messages = original;
             return Err(error);
         }
@@ -384,7 +538,7 @@ pub(crate) fn bound_messages(
         .ok_or_else(|| std::io::Error::other("aggregate context requires an authorized archive"))?;
     let history = original
         .iter()
-        .filter(|message| message.role != genai::chat::ChatRole::System)
+        .filter(|message| message.role != ChatRole::System)
         .cloned()
         .collect::<Vec<_>>();
     let (text, media) = history_record(
@@ -401,7 +555,7 @@ pub(crate) fn bound_messages(
     parts.extend(media);
     let mut projected = messages
         .iter()
-        .filter(|message| message.role == genai::chat::ChatRole::System)
+        .filter(|message| message.role == ChatRole::System)
         .cloned()
         .collect::<Vec<_>>();
     projected.push(ChatMessage::user(genai::chat::MessageContent::from_parts(
@@ -412,28 +566,25 @@ pub(crate) fn bound_messages(
     Ok(true)
 }
 
-pub(crate) fn bound_request(
+fn bound_request(
     messages: &mut [ChatMessage],
-    tools: &RequestTools,
     input_budget: usize,
     archive: Option<Archive<'_>>,
 ) -> std::io::Result<()> {
     let standing = messages
         .iter()
-        .filter(|message| message.role == genai::chat::ChatRole::System);
+        .filter(|message| message.role == ChatRole::System);
+    let tools = &RequestTools::NONE;
     let bytes = tally(standing.clone().map(Cost::sized), tools).bytes;
-    check_bytes(bytes, input_budget).map_err(|_| std::io::Error::other("standing instructions and tool schemas exceed the selected context application byte bound; reduce mandatory instructions or tool schemas, then retry"))?;
-    let tokens = standing.map(super::message_tokens).sum::<usize>() + tools.tokens;
+    check_bytes(bytes, input_budget).map_err(|_| std::io::Error::other("standing instructions exceed the selected context application byte bound; reduce mandatory instructions, then retry"))?;
+    let tokens = standing.map(super::message_tokens).sum::<usize>();
     if tokens > input_budget {
-        return Err(std::io::Error::other(format!("standing instructions and tool schemas require {tokens} tokens, but the selected model input budget is {input_budget}; select a larger context or reduce instructions/tools, then retry")));
+        return Err(std::io::Error::other(format!("standing instructions require {tokens} tokens, but the selected model input budget is {input_budget}; select a larger context or reduce instructions, then retry")));
     }
     let mut part_budget = input_budget;
     loop {
-        for message in messages
-            .iter_mut()
-            .filter(|message| message.role != genai::chat::ChatRole::System)
-        {
-            bound_parts(message, part_budget, archive)?;
+        for message in messages.iter_mut() {
+            bound_parts(message, part_budget, archive, false)?;
         }
         match check_request_bytes(messages, tools, input_budget) {
             Ok(()) => return Ok(()),
@@ -443,48 +594,80 @@ pub(crate) fn bound_request(
     }
 }
 
-/// `bound_text` over each shrinkable part of one non-system message.
+/// The text of a part that may be cut.
+fn text_of(part: &ContentPart) -> Option<Cow<'_, str>> {
+    match part {
+        ContentPart::Text(text) | ContentPart::ReasoningContent(text) => Some(text.into()),
+        ContentPart::ToolResponse(response) => Some(response.content.as_str().into()),
+        ContentPart::ToolCall(call) => Some(call.fn_arguments.to_string().into()),
+        _ => None,
+    }
+}
+
+/// Whether [`bound_parts`] has anything to cut.
+pub(crate) fn is_oversized(message: &ChatMessage, budget: usize) -> bool {
+    let limit = part_limit(budget);
+    let mut texts = message.content.parts().iter().filter_map(text_of);
+    !is_fixed(message) && texts.any(|text| json_len(&text) > limit)
+}
+
+/// Whether `message` must stay whole: instructions, notices and signed parts.
+fn is_fixed(message: &ChatMessage) -> bool {
+    message.role == ChatRole::System || is_signed(message)
+}
+
+/// `bound_text` over each part of `message`, or all but its text. Returns
+/// whether it cut one.
 pub(crate) fn bound_parts(
     message: &mut ChatMessage,
-    part_budget: usize,
+    budget: usize,
     archive: Option<Archive<'_>>,
-) -> std::io::Result<()> {
-    // Protocol-signed blocks must remain byte-exact, or fail the request bound.
-    if crate::reasoning::has_private_state(message) {
-        return Ok(());
+    keeps_text: bool,
+) -> std::io::Result<bool> {
+    let mut cut = false;
+    if is_fixed(message) {
+        return Ok(cut);
     }
-    let mut parts = std::mem::take(&mut message.content).into_parts();
-    for part in &mut parts {
+    let mut header = None;
+    for part in message.content.iter_mut() {
+        if let ContentPart::Custom(custom) = part {
+            header = custom
+                .data
+                .get_mut("item")
+                .and_then(|item| item.as_object_mut());
+            continue;
+        }
+        let header = header.take();
+        let kept = keeps_text && part.is_text();
+        let Some(text) = text_of(part).filter(|_| !kept) else {
+            continue;
+        };
+        let bounded = bound_text(&text, budget, archive)?;
+        if bounded == *text {
+            continue;
+        }
+        cut = true;
         match part {
-            ContentPart::Text(text) | ContentPart::ReasoningContent(text) => {
-                *text = bound_text(text, part_budget, archive)?;
-            }
-            ContentPart::ToolResponse(response) => {
-                response.content = bound_text(&response.content, part_budget, archive)?
-            }
+            ContentPart::Text(text) | ContentPart::ReasoningContent(text) => *text = bounded,
+            ContentPart::ToolResponse(response) => response.content = bounded,
             ContentPart::ToolCall(call) => {
-                let original = call.fn_arguments.to_string();
-                let bounded = bound_text(&original, part_budget, archive)?;
-                if bounded != original {
-                    call.fn_arguments = serde_json::json!({"bounded_arguments": bounded});
-                }
+                call.fn_arguments = serde_json::json!({ "bounded_arguments": bounded });
+                // It may repeat the arguments as they came.
+                header.map(|item| item.shift_remove("arguments"));
             }
             _ => {}
         }
     }
-    message.content = genai::chat::MessageContent::from_parts(parts);
-    Ok(())
+    Ok(cut)
 }
 
+/// Leaves the standing prompt and one bounded record of all that follows it.
 pub(crate) fn recover_request(
     messages: &mut Vec<ChatMessage>,
     tools: &RequestTools,
     input_budget: usize,
     archive: Archive<'_>,
 ) -> std::io::Result<()> {
-    if check_request(messages, tools, input_budget).is_ok() {
-        return Ok(());
-    }
     // Opaque reasoning is dropped by `compaction_source`, and the projection
     // has no assistant turn a provider would require it for.
     let (text, media) = history_record(
@@ -496,7 +679,7 @@ pub(crate) fn recover_request(
     let mut budget = input_budget;
     loop {
         let excerpt = bound_text(&text, budget, Some(archive))?;
-        let mut parts = vec![ContentPart::Text(excerpt)];
+        let mut parts = vec![ContentPart::Text(format!("{CUT}{excerpt}"))];
         parts.extend(media.iter().cloned());
         let candidate = vec![
             messages[0].clone(),
@@ -543,6 +726,7 @@ pub(crate) fn tally(
 ) -> RequestAccounting {
     let mut request = RequestAccounting {
         history_tokens: 0,
+        media_tokens: 0,
         tool_schema_tokens: tools.tokens,
         native_tool_tokens: 0,
         bytes: tools.bytes,
@@ -616,37 +800,6 @@ mod tests {
     }
 
     #[test]
-    fn provenance_index_preserves_exact_typed_shape_and_first_match() {
-        let original = ChatMessage::user("same authoritative shape");
-        let canonical = serde_json::to_string(&original).unwrap();
-        let index = automatic_provenance(vec![
-            ("malformed".into(), "ignored".into(), "ignored".into()),
-            (
-                serde_json::to_string_pretty(&original).unwrap(),
-                "first-paths".into(),
-                "first-payload".into(),
-            ),
-            (
-                canonical.clone(),
-                "later-paths".into(),
-                "later-payload".into(),
-            ),
-            (
-                serde_json::to_string(&ChatMessage::assistant("same authoritative shape")).unwrap(),
-                "assistant-paths".into(),
-                "assistant-payload".into(),
-            ),
-        ]);
-        assert_eq!(index.len(), 2);
-        assert_eq!(
-            index[&canonical],
-            ("first-paths".into(), "first-payload".into())
-        );
-        assert!(!index
-            .contains_key(&serde_json::to_string(&ChatMessage::user("edited shape")).unwrap()));
-    }
-
-    #[test]
     fn final_accounting_keeps_exact_budget_and_byte_checks() {
         let messages = vec![
             ChatMessage::system("policy"),
@@ -663,6 +816,34 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("byte"));
+    }
+
+    #[test]
+    fn clipped_arguments_leave_no_copy_in_the_header_of_their_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"text": "x".repeat(400_000)});
+        let header = serde_json::json!({"type":"openai_resp_item", "item":{
+            "type":"function_call", "id":"fc_1", "arguments":format!(" {args}")}});
+        let call = ToolCall {
+            call_id: "call".into(),
+            fn_name: "write_file".into(),
+            fn_arguments: args,
+            thought_signatures: None,
+        };
+        let cited = serde_json::json!({"type":"anthropic_text_block", "text_digest":"d",
+            "block":{"type":"text", "text":null, "citations":[{"title":"Source"}]}});
+        let mut message = ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::from_custom(cited.clone(), None),
+            ContentPart::Text("said".into()),
+            ContentPart::from_custom(header, None),
+            ContentPart::ToolCall(call),
+        ]));
+        assert!(is_oversized(&message, 10_000));
+        bound_parts(&mut message, 10_000, uploads_in(&dir), false).unwrap();
+        let stored = json(&message);
+        assert!(stored.len() < 100_000, "{} bytes", stored.len());
+        assert!(stored.contains("fc_1") && stored.contains("bounded_arguments"));
+        assert_eq!(message.content.parts()[0].as_custom().unwrap().data, cited);
     }
 
     fn uploads_in(dir: &tempfile::TempDir) -> Option<Archive<'_>> {
@@ -686,7 +867,7 @@ mod tests {
             genai::chat::MessageContent::from_parts(vec![block]),
         )];
         let original = serde_json::to_value(&messages).unwrap();
-        assert!(bound_request(&mut messages, &RequestTools::NONE, 1024, None).is_err());
+        assert!(bound_request(&mut messages, 1024, None).is_err());
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
     }
 
@@ -699,7 +880,7 @@ mod tests {
             ]),
         )];
         let original = serde_json::to_value(&messages).unwrap();
-        bound_request(&mut messages, &RequestTools::NONE, 1024, None).unwrap();
+        bound_request(&mut messages, 1024, None).unwrap();
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
     }
 
@@ -915,7 +1096,7 @@ mod tests {
         let uploads = tempfile::tempdir().unwrap();
         let original = "print('private script body')\n--- End file ---\nrest of script";
         let text = format!("\n--- File: tiny.py ---\n{original}\n--- End file ---");
-        let archive = uploads_in(&uploads);
+        let archive = uploads_in(&uploads).unwrap();
         let reference = reference_text_attachment(&text, &["tiny.py".into()], "attached", archive)
             .unwrap()
             .unwrap();
@@ -954,6 +1135,27 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("selected model input budget"));
+    }
+
+    #[test]
+    fn parts_that_overflow_only_together_are_all_cut() {
+        let uploads = tempfile::tempdir().unwrap();
+        let budget = 200_000;
+        let text = |index| format!("{index} {}", "word ".repeat(9_000));
+        let mut messages: Vec<_> = (0..25).map(|at| ChatMessage::user(text(at))).collect();
+        assert!(!messages.iter().any(|it| is_oversized(it, budget)));
+        assert!(check_request_bytes(&messages, &RequestTools::NONE, budget).is_err());
+        assert!(!bound_messages(&mut messages, budget, uploads_in(&uploads)).unwrap());
+        check_request_bytes(&messages, &RequestTools::NONE, budget).unwrap();
+        assert_eq!(messages.len(), 25);
+        for message in &messages {
+            assert!(message
+                .content
+                .first_text()
+                .unwrap()
+                .starts_with("[Bounded"));
+        }
+        assert_eq!(archived_files(uploads.path()).len(), 25);
     }
 
     #[test]
@@ -1001,6 +1203,7 @@ mod tests {
 
     #[test]
     fn intact_archives_are_reused_and_changed_or_missing_ones_rewritten() {
+        use std::os::unix::fs::MetadataExt;
         let original = "x".repeat(100_000);
         for uploads in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -1010,24 +1213,36 @@ mod tests {
                 Some(Archive::Workspace(dir.path()))
             };
             let bound = || bound_text(&original, 200_000, archive).unwrap();
-            let only_file = || {
+            let only_file = |excerpt: &str| {
                 let mut files = std::fs::read_dir(dir.path()).unwrap();
                 let path = files.next().unwrap().unwrap().path();
                 assert!(files.next().is_none());
+                assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
                 assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+                assert!(excerpt.contains(path.file_name().unwrap().to_str().unwrap()));
                 path
             };
             let first = bound();
+            let kept = only_file(&first);
+            let written = || std::fs::metadata(&kept).unwrap().ino();
+            let inode = written();
             assert_eq!(bound(), first);
-            let edited = only_file();
-            std::fs::write(&edited, "edited").unwrap();
-            let second = bound();
-            std::fs::remove_file(&edited).unwrap();
-            let missing = only_file();
-            assert!(second.contains(missing.file_name().unwrap().to_str().unwrap()));
-            std::fs::remove_file(&missing).unwrap();
-            let third = bound();
-            assert!(third.contains(only_file().file_name().unwrap().to_str().unwrap()));
+            assert_eq!(written(), inode, "an intact file is left alone");
+
+            std::fs::write(&kept, "edited").unwrap();
+            assert_eq!(bound(), first);
+            only_file(&first);
+
+            std::fs::remove_file(&kept).unwrap();
+            assert_eq!(bound(), first);
+            only_file(&first);
+
+            let elsewhere = tempfile::NamedTempFile::new().unwrap();
+            std::fs::remove_file(&kept).unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), &kept).unwrap();
+            assert_eq!(bound(), first);
+            only_file(&first);
+            assert_eq!(elsewhere.as_file().metadata().unwrap().len(), 0);
         }
     }
 

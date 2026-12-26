@@ -4,7 +4,7 @@
 use super::kit::{call, calls, failure, quick_shells, search, text, Talk, Wire, World};
 use super::replay::{attach, PNG};
 use super::tools::{http_tool, McpServer};
-use super::{cause, pin_skill, verdict, Cause, Part, JOINED, LIFTING, WIRES};
+use super::{cause, pin_skill, verdict, Cause, Part, LIFTING, WIRES};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -28,9 +28,10 @@ enum Op {
     Image,
     Silence,
     Instructions,
+    Move,
 }
 
-const OPS: [Op; 13] = [
+const OPS: [Op; 14] = [
     Op::Parallel,
     Op::ProviderError,
     Op::Rename,
@@ -44,12 +45,12 @@ const OPS: [Op; 13] = [
     Op::Image,
     Op::Silence,
     Op::Instructions,
+    Op::Move,
 ];
 
 /// What those operations run into. The other scenarios require each to show;
 /// here an ordering may hide it.
-const CAUSES: [Cause; 19] = [
-    JOINED,
+const CAUSES: [Cause; 15] = [
     cause("V1", Part::Merged, "tool_use_id"),
     cause("V2", Part::Messages, "Provider error"),
     cause("V2", Part::Messages, "Your name has been changed"),
@@ -59,15 +60,12 @@ const CAUSES: [Cause; 19] = [
     cause("V3", Part::System, "The user attached the skill").on(LIFTING),
     cause("V4", Part::System, "running=true"),
     cause("V7", Part::Messages, "chart-"),
-    cause("V8", Part::Tools, "\"tool_"),
-    cause("V9", Part::Tools, "\"mcp_server_"),
     cause("V11", Part::Merged, "Type: Standard"),
     cause("V12", Part::System, "GitHub is authenticated"),
     cause("V15", Part::System, "`pinned-"),
     cause("V18", Part::Messages, "previous turn ended"),
     cause("V19", Part::System, "You are '"),
     cause("V20", Part::System, "Auto mode reviews"),
-    cause("V27", Part::Thinking, "think-"),
 ];
 
 async fn perform(talk: &mut Talk, op: Op, step: usize) {
@@ -84,7 +82,8 @@ async fn perform(talk: &mut Talk, op: Op, step: usize) {
     let replies = match op {
         Op::Parallel => {
             let look = |query| ("search_agents", json!({ "query": query }));
-            vec![calls(vec![look("left"), look("right")]), text("both")]
+            let both = calls(vec![look("left"), look("right")]);
+            vec![both.saying("Looking twice."), text("both")]
         }
         Op::ProviderError => vec![failure(503), search(), text("found")],
         Op::Rename => {
@@ -144,6 +143,11 @@ async fn perform(talk: &mut Talk, op: Op, step: usize) {
             world.allow_new_prompt();
             plain()
         }
+        Op::Move => {
+            let away = step.is_multiple_of(2);
+            world.move_to(away.then(|| format!("https://host-{step}.test/v1/")));
+            plain()
+        }
     };
     talk.turn(&format!("step {step}"), replies).await;
 }
@@ -157,7 +161,7 @@ async fn converse(wire: Wire, ops: &[Op]) {
         perform(&mut talk, *op, step).await;
     }
     talk.turn("finish", vec![text("done")]).await;
-    verdict(&mut talk, &CAUSES.map(Cause::maskable));
+    verdict(&mut talk, &CAUSES);
 }
 
 #[test]

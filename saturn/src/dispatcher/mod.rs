@@ -400,7 +400,8 @@ struct TurnDeps {
     model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
     scout_tracker: crate::skills::scout::ScoutTracker,
-    skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
+    /// Resolved once: a prompt states it, so a failed read must not move it.
+    uploads_dir: String,
     sync_parked: crate::skills::sync_wait::SyncParked,
     github_token_cache: crate::github_app::GithubTokenCache,
     /// What the dispatcher sleeps on between scans.
@@ -473,7 +474,7 @@ fn build_turn_context(
         context_config: agent_context_config,
         max_output_tokens: agent_max_output_tokens,
         max_output_override: agent_output_override,
-        uploads_dir: canonicalize_uploads_dir(&turn.config.uploads.dir),
+        uploads_dir: turn.uploads_dir.clone(),
         events: turn.events.clone(),
         sandbox: agent_sandbox,
         protected_paths: turn.protected_paths.clone(),
@@ -490,7 +491,6 @@ fn build_turn_context(
         model_context: turn.model_context.clone(),
         discovered_models: turn.discovered_models.clone(),
         scout_tracker: turn.scout_tracker.clone(),
-        skills_prompt_cache: turn.skills_prompt_cache.clone(),
         sync_parked: turn.sync_parked.clone(),
         watcher_runtime: turn.watcher.clone(),
         github_config: turn.config.github.clone(),
@@ -539,6 +539,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
     crate::approval::set_launch_judges(judges);
     let work = Arc::new(Notify::new());
     let turn_deps = TurnDeps {
+        uploads_dir: canonicalize_uploads_dir(&deps.config.uploads.dir),
         pool: deps.pool,
         config: deps.config,
         events: deps.events,
@@ -554,7 +555,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         model_context: deps.model_context,
         discovered_models: deps.discovered_models,
         scout_tracker: crate::skills::scout::new_tracker(),
-        skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
         sync_parked: crate::skills::sync_wait::Parked::waking(work.clone()),
         github_token_cache: crate::github_app::GithubTokenCache::new(),
         work: work.clone(),
@@ -871,6 +871,16 @@ fn rest_after_stop(ctx: &ExecutorContext, agent_id: &str, work: Arc<Notify>) {
     });
 }
 
+/// Stores the notices that were queued after the turn's last append.
+async fn append_late_notices(pool: &SqlitePool, events: &EventBus, agent_id: &str) {
+    match db::append_queued_notices_if_idle(pool, agent_id).await {
+        Ok(notices) => notices.iter().for_each(|(message, row)| {
+            events.emit_history(agent_id, message, "system", row);
+        }),
+        Err(error) => warn!(agent_id, %error, "Queued notices wait for the next turn"),
+    }
+}
+
 /// Resets a turn its worker never settled (e.g. a panic) so it can retry.
 async fn guard_turn(
     handle: tokio::task::JoinHandle<bool>,
@@ -886,7 +896,7 @@ async fn guard_turn(
         interrupt_map.lock().unwrap().remove(&agent_id);
     }
     if settled.unwrap_or(false) {
-        return;
+        return append_late_notices(&pool, &events, &agent_id).await;
     }
     warn!(
         "Agent {} not marked idle by worker (panicked={}), guard resetting",
@@ -905,7 +915,7 @@ async fn guard_turn(
                     &events,
                     SystemEvent::status_changed(&agent_id, AgentStatus::Idle),
                 );
-                return;
+                return append_late_notices(&pool, &events, &agent_id).await;
             }
             Ok(false) => {
                 debug!(
@@ -979,6 +989,36 @@ mod guard_tests {
                 channel_left,
                 "{name}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_turn_leaves_a_notice_queued() {
+        for panics in [false, true] {
+            let pool = crate::test_support::pool().await;
+            let id = crate::test_support::agent(&pool, "told").await.id;
+            let (idle, busy) = (AgentStatus::Idle, AgentStatus::Executing);
+            let started = db::transition_agent_status(&pool, &id, idle, busy).await;
+            assert!(started.unwrap());
+            let (events, _) = EventBus::channel(4);
+            let tap = crate::test_support::tap(&events, &id).await;
+            let kind = crate::prefix::NoticeKind::Identity;
+            let post = crate::prefix::notice::post(&pool, &events, &id, kind, "a late notice");
+            post.await.unwrap();
+            let rows = db::get_history_messages(&pool, &id).await.unwrap();
+            assert!(rows.is_empty(), "it waits for the turn");
+
+            let (turn, ended) = (pool.clone(), id.clone());
+            let handle = tokio::spawn(async move {
+                assert!(!panics, "turn");
+                let ended = db::transition_turn_end_to_idle(&turn, &ended).await;
+                ended.unwrap()
+            });
+            guard_turn(handle, pool.clone(), events, Default::default(), id.clone()).await;
+            let rows = db::get_history_messages(&pool, &id).await.unwrap();
+            assert!(format!("{rows:?}").contains("a late notice"));
+            let emitted = format!("{:?}", crate::test_support::queued(&tap));
+            assert!(emitted.contains("a late notice"), "{emitted}");
         }
     }
 }

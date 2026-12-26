@@ -1,6 +1,6 @@
 use genai::chat::Tool;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) const FIELD: &str = "_task_description";
@@ -24,8 +24,8 @@ pub(crate) fn label(value: &Value) -> Option<String> {
     Some(bounded)
 }
 
-pub(crate) fn decorate(tools: &mut [Tool]) -> HashSet<String> {
-    let mut wrapped = HashSet::new();
+pub(crate) fn decorate(tools: &mut [Tool]) -> BTreeSet<String> {
+    let mut wrapped = BTreeSet::new();
     for tool in tools {
         let Some(schema) = tool.schema.as_mut().and_then(Value::as_object_mut) else {
             continue;
@@ -62,7 +62,7 @@ pub(crate) fn arguments(args: &Value, wrapped: bool) -> Value {
 
 pub(crate) fn labels(
     calls: &[genai::chat::ToolCall],
-    wrapped: &HashSet<String>,
+    wrapped: &BTreeSet<String>,
 ) -> HashMap<String, String> {
     calls
         .iter()

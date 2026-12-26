@@ -4,7 +4,6 @@ use serde_json::Value;
 use crate::components::card::history::items::{
     get_text, get_tool_call, get_tool_response, strip_envelope,
 };
-use crate::helpers::format::truncate_text;
 use crate::models::PendingAttachment;
 use crate::net::api;
 use saturn_app_client::ui::file_markers::{parse_file_markers, FileMarkerToken};
@@ -288,21 +287,6 @@ fn render_object_part(item: &Value, in_array: bool, message_seq: Option<i64>) ->
     }
 }
 
-/// Extract a plain-text preview from content for chips/dividers.
-pub(in crate::components::card::history) fn extract_text_preview(
-    content: &Value,
-    max_len: usize,
-) -> String {
-    let preview = match content {
-        Value::Array(arr) => arr
-            .iter()
-            .find_map(get_text)
-            .map(|t| truncate_text(t, max_len)),
-        _ => get_text(content).map(|t| truncate_text(strip_envelope(t), max_len)),
-    };
-    preview.unwrap_or_default()
-}
-
 /// Render tool call arguments as a compact key/value display.
 pub(in crate::components::card::history) fn render_tool_call_args(content: &Value) -> Element {
     let args_str = get_tool_call(content)
@@ -352,27 +336,6 @@ mod tests {
     use super::*;
     use crate::models::LightboxState;
     use serde_json::json;
-
-    #[test]
-    fn extract_text_preview_strips_envelopes_only_outside_arrays() {
-        let env = "[t]\nFrom: A\nType: Standard\n\nbody";
-        let cases = [
-            (json!([{ "Binary": {} }, { "Text": "hi" }]), 40, "hi"),
-            (json!([{ "Text": env }]), 40, env),
-            (json!(env), 40, "body"),
-            (json!({ "Text": env }), 40, "body"),
-            (json!([{ "Binary": {} }]), 40, ""),
-            (json!(42), 40, ""),
-            (json!("abcdef"), 3, "abc..."),
-        ];
-        for (content, max_len, expected) in cases {
-            assert_eq!(
-                extract_text_preview(&content, max_len),
-                expected,
-                "{content}"
-            );
-        }
-    }
 
     #[test]
     fn parse_inline_file_accepts_only_exact_runtime_frames() {

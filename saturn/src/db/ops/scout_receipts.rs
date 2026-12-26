@@ -1,8 +1,8 @@
-use crate::db::{AppendedHistoryRow, AttachedBy, Skill};
-use genai::chat::{ChatMessage, ChatRole, MessageContent};
+use crate::db::{AttachedBy, Skill};
+use crate::prefix::{notice, NoticeKind};
+use genai::chat::ChatMessage;
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::history::append_runtime_notice_on;
 use super::skills::insert_skill;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,25 +35,22 @@ async fn parent_if_live(
     Ok(live != 0)
 }
 
+/// Only queued: whoever stores it later also shows it to live clients.
 async fn receipt(
     conn: &mut SqliteConnection,
     parent_id: &str,
     action: &str,
     skill_name: &str,
     rationale: Option<&str>,
-) -> Result<(ChatMessage, AppendedHistoryRow), sqlx::Error> {
+) -> Result<(), sqlx::Error> {
+    let skill_name = notice::quoted_name(skill_name);
     let detail = if let Some(rationale) = rationale {
+        let rationale = notice::quoted(rationale, 500);
         format!("[Skill scout] {action} `{skill_name}` — {rationale}")
     } else {
         format!("[Skill scout] {action} `{skill_name}`")
     };
-    let message = ChatMessage {
-        role: ChatRole::System,
-        content: MessageContent::from_text(detail),
-        options: None,
-    };
-    let row = append_runtime_notice_on(conn, parent_id, &message).await?;
-    Ok((message, row))
+    notice::queue_on(conn, parent_id, NoticeKind::Scout, &detail).await
 }
 
 async fn scout_attach(
@@ -74,17 +71,18 @@ async fn scout_attach(
     Ok(result.rows_affected() == 1)
 }
 
-/// A passive recommendation: append a parent-visible receipt but never attach or wake.
+/// A passive recommendation: leave the parent a receipt but never attach or
+/// wake. False when the scout or its parent is gone.
 pub async fn scout_recommend_skill(
     pool: &SqlitePool,
     scout: &str,
     parent: &str,
     name: &str,
     reason: &str,
-) -> Result<Option<(ChatMessage, AppendedHistoryRow)>, sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if !parent_if_live(&mut tx, scout, parent).await? {
-        return Ok(None);
+        return Ok(false);
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM skills WHERE name = ?)")
         .bind(name)
@@ -93,9 +91,9 @@ pub async fn scout_recommend_skill(
     if !exists {
         return Err(sqlx::Error::RowNotFound);
     }
-    let row = receipt(&mut tx, parent, "recommended", name, Some(reason)).await?;
+    receipt(&mut tx, parent, "recommended", name, Some(reason)).await?;
     tx.commit().await?;
-    Ok(Some(row))
+    Ok(true)
 }
 
 pub async fn scout_is_live(
@@ -233,12 +231,22 @@ pub async fn scout_index_skill(
     Ok(Some(autoattached))
 }
 
+/// Newest first; a receipt still in the parent's queue counts.
 pub async fn list_recent_scout_detaches(
     pool: &SqlitePool,
     parent_id: &str,
     limit: i64,
 ) -> Result<Vec<(String, String, i64)>, sqlx::Error> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let queued: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT body, created_at FROM pending_notices
+         WHERE agent_id = ? AND body LIKE '[Skill scout] detached `%'
+         ORDER BY seq DESC LIMIT ?",
+    )
+    .bind(parent_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let stored: Vec<(String, i64)> = sqlx::query_as(
         "SELECT message_json, created_at FROM agent_history
          WHERE agent_id = ? AND from_label = 'system'
          AND message_json LIKE '%[Skill scout] detached `%'
@@ -248,14 +256,15 @@ pub async fn list_recent_scout_detaches(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(json, at)| {
-            let message: ChatMessage = serde_json::from_str(&json).ok()?;
-            let text = message.content.first_text()?;
-            let rest = text.strip_prefix("[Skill scout] detached `")?;
-            let (name, rationale) = rest.split_once("` — ")?;
-            Some((name.to_string(), rationale.to_string(), at))
-        })
-        .collect())
+    let stored = stored.into_iter().filter_map(|(json, at)| {
+        let message: ChatMessage = serde_json::from_str(&json).ok()?;
+        Some((message.content.first_text()?.to_owned(), at))
+    });
+    let detach = |(text, at): (String, i64)| {
+        let rest = text.strip_prefix("[Skill scout] detached `")?;
+        let (name, rationale) = rest.split_once("` — ")?;
+        Some((name.to_string(), rationale.to_string(), at))
+    };
+    let recent = queued.into_iter().chain(stored).filter_map(detach);
+    Ok(recent.take(limit as usize).collect())
 }

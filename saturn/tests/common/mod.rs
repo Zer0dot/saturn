@@ -142,6 +142,7 @@ async fn build_app(
     saturn::watcher::WatcherRuntime,
     AppState,
 ) {
+    saturn::context::panic_on_unsound_requests();
     let mut cfg = with_test_secrets(config.unwrap_or_default());
     // Saving a key lists that provider's models: only a mock URL may answer.
     // Destructured, so that a new URL cannot be left out.

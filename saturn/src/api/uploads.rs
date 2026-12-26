@@ -5,7 +5,6 @@ use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
 
@@ -72,7 +71,7 @@ async fn upload_file(
     // Deduplication and storage both use pinned worker-visible inodes: a
     // pre-existing name is not proof that its bytes are the uploaded bytes.
     let filename = match crate::tools::agent_fs::with_agent_fs(None, move || {
-        store_upload(&root, &store_bytes, &store_ext)
+        crate::tools::agent_fs::store_upload(&root, &store_bytes, &store_ext)
     })
     .await
     {
@@ -104,32 +103,6 @@ async fn upload_file(
             "size_bytes": data.len(),
             "mime_type": mime_type,
         })),
-    ))
-}
-
-/// Called only inside a worker filesystem scope. Content collisions preserve
-/// the original object and select the full digest; unsafe names fail closed.
-pub(super) fn store_upload(root: &Path, bytes: &[u8], extension: &str) -> io::Result<String> {
-    let digest = hex::encode(Sha256::digest(bytes));
-    for stem in [&digest[..16], digest.as_str()] {
-        let filename = format!("{stem}.{extension}");
-        let path = root.join(&filename);
-        match crate::tools::agent_fs::read_upload(root, &path) {
-            Ok(existing) if existing == bytes => return Ok(filename),
-            Ok(_) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        crate::tools::agent_fs::write_upload(root, Path::new(&filename), bytes)?;
-        // Recheck the securely opened inode, never a canonicalized core path.
-        if crate::tools::agent_fs::read_upload(root, &path)? == bytes {
-            return Ok(filename);
-        }
-        return Err(io::Error::other("stored upload contents changed"));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "upload digest name contains different bytes",
     ))
 }
 

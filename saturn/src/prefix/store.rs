@@ -1,7 +1,8 @@
 //! The one way to get an agent's system prompt and tools for a request.
-use super::{Sent, ToolSet};
-use crate::db::{self, Instructions, NewPrefix, PrefixRow};
+use super::ToolSet;
+use crate::db::{self, Committed, Instructions, NewPrefix, PrefixRow};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
@@ -37,6 +38,16 @@ pub struct Prefix {
     pub sent: Option<Sent>,
 }
 
+/// The last request an epoch sent, digested, to detect a prefix that changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub adapter: String,
+    /// Projected messages the chain covers.
+    pub len: i64,
+    /// Rolling digest over the tools and those messages, the prompt first.
+    pub chain: String,
+}
+
 /// A prefix built from live state, to be stored.
 pub struct Rendered {
     pub system: String,
@@ -44,7 +55,49 @@ pub struct Rendered {
     pub baked: Baked,
 }
 
+impl Sent {
+    /// Hex digits of the rolling digest kept for the tools and each message.
+    const LINK: usize = 8;
+
+    /// Of a request to `adapter`, from the digests of its tools and messages.
+    pub(crate) fn of<'a>(adapter: String, parts: impl Iterator<Item = &'a [u8; 32]>) -> Self {
+        let (mut rolling, mut chain, mut len) = (Sha256::new(), String::new(), -1);
+        for part in parts {
+            rolling.update(part);
+            chain.push_str(&hex::encode(rolling.clone().finalize())[..Self::LINK]);
+            len += 1;
+        }
+        Self {
+            adapter,
+            len,
+            chain,
+        }
+    }
+
+    /// The first part of this that `now` changes or lacks. Other adapters get
+    /// other bytes, so nothing is said about them.
+    pub(crate) fn changed_in(&self, now: &Self) -> Option<String> {
+        if self.adapter != now.adapter || now.chain.starts_with(&self.chain) {
+            return None;
+        }
+        let [was, is] = [self, now].map(|sent| sent.chain.as_bytes().chunks(Self::LINK));
+        let links = was.zip(is);
+        let kept = links.take_while(|(was, is)| was == is).count();
+        let message = kept.checked_sub(1);
+        Some(message.map_or("tools".into(), |index| format!("message {index}")))
+    }
+}
+
 impl Prefix {
+    /// The agent's epoch as it stands; none when it has no readable one.
+    pub(crate) async fn stored(
+        pool: &SqlitePool,
+        agent_id: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let row = db::get_prefix(pool, agent_id).await?;
+        Ok(row.and_then(|row| Self::from_row(row).ok()))
+    }
+
     fn from_row(row: PrefixRow) -> std::io::Result<Self> {
         let sent = match (row.sent_adapter, row.sent_len, row.sent_chain) {
             (Some(adapter), Some(len), Some(chain)) => Some(Sent {
@@ -82,12 +135,29 @@ where
     F: Fn(Instructions) -> Fut,
     Fut: std::future::Future<Output = Result<Rendered, E>>,
 {
+    let ensured = ensure_if(pool, agent_id, false, render).await?;
+    Ok(ensured.expect("no turn keeps its own epoch from starting"))
+}
+
+/// [`ensure`], which with `idle` serves another agent: `None` when it needs a
+/// new epoch but a turn of `agent_id` runs, which will start that itself.
+pub(crate) async fn ensure_if<E, F, Fut>(
+    pool: &SqlitePool,
+    agent_id: &str,
+    idle: bool,
+    render: F,
+) -> Result<Option<Prefix>, E>
+where
+    E: From<sqlx::Error> + From<std::io::Error>,
+    F: Fn(Instructions) -> Fut,
+    Fut: std::future::Future<Output = Result<Rendered, E>>,
+{
     loop {
         let row = db::get_prefix(pool, agent_id).await?;
         let instructions = db::prefix_instructions(pool, agent_id).await?;
         let seen = row.as_ref().map(|row| row.epoch);
         if let Some(row) = row.filter(|row| row.instructions_digest == instructions.digest()) {
-            return Ok(Prefix::from_row(row)?);
+            return Ok(Some(Prefix::from_row(row)?));
         }
         let rendered = render(instructions.clone()).await?;
         let new = NewPrefix {
@@ -95,8 +165,11 @@ where
             system: &rendered.system,
             tools: &rendered.tools.to_body().map_err(std::io::Error::from)?,
             baked: &rendered.baked,
+            idle,
         };
-        db::commit_prefix(pool, agent_id, seen, new).await?;
+        if db::commit_prefix(pool, agent_id, seen, new).await? == Committed::Busy {
+            return Ok(None);
+        }
     }
 }
 
@@ -137,6 +210,37 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// A fork renders for `id`, whose status is `status` by the time it is done.
+    async fn ensure_for_fork(pool: &SqlitePool, id: &str, status: &str) -> Option<Prefix> {
+        let ensured = ensure_if(pool, id, true, |_| async {
+            sqlx::query("UPDATE agents SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            Ok::<_, ExecutorError>(rendered("shared"))
+        });
+        ensured.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_epoch_is_started_for_another_agent_whose_turn_began() {
+        let pool = test_support::pool().await;
+        let id = &test_support::agent(&pool, "parent").await.id;
+        assert!(ensure_for_fork(&pool, id, "executing").await.is_none());
+        assert!(db::get_prefix(&pool, id).await.unwrap().is_none());
+        let first = ensure_for_fork(&pool, id, "idle").await.unwrap();
+
+        db::set_setting(&pool, "system_prompt_addendum", "edited")
+            .await
+            .unwrap();
+        assert!(ensure_for_fork(&pool, id, "executing").await.is_none());
+        let kept = db::get_prefix(&pool, id).await.unwrap().unwrap();
+        assert_eq!(kept.epoch, first.epoch);
+        let edited = ensure_for_fork(&pool, id, "idle").await.unwrap();
+        assert!(edited.epoch > first.epoch);
     }
 
     #[tokio::test]
@@ -244,6 +348,28 @@ mod tests {
             .unwrap();
         let edited = ensure_counting(&pool, &id, &calls).await;
         assert_eq!(&*edited.system, "edited||1");
+    }
+
+    #[test]
+    fn the_first_part_that_changed_is_named() {
+        let digest = |text: &str| Sha256::digest(text).into();
+        let sent = |adapter: &str, tool: &str, texts: &[&str]| {
+            let texts = texts.iter().copied();
+            let parts: Vec<_> = std::iter::once(tool).chain(texts).map(digest).collect();
+            Sent::of(adapter.into(), parts.iter())
+        };
+        let last = sent("a", "ping", &["one", "two"]);
+        assert_eq!(last.len, 2);
+        for (now, changed) in [
+            (sent("a", "ping", &["one", "two"]), None),
+            (sent("a", "ping", &["one", "two", "three"]), None),
+            (sent("a", "ping", &["one", "2", "three"]), Some("message 1")),
+            (sent("a", "ping", &["one"]), Some("message 1")),
+            (sent("a", "pong", &["one", "two"]), Some("tools")),
+            (sent("b", "pong", &["2"]), None),
+        ] {
+            assert_eq!(last.changed_in(&now).as_deref(), changed, "{now:?}");
+        }
     }
 
     #[tokio::test]
