@@ -39,9 +39,10 @@ fn known(id: &str) -> Option<&'static str> {
 
 const WIRES: [Wire; 4] = [Wire::Anthropic, Wire::Responses, Wire::Chat, Wire::Gemini];
 
-const ALL_WIRES: [Wire; 6] = [
+const ALL_WIRES: [Wire; 7] = [
     Wire::Anthropic,
     Wire::Responses,
+    Wire::Codex,
     Wire::Chat,
     Wire::Gemini,
     Wire::DeepSeek,

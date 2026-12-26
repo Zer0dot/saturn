@@ -12,6 +12,7 @@ use saturn::executor::ExecutorContext;
 use saturn::interrupt::{register_turn_model, InterruptCause};
 use saturn::model_discovery::DiscoveredModel;
 use saturn::provider_keys::ProviderName;
+use saturn::user_store_sync::UserStoreSync;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, TryLockError};
@@ -187,6 +188,7 @@ impl World {
             base_url: format!("{}/backend/", self.issuer.uri()),
             issuer: self.issuer.uri(),
         });
+        state.user_store = UserStoreSync::for_state(&state).await.unwrap();
         let api = Api::login(&saturn::api::router(state.clone()), "owner").await;
         saturn::api::heal_broken_tiers(&state).await;
         let ctx = self.executor(&state, "groq::unused");
@@ -999,6 +1001,30 @@ async fn a_slug_dropped_mid_turn_stops_the_turn_on_its_own_account() {
         world.replies.lock().unwrap().clear();
         world.turn(&home, &dropped, HOUSE).await;
         world.turn(&home, &kept, codex("at-2")).await;
+    }
+}
+
+/// A token that Codex refuses is renewed in the turn, whose model may be gone
+/// by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_token_is_renewed_and_the_key_never_steps_in() {
+    for kept in [true, false] {
+        let world = World::new().await;
+        let home = world.home().await;
+        world.serve("at-1", &["gpt-5.5"]);
+        home.sign_in().await;
+        let agent = home.agent(Some(CODEX55)).await;
+        world.serve("at-2", &[if kept { "gpt-5.5" } else { "gpt-5.4" }]);
+        let refused = vec![ResponseTemplate::new(401)];
+        world.start(&home, &agent, refused).await;
+        if kept {
+            home.settled(&agent).await;
+            let paid = [codex("at-1"), codex("at-2")];
+            assert_paid(&world.paid(&agent).await, &paid);
+        } else {
+            home.assert_stopped(&agent).await;
+            assert_paid(&world.paid(&agent).await, &[codex("at-1")]);
+        }
     }
 }
 

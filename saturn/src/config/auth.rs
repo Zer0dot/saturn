@@ -161,6 +161,22 @@ impl Destination {
         SENDING.scope(self.clone(), call).await
     }
 
+    /// Whether this is the Codex backend of a ChatGPT sign-in.
+    pub fn is_codex(&self) -> bool {
+        let endpoint = self.endpoint.as_deref();
+        endpoint.is_some_and(crate::codex_oauth::is_endpoint)
+    }
+
+    /// The ChatGPT account that owns the token sent to Codex, if known.
+    pub fn codex_account(&self) -> Option<&str> {
+        self.account.as_deref().filter(|_| self.is_codex())
+    }
+
+    pub fn codex_token(&self) -> Option<String> {
+        let auth = self.auth.as_ref().filter(|_| self.is_codex())?;
+        auth.single_key_value().ok()
+    }
+
     /// Keyed digest of the endpoint and, where private state belongs to an
     /// account, of that account.
     fn binding_id(&self, install_key: &str) -> Option<String> {

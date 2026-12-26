@@ -5,7 +5,7 @@ use super::{is_thinking, Canon, Rebuild, Seen, Wire};
 use crate::common::{anthropic_sse, drain, openai_chat_sse, openai_tool_call, sse_events};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use saturn::context::count_tokens;
@@ -75,7 +75,7 @@ impl Seal {
         let mut seal = Self::new(canon);
         let mut invalid = Vec::new();
         for (i, message) in canon.messages.iter().enumerate() {
-            if wire == Wire::Responses {
+            if wire.is_responses() {
                 if message["type"] != "reasoning" {
                     seal.hash.update(message.to_string());
                 } else if !seal.accepts(message["encrypted_content"].as_str().unwrap()) {
@@ -303,7 +303,9 @@ impl Reply {
         }
         let named = |index: usize| format!("call_{}", first_id + index);
         match wire {
-            Wire::Anthropic | Wire::Responses => unreachable!("sealed answers stream apart"),
+            Wire::Anthropic | Wire::Responses | Wire::Codex => {
+                unreachable!("sealed answers stream apart")
+            }
             Wire::Gemini => {
                 let mut parts = Vec::new();
                 if !self.text.is_empty() {
@@ -423,6 +425,8 @@ pub(super) struct Desk {
     pub compacting: bool,
     /// The requests for a compaction summary.
     pub summaries: Vec<String>,
+    /// The `session-id` of each request.
+    pub sessions: Vec<Option<String>>,
     /// What the next approval judge awaits before it allows its call.
     pub judging: Option<Hook>,
     pub calls: usize,
@@ -493,10 +497,10 @@ impl Desk {
             return (refuse(400, error), None);
         }
         let mut sealed = None;
-        if matches!(wire, Wire::Anthropic | Wire::Responses) {
+        if wire == Wire::Anthropic || wire.is_responses() {
             let (seal, invalid) = Seal::read(wire, &Canon::of(wire, &seen.body));
             let mode = &seen.body["thinking"]["block_binding"]["prefix_mismatch_behavior"];
-            seen.stale = wire == Wire::Responses && !invalid.is_empty();
+            seen.stale = wire.is_responses() && !invalid.is_empty();
             let strict = wire == Wire::Anthropic && mode != "drop_block";
             if let Some(path) = invalid.first().filter(|_| strict) {
                 let message = format!(
@@ -527,7 +531,7 @@ impl Desk {
             (count_tokens(&seen.body.to_string()) as f64 * ratio) as usize
         });
         let stream = match sealed {
-            Some((seal, invalid)) if wire == Wire::Responses && reply.raw.is_none() => {
+            Some((seal, invalid)) if wire.is_responses() && reply.raw.is_none() => {
                 let items = reply.items(seal, first_id);
                 let removed: Vec<Value> = invalid
                     .iter()
@@ -586,7 +590,7 @@ fn event_stream(body: impl IntoResponse) -> Response {
 /// An answer of `text` alone in `wire`'s reply shape.
 fn completion(wire: Wire, streams: bool, text: &str) -> Response {
     if streams {
-        assert_eq!(wire, Wire::Responses, "no other summary is streamed");
+        assert!(wire.is_responses(), "no other summary is streamed");
         let said = json!({"type":"message", "id":"msg_summary", "role":"assistant",
             "status":"completed", "content":[{"type":"output_text", "text":text}]});
         return event_stream(sse_events(&response_events(&[said], &[])));
@@ -597,7 +601,7 @@ fn completion(wire: Wire, streams: bool, text: &str) -> Response {
             "stop_reason":"end_turn", "usage":{"input_tokens":1, "output_tokens":2}}),
         Wire::Gemini => json!({"candidates":[{"finishReason":"STOP",
             "content":{"role":"model", "parts":[{"text":text}]}}]}),
-        Wire::Responses => json!({"id":"summary", "status":"completed", "model":"gpt-5.6",
+        _ if wire.is_responses() => json!({"id":"summary", "status":"completed", "model":"gpt-5.6",
             "output":[{"type":"message", "id":"msg_summary", "role":"assistant",
                 "content":[{"type":"output_text", "text":text}]}]}),
         _ => json!({"id":"summary", "object":"chat.completion", "model":"fixture",
@@ -607,9 +611,19 @@ fn completion(wire: Wire, streams: bool, text: &str) -> Response {
     axum::Json(body).into_response()
 }
 
-pub(super) async fn answer(State(desk): State<Arc<Mutex<Desk>>>, body: String) -> Response {
+pub(super) async fn answer(
+    State(desk): State<Arc<Mutex<Desk>>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let body = serde_json::from_str(&body).unwrap();
-    let (response, hook) = desk.lock().unwrap().receive(body);
+    let session = headers.get("session-id");
+    let (response, hook) = {
+        let mut desk = desk.lock().unwrap();
+        desk.sessions
+            .push(session.map(|id| id.to_str().unwrap().into()));
+        desk.receive(body)
+    };
     if let Some(hook) = hook {
         hook.await;
     }

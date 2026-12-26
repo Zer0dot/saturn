@@ -195,6 +195,7 @@ pub fn test_executor(state: &AppState, model: &str, endpoint: &str) -> ExecutorC
         models_overrides: state.models_overrides.clone(),
         model_context: Default::default(),
         discovered_models: Default::default(),
+        user_store: state.user_store.clone(),
         scout_tracker: saturn::skills::scout::new_tracker(),
         sync_parked: saturn::skills::sync_wait::new_parked(),
         watcher_runtime: state.watcher.clone(),

@@ -527,16 +527,23 @@ async fn reasoning_that_openai_leaves_out_is_logged_once() {
     let (log, _guard) = Log::capture();
     let pool = test_support::pool().await;
     let server = MockServer::start().await;
-    for (reason, is_old, level) in [
-        ("turn_boundary", false, "DEBUG"),
-        ("model_mismatch", false, "INFO"),
-        ("prefix_mismatch", true, "INFO"),
-        ("prefix_mismatch", false, "ERROR"),
-        ("organization_mismatch", false, "ERROR"),
-        ("end_user_mismatch", false, "ERROR"),
-        ("something_new", false, "ERROR"),
+    let (key, codex) = ("gpt-5.6", "openai_resp::gpt-5.6");
+    let sign_in = config::ModelOverride {
+        endpoint: Some(crate::codex_oauth::BASE_URL.into()),
+        account_id: Some("acct-1".into()),
+        ..Default::default()
+    };
+    for (model, reason, is_old, level) in [
+        (key, "turn_boundary", false, "DEBUG"),
+        (key, "model_mismatch", false, "INFO"),
+        (key, "prefix_mismatch", true, "INFO"),
+        (key, "prefix_mismatch", false, "ERROR"),
+        (codex, "prefix_mismatch", false, "ERROR"),
+        (key, "organization_mismatch", false, "ERROR"),
+        (key, "end_user_mismatch", false, "ERROR"),
+        (key, "something_new", false, "ERROR"),
     ] {
-        let agent = test_support::agent(&pool, &format!("{reason} {is_old}")).await;
+        let agent = test_support::agent(&pool, &format!("{model} {reason} {is_old}")).await;
         let thought = |id: &str| json!({"type":"reasoning", "id":id, "summary":[], "encrypted_content":"opaque-thought"});
         if is_old {
             let thought = genai::chat::ContentPart::from_custom(thought("rs_old"), None);
@@ -570,7 +577,10 @@ async fn reasoning_that_openai_leaves_out_is_logged_once() {
             .await;
         let (_tx, rx) = watch::channel(None);
         for _ in 0..3 {
-            let turn = executor(&pool, &server, "gpt-5.6");
+            let turn = executor(&pool, &server, model);
+            let overrides = &turn.models_overrides;
+            let entry = (codex.to_string(), sign_in.clone());
+            overrides.write().unwrap().extend([entry]);
             queue(&pool, &agent.id).await;
             turn.execute(agent.clone(), rx.clone()).await.unwrap();
         }

@@ -1,9 +1,11 @@
 use crate::approval::{self, ApprovalCtx, CallScope, ClassifierModel, JudgeSource, OwnedApproval};
 use crate::authorization::scout;
+use crate::config::{resolve_destination, Destination};
 use crate::db::{self, Agent, AgentStatus};
 use crate::interrupt::InterruptCause;
 use crate::provider_keys::{ProviderKeys, ProviderName};
 use crate::tools::ToolContext;
+use crate::user_store_sync::UserStoreSync;
 use genai::chat::ChatMessage;
 use serde_json::Value;
 use std::future::Future;
@@ -15,13 +17,22 @@ use uuid::Uuid;
 use super::ExecutorContext;
 
 /// Live model registries a judge's routing and context window are read from.
-#[derive(Clone)]
-struct ModelState {
+#[derive(Clone, Default)]
+pub struct ModelState {
     keys: Arc<RwLock<ProviderKeys>>,
     overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
     context: Arc<RwLock<crate::config::ModelContextOverrides>>,
     discovered: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
     config: Arc<crate::config::Config>,
+    pub(crate) user_store: UserStoreSync,
+}
+
+impl ModelState {
+    /// Where a call to `model` goes now, and as whom.
+    pub(crate) fn destination(&self, model: &str) -> Destination {
+        let key = self.config.credentials.key.as_deref().unwrap_or_default();
+        resolve_destination(&read(&self.overrides), &self.keys, key, model)
+    }
 }
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -64,9 +75,10 @@ fn classifier_for(
             approval::classifier::UNKNOWN_CONTEXT_TOKENS
         },
     );
-    let mut classifier = ClassifierModel::new(client.clone(), model.to_string(), provider)
-        .with_endpoint(endpoint.as_deref())
-        .with_context_tokens(context_tokens);
+    let mut classifier =
+        ClassifierModel::new(client.clone(), model.to_string(), provider, state.clone())
+            .with_endpoint(endpoint.as_deref())
+            .with_context_tokens(context_tokens);
     if let Some(effort) = scout_effort {
         let options = super::provider_chat_options(
             effort,
@@ -172,6 +184,7 @@ pub fn launch_classifiers(
         context,
         discovered,
         config,
+        user_store: UserStoreSync::disabled(),
     };
     let scouts: scout::Factory = {
         let (tiers, client, state) = (tiers.clone(), client.clone(), state.clone());
@@ -197,6 +210,7 @@ impl ExecutorContext {
             context: self.model_context.clone(),
             discovered: self.discovered_models.clone(),
             config: self.config.clone(),
+            user_store: self.user_store.clone(),
         }
     }
 
@@ -411,10 +425,7 @@ mod tests {
         }
         let state = ModelState {
             keys: Arc::new(RwLock::new(keys)),
-            overrides: Default::default(),
-            context: Default::default(),
-            discovered: Default::default(),
-            config: Default::default(),
+            ..Default::default()
         };
         (genai::Client::new().unwrap(), state)
     }

@@ -349,7 +349,10 @@ impl RetryScope {
         }
     }
 
-    async fn wait(self, rx: &mut watch::Receiver<Option<InterruptCause>>) -> InterruptCause {
+    pub(super) async fn wait(
+        self,
+        rx: &mut watch::Receiver<Option<InterruptCause>>,
+    ) -> InterruptCause {
         rx.wait_for(|signal| self.interrupt(*signal).is_some())
             .await
             .ok()

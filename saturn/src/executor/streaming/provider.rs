@@ -5,7 +5,8 @@ use crate::config::Destination;
 use crate::context::Transcript;
 use crate::db::Agent;
 use crate::events::{self, SystemEvent};
-use crate::executor::llm_retry::{self, latched_interrupt, RetryState};
+use crate::executor::codex_transport::{refuses_token, Renewal, TurnState};
+use crate::executor::llm_retry::{self, latched_interrupt, RetryScope, RetryState};
 use crate::executor::turn_log::Row;
 use crate::executor::utilities::{is_refusal_stop, partial_turn_to_save};
 use crate::executor::{prompt_cache, reasoning_summary, ExecutorContext, ExecutorError};
@@ -27,6 +28,7 @@ pub(super) struct ProviderRequest<'a> {
     pub(super) prefix: &'a mut Prefix,
     pub(super) destination: Destination,
     pub(super) options: ChatOptions,
+    pub(super) turn_state: &'a mut TurnState,
     pub(super) tool_round: u32,
     pub(super) counted_tokens: usize,
 }
@@ -95,7 +97,11 @@ impl ExecutorContext {
         };
         let speaks_responses = crate::config::uses_openai_responses(&self.model);
         let removals = speaks_responses.then(|| Report::observe(&mut request.options));
+        request
+            .turn_state
+            .observe(&mut request.options, &request.destination);
         let mut summary_refusal = None;
+        let mut renewed = false;
         loop {
             if let Some(cause) = latched_interrupt(interrupt_rx) {
                 self.emit_interrupt_notice(&agent.id, cause).await?;
@@ -106,6 +112,7 @@ impl ExecutorContext {
                 return Ok(ProviderRound::Rebuild);
             }
             request.destination = now;
+            request.turn_state.replay(&mut request.options);
             if !matches!(binding, Binding::Off) {
                 if let Some(error) = self.check_provider_key_or_error(agent) {
                     return Err(error);
@@ -162,6 +169,20 @@ impl ExecutorContext {
                 ProviderAttempt::Failed(failure) => failure,
             };
             let cause = match failure {
+                ExecutorError::Llm(error)
+                    if !renewed && refuses_token(&error, &request.destination) =>
+                {
+                    renewed = true;
+                    warn!(agent_id = %agent.id, "Codex refused the ChatGPT token; renewing it");
+                    let refused = &request.destination;
+                    let renewal = self.renew_codex_token(refused, RetryScope::Turn, interrupt_rx);
+                    match renewal.await {
+                        Renewal::Retry => None,
+                        Renewal::Interrupted(cause) => Some(cause),
+                        Renewal::SignedOut => return Err(ExecutorError::CodexSignedOut),
+                        Renewal::Failed => return Err(error.into()),
+                    }
+                }
                 ExecutorError::Llm(error) => {
                     let refused = self.drop_refused_summary(&error, &mut request.options);
                     if refused.is_some() {
@@ -196,7 +217,7 @@ impl ExecutorContext {
                         error,
                         retry,
                         interrupt_rx,
-                        llm_retry::RetryScope::Turn,
+                        RetryScope::Turn,
                     )
                     .await?
                 }

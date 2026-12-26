@@ -7,6 +7,7 @@ mod approval_eval_cases;
 
 mod ask_exchange;
 mod authorization;
+mod codex_transport;
 mod compaction_options;
 mod compaction_support;
 mod compaction_tail;

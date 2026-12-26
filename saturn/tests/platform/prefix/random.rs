@@ -1,7 +1,8 @@
 //! Combinations: any order of the changes the other scenarios make one by one.
 //! Workstreams are left out: a member only sees messages tagged for it.
 
-use super::kit::{call, calls, failure, quick_shells, search, text, Talk, Wire, World};
+use super::kit::{blocks, call, calls, failure, quick_shells, search, text, Talk, Wire, World};
+use super::openai::{look, said, thought, LEFT, RIGHT};
 use super::replay::{attach, PNG};
 use super::tools::{http_tool, McpServer};
 use super::{cause, pin_skill, verdict, Cause, Part, LIFTING, WIRES};
@@ -13,7 +14,7 @@ use saturn::credentials::encrypt;
 use saturn::db;
 use serde_json::json;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     Parallel,
     ProviderError,
@@ -29,9 +30,11 @@ enum Op {
     Silence,
     Instructions,
     Move,
+    Items,
+    Account,
 }
 
-const OPS: [Op; 14] = [
+const OPS: [Op; 16] = [
     Op::Parallel,
     Op::ProviderError,
     Op::Rename,
@@ -46,6 +49,8 @@ const OPS: [Op; 14] = [
     Op::Silence,
     Op::Instructions,
     Op::Move,
+    Op::Items,
+    Op::Account,
 ];
 
 /// What those operations run into. The other scenarios require each to show;
@@ -68,7 +73,7 @@ const CAUSES: [Cause; 15] = [
     cause("V20", Part::System, "Auto mode reviews"),
 ];
 
-async fn perform(talk: &mut Talk, op: Op, step: usize) {
+async fn perform(talk: &mut Talk, wire: Wire, op: Op, step: usize) {
     let world = talk.world.clone();
     let pool = &world.state.pool;
     let agent = format!("/api/v1/agents/{}", talk.id);
@@ -148,6 +153,22 @@ async fn perform(talk: &mut Talk, op: Op, step: usize) {
             world.move_to(away.then(|| format!("https://host-{step}.test/v1/")));
             plain()
         }
+        Op::Items if wire.is_responses() => {
+            let mut note = said(&format!("note-{step}"), "Looking twice.");
+            note["phase"] = json!("commentary");
+            let calls = [("left", LEFT), ("right", RIGHT)];
+            let mut round = vec![thought(), note, thought()];
+            round.extend(calls.map(|(id, args)| look(&format!("{id}-{step}"), args)));
+            vec![blocks(round), text("both")]
+        }
+        Op::Account if wire == Wire::Codex => {
+            world.switch(Wire::Responses);
+            talk.turn("on the key", plain()).await;
+            world.switch(wire);
+            world.sign_in(["acct-1", "acct-2"][step % 2], &format!("token-{step}"));
+            plain()
+        }
+        Op::Items | Op::Account => plain(),
     };
     talk.turn(&format!("step {step}"), replies).await;
 }
@@ -158,7 +179,7 @@ async fn converse(wire: Wire, ops: &[Op]) {
     world.private_workspaces();
     let mut talk = world.agent("Busy").await;
     for (step, op) in ops.iter().enumerate() {
-        perform(&mut talk, *op, step).await;
+        perform(&mut talk, wire, *op, step).await;
     }
     talk.turn("finish", vec![text("done")]).await;
     verdict(&mut talk, &CAUSES);
@@ -168,7 +189,7 @@ async fn converse(wire: Wire, ops: &[Op]) {
 fn s22_random_orderings_stay_append_only() {
     // Fixed seed: a failure must reproduce, and CI must not flake.
     let config = Config {
-        cases: 8,
+        cases: 14,
         max_shrink_iters: 32,
         failure_persistence: None,
         ..Config::default()
@@ -176,12 +197,21 @@ fn s22_random_orderings_stay_append_only() {
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let orders = prop::collection::vec(select(OPS.as_slice()), 4..8);
-    let ran = TestRunner::new_with_rng(config, rng).run(
-        &(select(WIRES.as_slice()), orders),
-        |(wire, ops)| {
-            runtime.block_on(converse(wire, &ops));
-            Ok(())
-        },
-    );
+    // Codex alone runs each operation in full.
+    let wires = [&[Wire::Codex; 3][..], &WIRES].concat();
+    let on_codex = std::cell::RefCell::new(Vec::new());
+    let ran = TestRunner::new_with_rng(config, rng).run(&(select(wires), orders), |(wire, ops)| {
+        runtime.block_on(converse(wire, &ops));
+        if wire == Wire::Codex {
+            on_codex.borrow_mut().extend(ops);
+        }
+        Ok(())
+    });
     ran.unwrap();
+    for op in [Op::Items, Op::Account] {
+        assert!(
+            on_codex.borrow().contains(&op),
+            "the seed never drew {op:?}"
+        );
+    }
 }

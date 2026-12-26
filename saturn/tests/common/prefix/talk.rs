@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use saturn::api::AppState;
-use saturn::config::Config;
+use saturn::codex_oauth::BASE_URL as CODEX;
+use saturn::config::{Config, ModelOverride, ModelOverridesMap};
 use saturn::context::calibration::{reading_agent, TokenRatio};
 use saturn::db::{self, Agent};
 use saturn::executor::{ExecutorContext, ExecutorError};
@@ -18,18 +19,22 @@ use saturn::provider_keys::ProviderName;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// Sends every provider call to `uri`, keeping OpenAI's official endpoint in
-/// the target so its explicit cache breakpoints stay on the wire.
-fn client(uri: &str) -> genai::Client {
+/// the target so its explicit cache breakpoints stay on the wire. A model of a
+/// ChatGPT sign-in gets none, but headers, which such a target would drop.
+fn client(uri: &str, overrides: Arc<RwLock<ModelOverridesMap>>) -> genai::Client {
     let uri = uri.to_string();
     let resolver =
         ServiceTargetResolver::from_resolver_fn(move |mut target: genai::ServiceTarget| {
+            let overrides = overrides.read().unwrap();
+            let entry = overrides.get(&*target.model.model_name);
+            let signed_in = entry.is_some_and(|it| it.account_id.is_some());
             let path = match target.model.adapter_kind {
                 AdapterKind::OpenAI => "chat/completions",
-                AdapterKind::OpenAIResp => "responses",
+                AdapterKind::OpenAIResp if !signed_in => "responses",
                 _ => {
                     target.endpoint = Endpoint::from_owned(format!("{uri}/"));
                     target.auth = AuthData::from_single("test-key");
@@ -112,6 +117,16 @@ impl World {
             let mut keys = state.provider_keys.write().unwrap();
             keys.set(provider, "test-key".into());
         }
+        if wire == Wire::Codex {
+            let sign_in = ModelOverride {
+                endpoint: Some(CODEX.into()),
+                resolved_key: Some("token-1".into()),
+                account_id: Some("acct-1".into()),
+                ..Default::default()
+            };
+            let mut overrides = state.models_overrides.write().unwrap();
+            overrides.insert(wire.model().into(), sign_in);
+        }
         let desk = Arc::new(Mutex::new(Desk {
             wire,
             agent: String::new(),
@@ -123,6 +138,7 @@ impl World {
             demands_reasoning: false,
             compacting: false,
             summaries: Vec::new(),
+            sessions: Vec::new(),
             judging: None,
             calls: 0,
         }));
@@ -216,9 +232,29 @@ impl World {
     pub fn move_to(&self, endpoint: Option<String>) {
         let mut desk = self.desk.lock().unwrap();
         desk.moved = true;
+        let own = (desk.wire == Wire::Codex).then(|| CODEX.to_string());
+        self.route(desk.wire, |entry| entry.endpoint = endpoint.or(own));
+    }
+
+    /// Signs in to ChatGPT with `token` of `account`. The next request may
+    /// differ as after [`Self::move_to`].
+    pub fn sign_in(&self, account: &str, token: &str) {
+        self.desk.lock().unwrap().moved = true;
+        self.route(Wire::Codex, |entry| {
+            entry.account_id = Some(account.into());
+            entry.resolved_key = Some(token.into());
+        });
+    }
+
+    /// Edits where requests for `wire`'s model go, and with which credential.
+    pub fn route(&self, wire: Wire, edit: impl FnOnce(&mut ModelOverride)) {
         let mut overrides = self.state.models_overrides.write().unwrap();
-        let entry = overrides.entry(desk.wire.model().into()).or_default();
-        entry.endpoint = endpoint;
+        edit(overrides.entry(wire.model().into()).or_default());
+    }
+
+    /// The `session-id` of each request since the last call.
+    pub fn sessions(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.desk.lock().unwrap().sessions)
     }
 
     /// From now on DeepSeek and Moonshot refuse a tool call without reasoning.
@@ -249,7 +285,7 @@ impl World {
         let model = self.desk.lock().unwrap().wire.model();
         let process = self.process.lock().unwrap();
         let mut ctx = ExecutorContext {
-            client: client(&self.uri),
+            client: client(&self.uri, self.state.models_overrides.clone()),
             reasoning_effort: Arc::new("high".into()),
             workspace_config: process.workspace.clone(),
             scout_tracker: process.scouts.clone(),
@@ -398,7 +434,7 @@ impl Talk {
         let mut talk = self.continued_by(&self.id);
         for seen in &mut talk.seen {
             let rows = match seen.wire {
-                Wire::Responses => seen.body["input"].as_array_mut(),
+                wire if wire.is_responses() => seen.body["input"].as_array_mut(),
                 _ => seen.body["messages"].as_array_mut(),
             };
             let rows = rows.unwrap();

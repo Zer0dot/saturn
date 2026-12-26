@@ -30,6 +30,8 @@ const WIRE_PROTOCOL: &str = "openai_resp";
 const LISTENER_POLL: Duration = Duration::from_secs(1);
 /// Ceiling on one listener's life, drain included; must exceed the login TTL.
 const LISTENER_DRAIN_MAX: Duration = Duration::from_secs(660);
+/// Outlasts the token and catalog requests of a live lease holder.
+const LEASE_PATIENCE: Duration = Duration::from_secs(75);
 /// Renew this far ahead of expiry so a turn never starts on a dying token.
 const REFRESH_SKEW_SECS: i64 = 300;
 
@@ -45,6 +47,8 @@ pub struct CodexLoginState {
     endpoints: Arc<codex_oauth::Endpoints>,
     /// Manual refreshes are rate-limited to one provider request at a time.
     model_refresh: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a token that Codex refused is renewed.
+    renewal: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CodexLoginState {
@@ -415,7 +419,7 @@ async fn complete_login(
         return Err(CompleteError::NoRefreshToken);
     };
     let origin = Origin::SignIn { logout_epoch };
-    match persist_and_sync(app, &tokens, &refresh_token, origin).await {
+    match persist_and_sync(app, &tokens, &refresh_token, None, origin).await {
         Ok(true) => Ok(Completion::SignedIn),
         Ok(false) => Ok(Completion::SignedOutMeanwhile),
         Err(e) => {
@@ -517,13 +521,15 @@ enum Origin<'a> {
 
 /// Stores credential and catalog in one transaction; `Ok(false)` means the
 /// login was signed out or replaced meanwhile and nothing was written.
+/// `account` is the one known before `tokens`, which may name none.
 async fn persist_and_sync(
     app: &AppState,
     tokens: &codex_oauth::TokenSet,
     refresh_token: &str,
+    account: Option<&str>,
     origin: Origin<'_>,
 ) -> Result<bool, db::SaveLoginError> {
-    let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, &tokens.access_token).await;
+    let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, tokens, account).await;
     let previous = db::managed_model_ids(&app.pool, MANAGED_BY).await?;
     // Fallback slugs only seed a first login: a stored catalog keeps its pins.
     let models = match origin {
@@ -716,7 +722,8 @@ async fn refresh_models(
                 .saturating_sub(chrono::Utc::now().timestamp()),
         }
     };
-    let models = codex_oauth::fetch_models(&state.codex_login.endpoints, &tokens.access_token)
+    let account = auth.account_id.as_deref();
+    let models = codex_oauth::fetch_models(&state.codex_login.endpoints, &tokens, account)
         .await
         .ok_or_else(catalog_failed)?;
     let models = filter_reserved_models(&state, models);
@@ -799,14 +806,37 @@ pub async fn run_refresh_loop(state: AppState) {
 /// One refresh tick. `Ok(false)` covers every outcome but a reached issuer:
 /// nothing stored, nothing due, flagged, or the attempt failed.
 pub async fn refresh_if_due(state: &AppState) -> Result<bool, sqlx::Error> {
-    oauth_common::with_refresh_lease(&state.pool, "codex", refresh_leased(state)).await
+    let refresh = refresh_leased(state, None);
+    oauth_common::with_refresh_lease(&state.pool, "codex", Duration::ZERO, refresh).await
 }
 
-async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
+/// Renews the stored token before its expiry if Codex refused it. Turns that
+/// were refused together share one attempt, whatever comes of it.
+pub(crate) async fn renew_refused(state: &AppState, refused: &str) -> Result<(), sqlx::Error> {
+    let Ok(_renewal) = state.codex_login.renewal.try_lock() else {
+        drop(state.codex_login.renewal.lock().await);
+        return Ok(());
+    };
+    let refresh = refresh_leased(state, Some(refused));
+    oauth_common::with_refresh_lease(&state.pool, "codex", LEASE_PATIENCE, refresh)
+        .await
+        .map(drop)
+}
+
+/// Renews a token that is about to expire or is the `refused` one.
+async fn refresh_leased(state: &AppState, refused: Option<&str>) -> Result<bool, sqlx::Error> {
     let Some(auth) = db::get_codex_auth(&state.pool).await? else {
         return Ok(false);
     };
-    if !should_attempt_refresh(&auth, chrono::Utc::now().timestamp()) {
+    let due = match refused {
+        Some(refused) => {
+            let (pool, key) = (&state.pool, &state.credential_key);
+            let stored = db::get_managed_provider_access_token(pool, key, MANAGED_BY).await?;
+            !auth.refresh_failed && stored.as_deref() == Some(refused)
+        }
+        None => should_attempt_refresh(&auth, chrono::Utc::now().timestamp()),
+    };
+    if !due {
         return Ok(false);
     }
     let Some((refresh_token, generation)) =
@@ -822,7 +852,8 @@ async fn refresh_leased(state: &AppState) -> Result<bool, sqlx::Error> {
             let origin = Origin::Refresh {
                 generation: &generation,
             };
-            match persist_and_sync(state, &tokens, &next_refresh, origin).await {
+            let account = auth.account_id.as_deref();
+            match persist_and_sync(state, &tokens, &next_refresh, account, origin).await {
                 Ok(_) => Ok(true),
                 // The stored catalog and pins were kept; the next tick retries.
                 Err(db::SaveLoginError::CatalogCollisionExhausted) => {

@@ -5,7 +5,7 @@
 //! store's generation counter (one indexed read) and reloads on a change.
 //! GitHub and web-search state is read on use; only GitHub snapshots drop here.
 
-use crate::api::AppState;
+use crate::api::{auth_codex, AppState};
 use crate::db;
 use crate::model_discovery::DISCOVERY_PROVIDERS;
 use crate::provider_keys::ProviderName;
@@ -57,6 +57,21 @@ impl UserStoreSync {
         if let Err(error) = inner.clone().refresh().await {
             tracing::warn!(%error, "user store refresh failed; keeping current credential state");
         }
+    }
+
+    /// Has the ChatGPT token that Codex refused renewed, unless some runtime
+    /// already did, and loads the result.
+    pub(crate) async fn renew_codex_token(&self, refused: String) {
+        let Some(inner) = self.0.clone() else { return };
+        let sync = self.clone();
+        // A stopped turn must not drop a refresh token the issuer just rotated.
+        let renewal = tokio::spawn(async move {
+            if let Err(error) = auth_codex::renew_refused(&inner.state, &refused).await {
+                tracing::warn!(%error, "codex token renewal failed");
+            }
+            sync.refresh().await;
+        });
+        let _ = renewal.await;
     }
 }
 

@@ -13,6 +13,7 @@ use self::calibration::TokenRatio;
 use crate::config::Destination;
 use crate::db;
 use crate::events::{self, EventBus, SystemEvent};
+use crate::executor::codex_transport::refuses_token;
 use crate::executor::llm_retry::{retry_operation, RetryScope};
 use crate::interrupt::InterruptCause;
 use crate::prefix::media::{replace_media, Blobs, MediaNote, Weight, NOT_SENT};
@@ -549,7 +550,7 @@ pub(crate) async fn compact_history_with_reconciliation(
         || async {
             let now = route.map(|route| (route.now)());
             if now.as_ref().map(|now| &now.binding) != route.map(|route| &route.destination.binding) {
-                return Ok(None);
+                return Ok(Err(CompactionError::DestinationChanged));
             }
             let call = async {
                 Ok::<_, CompactionError>(if pretail.is_empty() {
@@ -562,7 +563,13 @@ pub(crate) async fn compact_history_with_reconciliation(
                 })
             };
             let (summary, stop_reason) = match now {
-                Some(now) => now.send(call).await?,
+                Some(now) => match now.send(call).await {
+                    // The caller has a new token to get before a retry.
+                    Err(CompactionError::Llm(error)) if refuses_token(&error, &now) => {
+                        return Ok(Err(error.into()))
+                    }
+                    answer => answer?,
+                },
                 None => call.await?,
             };
             if crate::executor::is_refusal_stop(stop_reason.as_ref()) {
@@ -572,9 +579,9 @@ pub(crate) async fn compact_history_with_reconciliation(
                 return Err(CompactionError::Truncated { reserved: chat_options.max_tokens });
             }
             let summary = summary.filter(|text| !text.trim().is_empty());
-            summary.map(Some).ok_or(CompactionError::NoSummary)
+            summary.map(Ok).ok_or(CompactionError::NoSummary)
         },
-    ).await?.ok_or(CompactionError::DestinationChanged)?;
+    ).await??;
 
     summary_text = ingress::bound_text(&summary_text, ingress_budget, archive)?;
     if let Some(reference) = source_receipt {
@@ -912,6 +919,8 @@ pub enum CompactionError {
     Database(#[from] sqlx::Error),
     #[error("LLM error: {}", crate::executor::llm_retry::error_detail(.0))]
     Llm(#[from] genai::Error),
+    #[error("{}", crate::executor::ExecutorError::CodexSignedOut)]
+    CodexSignedOut,
     #[error("compaction input exceeds model budget ({tokens} tokens, {budget} available); no summary request sent")]
     SummaryInputTooLarge { tokens: usize, budget: usize },
     #[error("the model's destination changed during compaction")]

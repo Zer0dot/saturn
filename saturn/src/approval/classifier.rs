@@ -1,6 +1,8 @@
 //! Judgment of concrete risk and scoped permission after static rules.
 
 use super::{fail_closed, Authority, Decision, DecisionSource};
+use crate::executor::codex_transport::{refuses_token, renew_token, with_account};
+use crate::executor::ModelState;
 use futures::future::BoxFuture;
 use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatRole, ContentPart, ToolCall};
 use std::time::Duration;
@@ -34,6 +36,7 @@ pub struct ClassifierModel {
     pub context_tokens: usize,
     /// Options for a provider that rejects the reasoning-off or effort sent.
     pub fallback: Option<ChatOptions>,
+    live: ModelState,
 }
 
 impl ClassifierModel {
@@ -43,6 +46,7 @@ impl ClassifierModel {
         client: genai::Client,
         model: String,
         provider: Option<crate::provider_keys::ProviderName>,
+        live: ModelState,
     ) -> Self {
         let options = |effort| {
             crate::executor::provider_chat_options(
@@ -61,6 +65,7 @@ impl ClassifierModel {
             context_tokens: UNKNOWN_CONTEXT_TOKENS,
             fallback: Some(options(if bare_openai { "" } else { "off" })),
             model,
+            live,
         }
     }
 
@@ -452,19 +457,32 @@ async fn attempt(
     prompt: &Prompt,
     options: &ChatOptions,
 ) -> Result<Reply, genai::Error> {
-    let request = ChatRequest::new(vec![ChatMessage::user(prompt.user.clone())])
-        .with_system(prompt.system.clone());
-    if crate::context::requires_streaming(&model.model) {
-        return crate::context::stream_summary(&model.client, &model.model, request, options).await;
+    let route = || model.live.destination(&model.model);
+    let mut renewed = false;
+    loop {
+        let to = route();
+        let options = with_account(options.clone(), &to);
+        let request = ChatRequest::new(vec![ChatMessage::user(prompt.user.clone())])
+            .with_system(prompt.system.clone());
+        let (client, name) = (&model.client, &model.model);
+        let call = async {
+            if crate::context::requires_streaming(name) {
+                return crate::context::stream_summary(client, name, request, &options).await;
+            }
+            let response = client.exec_chat(name, request, Some(&options)).await?;
+            let text = response.first_text().map(str::to_string);
+            Ok((text, response.stop_reason))
+        };
+        match to.send(call).await {
+            Err(error) if !renewed && refuses_token(&error, &to) => {
+                renewed = true;
+                if !renew_token(&model.live.user_store, &to, route).await {
+                    return Err(error);
+                }
+            }
+            reply => return reply,
+        }
     }
-    let response = model
-        .client
-        .exec_chat(&model.model, request, Some(options))
-        .await?;
-    Ok((
-        response.first_text().map(str::to_string),
-        response.stop_reason,
-    ))
 }
 
 /// Models that refused the primary options; later calls go straight to the
@@ -725,7 +743,7 @@ mod tests {
             ))
             .build()
             .unwrap();
-        let model = ClassifierModel::new(client, "gpt-4o-mini".into(), None);
+        let model = ClassifierModel::new(client, "gpt-4o-mini".into(), None, Default::default());
         let prompt = communication_content_prompt(&body);
         let nonce = &prompt.nonce;
         let result = complete(&model, prompt.clone()).await;
@@ -782,6 +800,7 @@ mod tests {
             genai::Client::builder().build().unwrap(),
             "openai_resp::gpt-6.1-terra".into(),
             None,
+            Default::default(),
         );
         assert_eq!(model.options.temperature, None);
     }

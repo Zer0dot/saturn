@@ -166,7 +166,7 @@ async fn user_message(pool: &sqlx::SqlitePool, to: &str, text: &str) {
 
 fn classifier(server: &MockServer, model: &str) -> approval::ClassifierModel {
     let client = llm_client(&format!("{}/", server.uri()));
-    approval::ClassifierModel::new(client, model.into(), None)
+    approval::ClassifierModel::new(client, model.into(), None, Default::default())
 }
 
 async fn judge(model: &approval::ClassifierModel) -> approval::Decision {

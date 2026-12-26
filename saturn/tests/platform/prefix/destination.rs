@@ -91,8 +91,8 @@ async fn a_move_between_two_tool_rounds_leaves_the_first_one_behind() {
         let sent = talk.seen.iter().map(|it| Canon::of(wire, &it.body));
         let sent: Vec<bool> = sent.map(|sent| private(&sent.messages)).collect();
         assert_eq!(sent, [false, false, wire != Wire::Chat], "{wire:?}");
-        // The kit follows the replies themselves only on these two wires.
-        let followed = matches!(wire, Wire::Anthropic | Wire::Responses);
+        // The kit follows the replies themselves only on these wires.
+        let followed = wire == Wire::Anthropic || wire.is_responses();
         let lost = vec![1; followed as usize];
         assert_eq!(changed(&talk), lost, "{wire:?}");
     }
@@ -229,8 +229,9 @@ async fn s50_a_fork_of_an_upgraded_conversation_goes_on_without_a_400() {
 }
 
 /// The wires that replay reasoning from before an upgrade.
-const REPLAYING: [Wire; 4] = [
+const REPLAYING: [Wire; 5] = [
     Wire::Responses,
+    Wire::Codex,
     Wire::Gemini,
     Wire::DeepSeek,
     Wire::Moonshot,

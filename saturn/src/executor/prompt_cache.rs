@@ -1,3 +1,5 @@
+use super::codex_transport::with_account;
+use crate::config::Destination;
 use genai::adapter::AdapterKind;
 use genai::chat::{CacheControl, ChatMessage, ChatOptions, ChatRole, Usage};
 
@@ -36,7 +38,7 @@ pub(crate) fn with_cache_breakpoints(mut messages: Vec<ChatMessage>) -> Vec<Chat
 pub(super) fn with_affinity(
     mut options: ChatOptions,
     model: &str,
-    endpoint: Option<&str>,
+    destination: &Destination,
     identity: &str,
 ) -> ChatOptions {
     if !matches!(
@@ -45,8 +47,8 @@ pub(super) fn with_affinity(
     ) {
         return options;
     }
-    let codex = endpoint.is_some_and(crate::codex_oauth::is_endpoint);
-    let public = endpoint.is_none_or(|endpoint| {
+    let codex = destination.is_codex();
+    let public = destination.endpoint.as_ref().is_none_or(|endpoint| {
         reqwest::Url::parse(endpoint).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.host_str() == Some("api.openai.com")
@@ -62,7 +64,7 @@ pub(super) fn with_affinity(
             .get_or_insert_default()
             .merge(("session-id", identity));
     }
-    options
+    with_account(options, destination)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,7 +86,19 @@ impl CacheUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{resolve_destination, ModelOverride};
     use genai::chat::{MessageContent, PromptTokensDetails, ToolResponse};
+
+    /// `model` at `endpoint`, with the token of `acct-1`.
+    fn at(model: &str, endpoint: Option<&str>) -> Destination {
+        let entry = ModelOverride {
+            endpoint: endpoint.map(str::to_owned),
+            account_id: Some("acct-1".into()),
+            ..Default::default()
+        };
+        let overrides = [(model.to_owned(), entry)].into();
+        resolve_destination(&overrides, &Default::default(), "install", model)
+    }
 
     fn marked(messages: &[ChatMessage]) -> Vec<usize> {
         messages
@@ -160,7 +174,8 @@ mod tests {
     fn cache_affinity_is_stable_and_scoped_to_official_openai_endpoints() {
         for model in ["gpt-5.5", "openai_resp::gpt-5.6"] {
             for endpoint in [None, Some("https://api.openai.com/v1/")] {
-                let options = with_affinity(ChatOptions::default(), model, endpoint, "agent-1");
+                let to = at(model, endpoint);
+                let options = with_affinity(ChatOptions::default(), model, &to, "agent-1");
                 assert_eq!(options.prompt_cache_key.as_deref(), Some("agent-1"));
                 assert!(options.extra_headers.is_none());
             }
@@ -169,13 +184,15 @@ mod tests {
                 "https://api.openai.com.attacker.example/v1/",
                 "http://api.openai.com/v1/",
             ] {
-                let options =
-                    with_affinity(ChatOptions::default(), model, Some(endpoint), "agent-1");
+                let to = at(model, Some(endpoint));
+                let options = with_affinity(ChatOptions::default(), model, &to, "agent-1");
                 assert!(options.prompt_cache_key.is_none());
                 assert!(options.extra_headers.is_none());
             }
         }
-        let options = with_affinity(ChatOptions::default(), "claude-opus-4-8", None, "agent-1");
+        let claude = "claude-opus-4-8";
+        let to = at(claude, None);
+        let options = with_affinity(ChatOptions::default(), claude, &to, "agent-1");
         assert!(options.prompt_cache_key.is_none());
     }
 
@@ -187,7 +204,7 @@ mod tests {
         let options = with_affinity(
             options,
             "openai_resp::gpt-5.5",
-            Some(crate::codex_oauth::BASE_URL),
+            &at("openai_resp::gpt-5.5", Some(crate::codex_oauth::BASE_URL)),
             "agent-1",
         );
         assert_eq!(options.prompt_cache_key.as_deref(), Some("agent-1"));
@@ -195,6 +212,9 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(name, value)| name == "session-id" && value == "agent-1"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "chatgpt-account-id" && value == "acct-1"));
         assert!(headers
             .iter()
             .any(|(name, value)| name == "existing" && value == "value"));
@@ -242,7 +262,7 @@ mod tests {
         let options = with_affinity(
             ChatOptions::default().with_capture_usage(true),
             "openai_resp::gpt-5.6",
-            None,
+            &at("openai_resp::gpt-5.6", None),
             "agent-1",
         );
         let client = Client::new().unwrap();

@@ -153,6 +153,14 @@ impl Rig {
             .count()
     }
 
+    /// The account that each catalog GET named.
+    async fn catalog_accounts(&self) -> Vec<String> {
+        let requests = self.issuer.received_requests().await.unwrap();
+        let gets = requests.iter().filter(|r| r.method.as_str() == "GET");
+        gets.map(|r| r.headers["chatgpt-account-id"].to_str().unwrap().into())
+            .collect()
+    }
+
     async fn seed(&self, models: &[&str]) -> String {
         seed_connected(self.pool(), models).await
     }
@@ -572,6 +580,25 @@ async fn a_due_credential_is_refreshed_in_place() {
         Some("at-fresh"),
         "dispatch must pick up the renewed access token"
     );
+}
+
+/// Whoever fetches the catalog names the account its token belongs to; where
+/// the issuer does not repeat it, that is the stored one.
+#[tokio::test]
+async fn the_catalog_is_fetched_for_the_account_of_the_token() {
+    let renewed = json!({"access_token": "at-fresh", "expires_in": 3600});
+    let renewed = ResponseTemplate::new(200).set_body_json(renewed);
+    let rig = Rig::serving(renewed, vec![catalog(Some(&["gpt-5.5"]))]).await;
+    rig.seed(&["gpt-5.5"]).await;
+    refresh_models(&rig.api().await).await.ok();
+    rig.expire().await;
+    assert!(rig.refresh_if_due().await);
+    assert_eq!(rig.catalog_accounts().await, ["acct-1"; 2]);
+
+    let rig = Rig::new(Some(&["gpt-5.5"])).await;
+    rig.seed(&["gpt-5.5"]).await;
+    rig.callback("the-code", &rig.begin()).await;
+    assert_eq!(rig.catalog_accounts().await, ["acct-fake"]);
 }
 
 /// A catalog blip on the refresh tick must leave the stored models alone —

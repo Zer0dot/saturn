@@ -205,6 +205,7 @@ async fn turn_rig(pool: SqlitePool) -> (TurnDeps, ResolvedTiers, Arc<SandboxPoli
         models_overrides,
         model_context: Default::default(),
         discovered_models: Default::default(),
+        user_store: Default::default(),
         scout_tracker: crate::skills::scout::new_tracker(),
         sync_parked: crate::skills::sync_wait::new_parked(),
         github_token_cache: crate::github_app::GithubTokenCache::new(),

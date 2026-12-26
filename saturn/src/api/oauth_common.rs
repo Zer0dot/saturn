@@ -13,6 +13,8 @@ use subtle::ConstantTimeEq;
 
 /// A login the user walks away from expires.
 pub(crate) const LOGIN_TTL: Duration = Duration::from_secs(600);
+/// How often a refresh lease that another runtime holds is asked for.
+const LEASE_POLL: Duration = Duration::from_millis(100);
 
 /// 32 random bytes, base64url-encoded: PKCE verifiers and CSRF nonces.
 pub(crate) fn random_token() -> String {
@@ -121,18 +123,24 @@ pub(crate) async fn publish_models(state: &AppState, changed: bool) -> Result<()
 }
 
 /// Runs `refresh` under the cross-runtime refresh lease named `name`;
-/// `Ok(false)` when another runtime holds it. The rotating refresh token
-/// must be re-read inside `refresh`, under the lease.
+/// `Ok(false)` when another runtime holds it for all of `patience`. The
+/// rotating refresh token must be re-read inside `refresh`, under the lease.
 pub(crate) async fn with_refresh_lease<F>(
     pool: &db::SqlitePool,
     name: &'static str,
+    patience: Duration,
     refresh: F,
 ) -> Result<bool, sqlx::Error>
 where
     F: std::future::Future<Output = Result<bool, sqlx::Error>>,
 {
-    let Some(lease) = db::user_store::acquire_refresh_lease(pool, name).await? else {
-        return Ok(false);
+    let asked = Instant::now();
+    let lease = loop {
+        match db::user_store::acquire_refresh_lease(pool, name).await? {
+            Some(lease) => break lease,
+            None if asked.elapsed() >= patience => return Ok(false),
+            None => tokio::time::sleep(LEASE_POLL).await,
+        }
     };
     let refreshed = refresh.await;
     lease.release().await;

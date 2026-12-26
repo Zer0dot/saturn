@@ -1,8 +1,8 @@
 //! Codex (ChatGPT subscription) OAuth: PKCE login against `auth.openai.com`
 //! and the token/model calls against the ChatGPT backend. The client id and
 //! `localhost:1455` redirect are registered by OpenAI, so the callback
-//! listener must own that exact port. Dispatch needs no custom headers: the
-//! backend accepts a plain bearer access token and rejects `stream: false`.
+//! listener must own that exact port. The backend takes the access token as a
+//! bearer, with [`ACCOUNT_HEADER`] beside it, and rejects `stream: false`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -36,6 +36,9 @@ const SCOPE: &str = "openid profile email offline_access";
 /// genai `openai_resp` endpoint for the subscription backend. Trailing slash
 /// is required: genai joins `responses` relative to it.
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex/";
+
+/// Selects the account that a request to [`BASE_URL`] is for.
+pub const ACCOUNT_HEADER: &str = "chatgpt-account-id";
 
 pub fn is_endpoint(endpoint: &str) -> bool {
     endpoint.trim_end_matches('/') == BASE_URL.trim_end_matches('/')
@@ -115,7 +118,8 @@ fn default_expires_in() -> i64 {
 }
 
 /// Identity claims lifted from the id_token. `plan` is display-only;
-/// `account_id` also decides which private reasoning a request may carry.
+/// `account_id` is sent with every request, and decides which private reasoning
+/// one may carry.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AccountClaims {
     pub account_id: Option<String>,
@@ -142,9 +146,11 @@ pub fn parse_account_claims(id_token: &str) -> AccountClaims {
 }
 
 /// Bounded: an unbounded call would pin the callback listener (and port
-/// 1455) open, or stall the refresh loop's tick.
+/// 1455) open, or stall the refresh loop's tick. No redirects: they would take
+/// the account header and the tokens in a request's body to another host.
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
@@ -218,9 +224,13 @@ struct ModelEntry {
 
 /// Live model slugs for this account, deduplicated. `None` means the catalog
 /// could not be read — callers with an existing catalog must keep it rather
-/// than replace it with a guess.
-pub async fn fetch_models(endpoints: &Endpoints, access_token: &str) -> Option<Vec<String>> {
-    match fetch_models_inner(endpoints, access_token).await {
+/// than replace it with a guess. `account` counts where `tokens` name none.
+pub async fn fetch_models(
+    endpoints: &Endpoints,
+    tokens: &TokenSet,
+    account: Option<&str>,
+) -> Option<Vec<String>> {
+    match fetch_models_inner(endpoints, tokens, account).await {
         Ok(models) if models.is_empty() => {
             tracing::warn!("codex model catalog was empty");
             None
@@ -259,14 +269,20 @@ fn dedup_preserving_order(models: Vec<String>) -> Vec<String> {
 
 async fn fetch_models_inner(
     endpoints: &Endpoints,
-    access_token: &str,
+    tokens: &TokenSet,
+    account: Option<&str>,
 ) -> Result<Vec<String>, CodexError> {
     let url = format!(
         "{}models?client_version={MODELS_CLIENT_VERSION}",
         endpoints.base_url
     );
-    let parsed: ModelsResponse =
-        send_json(http_client().get(url).bearer_auth(access_token)).await?;
+    let mut request = http_client().get(url).bearer_auth(&tokens.access_token);
+    let named = tokens.id_token.as_deref().map(parse_account_claims);
+    let named = named.and_then(|claims| claims.account_id);
+    if let Some(account) = named.as_deref().or(account) {
+        request = request.header(ACCOUNT_HEADER, account);
+    }
+    let parsed: ModelsResponse = send_json(request).await?;
     Ok(parsed.models.into_iter().map(|m| m.slug).collect())
 }
 
@@ -338,6 +354,25 @@ mod tests {
             CodexError::Status { status: 429 }.to_string(),
             "codex oauth rejected the request with status 429"
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_takes_neither_tokens_nor_account_elsewhere() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+        let (home, elsewhere) = (MockServer::start().await, MockServer::start().await);
+        let away = ResponseTemplate::new(307).insert_header("location", elsewhere.uri());
+        let answer = Mock::given(any()).respond_with(away);
+        answer.expect(2).mount(&home).await;
+        let endpoints = Endpoints {
+            issuer: home.uri(),
+            base_url: format!("{}/", home.uri()),
+        };
+        let tokens: TokenSet = serde_json::from_str(r#"{"access_token":"a"}"#).unwrap();
+        let models = fetch_models(&endpoints, &tokens, Some("acct-1")).await;
+        assert_eq!(models, None);
+        let refreshed = refresh_tokens(&endpoints, "rt-1").await;
+        assert!(matches!(refreshed, Err(CodexError::Status { status: 307 })));
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

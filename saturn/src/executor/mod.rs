@@ -3,8 +3,9 @@
 
 mod approval_gate;
 pub use crate::authorization::lineage::recover_authorization;
-pub use approval_gate::launch_classifiers;
+pub use approval_gate::{launch_classifiers, ModelState};
 mod cleanup;
+pub(crate) mod codex_transport;
 mod communication_reply;
 mod gif;
 mod github_auth;
@@ -129,6 +130,7 @@ pub struct ExecutorContext {
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
     pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
+    pub user_store: crate::user_store_sync::UserStoreSync,
     pub scout_tracker: crate::skills::scout::ScoutTracker,
     /// Parked use_skill callers: no inbox delivery, excluded from concurrency.
     pub sync_parked: crate::skills::sync_wait::SyncParked,
@@ -179,6 +181,7 @@ impl ExecutorContext {
             models_overrides: Default::default(),
             model_context: Default::default(),
             discovered_models: Default::default(),
+            user_store: Default::default(),
             scout_tracker: crate::skills::scout::new_tracker(),
             sync_parked: crate::skills::sync_wait::new_parked(),
             watcher_runtime: crate::watcher::WatcherRuntime::new(),
@@ -271,6 +274,8 @@ pub enum ExecutorError {
     MissingProviderKey { adapter: String },
     #[error("This provider was removed. Choose a different model for the agent or its tier, then retry.")]
     RetiredProvider,
+    #[error("ChatGPT sign-in expired. Reconnect Codex in Settings, then retry.")]
+    CodexSignedOut,
     /// Classifier decline (`stop_reason:"refusal"`, HTTP 200, empty content);
     /// terminal — any configured server-side fallback declined too.
     #[error("model '{model}' declined the request (safety refusal)")]

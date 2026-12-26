@@ -14,6 +14,7 @@ use genai::chat::{
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::codex_transport::{refuses_token, Renewal};
 use super::message_builder::{
     build_assistant_message_with_tools_and_reasoning, normalize_replayed_binaries_for_provider,
     row_of_media,
@@ -927,7 +928,9 @@ impl ExecutorContext {
         );
 
         let mut attempt = 0;
+        let mut renewed = false;
         let mut outcome = loop {
+            let destination = self.destination();
             let result = if let Some(cut) = cut {
                 crate::context::cut_history(
                     &self.pool,
@@ -942,13 +945,13 @@ impl ExecutorContext {
                 .await
             } else {
                 let route = crate::context::SummaryRoute {
-                    destination: self.destination(),
+                    destination: destination.clone(),
                     now: &|| self.destination(),
                 };
                 let options = super::prompt_cache::with_affinity(
                     self.compaction_chat_options(),
                     self.model.as_str(),
-                    route.destination.endpoint.as_deref(),
+                    &route.destination,
                     agent_id,
                 );
                 let window = self.context_config.max_tokens;
@@ -974,6 +977,23 @@ impl ExecutorContext {
             match result {
                 // Nothing went to the new one; the prompt is built again for it.
                 Err(crate::context::CompactionError::DestinationChanged) => continue,
+                Err(crate::context::CompactionError::Llm(error))
+                    if !renewed && refuses_token(&error, &destination) =>
+                {
+                    renewed = true;
+                    let scope = super::llm_retry::RetryScope::Compaction;
+                    let renewal = self.renew_codex_token(&destination, scope, interrupt_rx);
+                    match renewal.await {
+                        Renewal::Retry => {}
+                        Renewal::Interrupted(cause) => {
+                            break Err(crate::context::CompactionError::Interrupted { cause })
+                        }
+                        Renewal::SignedOut => {
+                            break Err(crate::context::CompactionError::CodexSignedOut)
+                        }
+                        Renewal::Failed => break Err(error.into()),
+                    }
+                }
                 Err(error @ crate::context::CompactionError::HistoryChanged { .. }) => {
                     attempt += 1;
                     match super::llm_retry::failure_backoff(

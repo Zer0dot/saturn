@@ -659,6 +659,28 @@ async fn refresh_lease_is_exclusive_across_canvases() {
         .is_some());
 }
 
+#[tokio::test]
+async fn a_held_refresh_lease_is_waited_for_only_so_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = boot(dir.path(), "a").await;
+    let held = acquire_refresh_lease(&pool, "codex").await.unwrap();
+    let refresh = |patience| {
+        let ran = async { Ok(true) };
+        crate::api::oauth_common::with_refresh_lease(&pool, "codex", patience, ran)
+    };
+    for patience in [Duration::ZERO, Duration::from_millis(200)] {
+        assert!(!refresh(patience).await.unwrap());
+    }
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        held.unwrap().release().await;
+    };
+    let (ran, ()) = tokio::join!(refresh(Duration::from_secs(60)), release);
+    assert!(ran.unwrap());
+    let next = acquire_refresh_lease(&pool, "codex").await.unwrap();
+    assert!(next.is_some(), "the lease is given back");
+}
+
 /// Every canvas column that can hold a user id, as `(id, where)` rows.
 const USER_REFS: &str = "\
     SELECT owner_user_id AS id, 'credentials' AS place FROM credentials \

@@ -835,9 +835,10 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | OpenAI redirect | Lands on `http://localhost:1455/auth/callback`, a temporary listener, not this API |
 | `complete` | For browsers not on the Saturn host; one use per login |
 | Success | Stores the token as a managed custom provider (`managed_by: "codex"`); a background loop refreshes it. Each sign-in replaces `account_id` and `plan` |
+| Refused token | When ChatGPT answers a turn, its compaction or its approval judge with 401, Saturn refreshes the token and sends the same request once more. Turns refused together share one refresh |
 | Two accounts | The subscription's `openai_resp::<slug>`, labelled `<slug> (Codex)`, and the API key's `<slug>` are separate models. No sign-in, refresh or logout moves a pin or a running turn from one to the other |
 | Catalog | A first login without one seeds `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`; a failed fetch keeps the stored one. A slug the account loses is a removed name (above) |
-| `needs_relogin` | A refresh was rejected (`codex.auth_invalidated`); dispatch fails until sign-in |
+| `needs_relogin` | A refresh was rejected (`codex.auth_invalidated`); dispatch fails until sign-in, and a refused turn halts with a request to reconnect Codex |
 | Logout | Removes the credential and provider; its models are removed names (above) |
 
 ### Web search

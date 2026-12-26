@@ -160,10 +160,11 @@ pub(super) const PDF: &[u8] = b"%PDF-1.4\n%%EOF";
 pub(super) const IMAGES: &[Wire] = &[
     Wire::Anthropic,
     Wire::Responses,
+    Wire::Codex,
     Wire::Gemini,
     Wire::Moonshot,
 ];
-const PDFS: &[Wire] = &[Wire::Anthropic, Wire::Responses, Wire::Gemini];
+const PDFS: &[Wire] = &[Wire::Anthropic, Wire::Responses, Wire::Codex, Wire::Gemini];
 
 /// Requires the bytes of a file themselves, not a stand-in, in `requests`.
 #[track_caller]
@@ -319,7 +320,7 @@ async fn s05_media_that_piles_up_is_compacted_once() {
         attach(talk, &files).await;
         talk.resume(replies).await.unwrap();
     };
-    for wire in [Wire::Anthropic, Wire::Responses] {
+    for wire in [Wire::Anthropic, Wire::Responses, Wire::Codex] {
         let world = World::new(wire).await;
         world.tune(|ctx| ctx.token_ratio = TokenRatio::new(1.0));
         let mut talk = world.agent("Photographer").await;

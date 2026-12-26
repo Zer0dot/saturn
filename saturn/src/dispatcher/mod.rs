@@ -57,9 +57,11 @@ pub fn halt_message_for_error(err: &ExecutorError) -> Option<String> {
         )),
         err @ (ExecutorError::ThinkingRecovery
         | ExecutorError::RetiredProvider
+        | ExecutorError::CodexSignedOut
         | ExecutorError::Refusal { .. }
         | ExecutorError::StreamTruncated { .. }
         | ExecutorError::Attachment(_)) => Some(err.to_string()),
+        ExecutorError::Compaction(e @ CompactionError::CodexSignedOut) => Some(e.to_string()),
         // Repeats identically; idling would re-run the doomed compaction every poll.
         ExecutorError::Compaction(e @ CompactionError::HistoryRaceExhausted { .. }) => Some(format!(
             "history compaction could not stabilize; retry after concurrent edits settle: {e}"
@@ -245,6 +247,8 @@ fn terminal_notice_detail(err: &ExecutorError) -> Option<String> {
         ExecutorError::StreamTruncated { .. } => {
             Some("stream ended without a completion event".to_string())
         }
+        // The notice adds the full stop.
+        ExecutorError::CodexSignedOut => Some(err.to_string().trim_end_matches('.').to_string()),
         _ => None,
     }
 }
@@ -399,6 +403,7 @@ struct TurnDeps {
     models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
     model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
     discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
+    user_store: crate::user_store_sync::UserStoreSync,
     scout_tracker: crate::skills::scout::ScoutTracker,
     /// Resolved once: a prompt states it, so a failed read must not move it.
     uploads_dir: String,
@@ -490,6 +495,7 @@ fn build_turn_context(
         models_overrides: turn.models_overrides.clone(),
         model_context: turn.model_context.clone(),
         discovered_models: turn.discovered_models.clone(),
+        user_store: turn.user_store.clone(),
         scout_tracker: turn.scout_tracker.clone(),
         sync_parked: turn.sync_parked.clone(),
         watcher_runtime: turn.watcher.clone(),
@@ -554,6 +560,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         models_overrides: deps.models_overrides,
         model_context: deps.model_context,
         discovered_models: deps.discovered_models,
+        user_store: deps.user_store.clone(),
         scout_tracker: crate::skills::scout::new_tracker(),
         sync_parked: crate::skills::sync_wait::Parked::waking(work.clone()),
         github_token_cache: crate::github_app::GithubTokenCache::new(),

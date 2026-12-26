@@ -22,6 +22,7 @@ use tokio::sync::watch;
 use tool_round::{RoundMemory, ToolRound};
 use tracing::{debug, info, warn};
 
+use super::codex_transport::TurnState;
 use super::github_auth::GithubAccess;
 use super::llm_retry::{self, latched_interrupt, RetryState};
 use super::prompt_cache::with_affinity;
@@ -113,6 +114,7 @@ impl ExecutorContext {
         let mut blobs = Blobs::default();
         let mut withheld = Withheld::default();
         let mut compactions = MidTurnCompactions::default();
+        let mut turn_state = TurnState::default();
         let mut continued = false;
 
         loop {
@@ -182,7 +184,7 @@ impl ExecutorContext {
             let mut options = with_affinity(
                 self.chat_options(TURN_MAX_OUTPUT_TOKENS),
                 &self.model,
-                destination.endpoint.as_deref(),
+                &destination,
                 agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id),
             );
             if context::calibration::calibrates_from_usage(self.model.as_str()) {
@@ -218,6 +220,7 @@ impl ExecutorContext {
                 prefix,
                 destination,
                 options,
+                turn_state: &mut turn_state,
                 tool_round: tool_round + 1,
                 counted_tokens: accounting.total_tokens(),
             };

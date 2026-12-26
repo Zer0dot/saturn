@@ -1,6 +1,6 @@
 //! The output items of OpenAI's Responses API go back as they came.
 
-use super::kit::{blocks, call, refusal, search, text, Canon, Reply, Talk, Wire, World};
+use super::kit::{blocks, call, failure, refusal, search, text, Canon, Reply, Talk, Wire, World};
 use super::{verdict, ALL_WIRES};
 use crate::common::{agent_row, create_test_message, fork, scalar};
 use crate::compaction_support::window;
@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 /// Arguments no serializer writes this way, with a number that is easy to
 /// round.
-const LEFT: &str = r#"{"query" : "left",  "score":51.248178375505404}"#;
-const RIGHT: &str = r#"{ "limit":1.10, "query":"r\u0069ght" }"#;
+pub(super) const LEFT: &str = r#"{"query" : "left",  "score":51.248178375505404}"#;
+pub(super) const RIGHT: &str = r#"{ "limit":1.10, "query":"r\u0069ght" }"#;
 
-fn thought() -> Value {
+pub(super) fn thought() -> Value {
     json!({"type":"reasoning", "summary":[]})
 }
 
@@ -22,14 +22,14 @@ fn message(id: &str, part: Value) -> Value {
     json!({"type":"message", "id":id, "role":"assistant", "status":"completed", "content":[part]})
 }
 
-fn said(id: &str, text: &str) -> Value {
+pub(super) fn said(id: &str, text: &str) -> Value {
     message(
         id,
         json!({"type":"output_text", "text":text, "annotations":[]}),
     )
 }
 
-fn look(id: &str, arguments: &str) -> Value {
+pub(super) fn look(id: &str, arguments: &str) -> Value {
     json!({"type":"function_call", "id":id, "call_id":format!("call_{id}"),
         "name":"search_agents", "arguments":arguments, "status":"completed"})
 }
@@ -58,17 +58,22 @@ fn result(talk: &Talk, id: &str) -> String {
 
 #[tokio::test]
 async fn o23_each_item_goes_back_once_in_order_and_unchanged() {
-    keep_items("gpt-5.6").await;
+    keep_items(Wire::Responses, "gpt-5.6").await;
 }
 
 /// Codex may serve this name, so its summaries are streamed.
 #[tokio::test]
 async fn o23_a_namespaced_model_keeps_its_items_too() {
-    keep_items("openai_resp::gpt-5.6").await;
+    keep_items(Wire::Responses, "openai_resp::gpt-5.6").await;
 }
 
-async fn keep_items(model: &'static str) {
-    let world = World::new(Wire::Responses).await;
+#[tokio::test]
+async fn o24_codex_gets_its_items_back_the_same_way() {
+    keep_items(Wire::Codex, Wire::Codex.model()).await;
+}
+
+async fn keep_items(wire: Wire, model: &'static str) {
+    let world = World::new(wire).await;
     world.tune(move |ctx| ctx.model = Arc::new(model.into()));
     let pool = &world.state.pool;
     let mut talk = world.agent("Worker").await;
@@ -115,6 +120,11 @@ async fn keep_items(model: &'static str) {
         assert!(kept.iter().filter(|kept| *kept == id).count() < 2, "{id}");
     }
     verdict(&mut talk, &[]);
+
+    // The fork and the compaction stay in the session of the parent.
+    let session = (wire == Wire::Codex).then(|| talk.id.clone());
+    let sessions = world.sessions();
+    assert!(sessions.iter().all(|it| *it == session), "{sessions:?}");
 }
 
 /// Parsing can move the last digit of a number, but only before it is first
@@ -422,5 +432,131 @@ async fn o33_a_reported_removal_changes_no_later_request() {
         let excluded = "SELECT COUNT(*) FROM thinking_exclusions WHERE agent_id = ?";
         let excluded: i64 = scalar(&world.state.pool, excluded, &[&talk.id]).await;
         assert_eq!(excluded, 0, "{reason}");
+    }
+}
+
+type Trip = (fn(&World), fn(&World));
+
+#[tokio::test]
+async fn o28_reasoning_goes_only_to_who_issued_it() {
+    let trips: [Trip; 3] = [
+        (
+            |world| world.switch(Wire::Responses),
+            |world| world.switch(Wire::Codex),
+        ),
+        (
+            |world| world.sign_in("acct-2", "token-2"),
+            |world| world.sign_in("acct-1", "token-3"),
+        ),
+        (
+            |world| world.move_to(Some("https://elsewhere.test/v1/".into())),
+            |world| world.move_to(None),
+        ),
+    ];
+    for (case, (leave, come_back)) in trips.into_iter().enumerate() {
+        let world = World::new(Wire::Codex).await;
+        let pool = &world.state.pool;
+        let mut talk = world.agent("Traveller").await;
+        talk.turn("one", vec![search(), text("1")]).await;
+        talk.turn("two", vec![search(), text("2")]).await;
+        let home = thoughts(&talk);
+        let target = agent_row(pool, &talk.id).await;
+        let last = db::get_latest_history_rowid(pool, &talk.id).await;
+        let id = fork(pool, "Fork", &target, last.unwrap()).await.id;
+        verdict(&mut talk, &[]);
+
+        let forked = talk.continued_by(&id);
+        for mut talk in [talk, forked] {
+            leave(&world);
+            talk.turn("three", vec![search(), text("3")]).await;
+            let away = thoughts(&talk);
+            assert_eq!(away.len(), 1, "case {case}");
+            assert!(!home.contains(&away[0]), "case {case}");
+            world.restart();
+            come_back(&world);
+            talk.turn("four", vec![search(), text("4")]).await;
+            let back = thoughts(&talk);
+            assert!(back.starts_with(&home), "case {case}: {back:?}");
+            assert_eq!(back.len(), home.len() + 2, "case {case}");
+            assert!(!back.contains(&away[0]), "case {case}");
+            leave(&world);
+            talk.turn("five", vec![text("5")]).await;
+            assert_eq!(thoughts(&talk).len(), 2, "case {case}");
+            assert_eq!(thoughts(&talk)[0], away[0], "case {case}");
+            come_back(&world);
+            talk.turn("six", vec![text("6")]).await;
+            assert!(thoughts(&talk).starts_with(&back), "case {case}");
+            verdict(&mut talk, &[]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn o29_a_new_token_changes_no_byte_of_the_conversation() {
+    let world = World::new(Wire::Codex).await;
+    let mut talk = world.agent("Refreshed").await;
+    let renew = |token: &'static str| {
+        let world = world.clone();
+        async move { world.route(Wire::Codex, |entry| entry.resolved_key = Some(token.into())) }
+    };
+    talk.turn("one", vec![search().after(renew("token-2")), text("1")])
+        .await;
+    let refused = failure(401).after(renew("token-3"));
+    talk.turn("two", vec![search(), refused, search(), text("2")])
+        .await;
+    assert_eq!(talk.seen[3].body, talk.seen[4].body);
+    world.restart();
+    renew("token-4").await;
+    talk.turn("three", vec![text("3")]).await;
+    assert_eq!(thoughts(&talk).len(), 5);
+    verdict(&mut talk, &[]);
+}
+
+#[tokio::test]
+async fn o30_a_new_effort_changes_neither_prompt_nor_messages() {
+    for (wire, model) in [
+        (Wire::Responses, "gpt-6.2-sol"),
+        (Wire::Codex, Wire::Codex.model()),
+        (Wire::Anthropic, Wire::Anthropic.model()),
+    ] {
+        let world = World::new(wire).await;
+        world.tune(move |ctx| ctx.model = Arc::new(model.into()));
+        let mut talk = world.agent("Thinker").await;
+        for effort in ["high", "low", "medium"] {
+            world.tune(move |ctx| ctx.reasoning_effort = Arc::new(effort.into()));
+            talk.turn(effort, vec![search(), text("ok")]).await;
+            // Not judged: on GPT-6+ a new request-level effort is itself a drift.
+            let sent = talk.last().body.to_string();
+            let named = format!(r#""effort":"{effort}""#);
+            assert!(sent.contains(&named), "{wire:?}");
+        }
+        verdict(&mut talk, &[]);
+    }
+}
+
+#[tokio::test]
+async fn o34_a_refused_summary_leaves_the_input_as_it_was() {
+    for wire in [Wire::Responses, Wire::Codex] {
+        let world = World::new(wire).await;
+        // Refusals are remembered per key, for the whole process.
+        let key = format!("unverified-{wire:?}");
+        world.route(wire, |entry| entry.resolved_key = Some(key));
+        let mut talk = world.agent("Unverified").await;
+        talk.turn("one", vec![search(), text("1")]).await;
+        let refused = refusal(
+            400,
+            json!({"code":"unsupported_value", "param":"reasoning.summary",
+                "message":"Your organization must be verified."}),
+        );
+        talk.turn("two", vec![refused, search(), text("2")]).await;
+        let [asked, resent] = [2, 3].map(|at| &talk.seen[at].body);
+        assert_eq!(asked["reasoning"]["summary"], "detailed", "{wire:?}");
+        assert!(resent["reasoning"].get("summary").is_none(), "{wire:?}");
+        for part in ["input", "tools"] {
+            let [asked, resent] = [asked, resent].map(|body| body[part].to_string());
+            assert_eq!(asked, resent, "{wire:?} {part}");
+        }
+        assert_eq!(thoughts(&talk).len(), 3, "{wire:?}");
+        verdict(&mut talk, &[]);
     }
 }

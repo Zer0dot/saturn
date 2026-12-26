@@ -34,6 +34,7 @@ const CLAUDE: &str = "claude-opus-4-8";
 const CHECKED_CLAUDE: &str = "claude-opus-5-6";
 const FLASH: &str = "gemini-3.7-flash";
 const R1: &str = "deepseek::deepseek-v4-pro";
+const TURN_STATE: &str = "secret-turn-state";
 
 type Work = Box<dyn FnOnce() + Send>;
 
@@ -117,7 +118,9 @@ impl Respond for Provider {
             let candidate = json!({"content":content, "finishReason":"STOP"});
             format!("data: {}\n\n", json!({ "candidates":[candidate] }))
         };
-        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        ResponseTemplate::new(200)
+            .insert_header("x-codex-turn-state", TURN_STATE)
+            .set_body_raw(body, "text/event-stream")
     }
 }
 
@@ -937,8 +940,18 @@ async fn no_secret_is_stored_or_logged_and_no_state_is_shown() {
     world
         .codex(Login::sign_in(access, refresh, &["gpt-5.6"]))
         .await;
+    // The retries of a reply that breaks off return the state it came with.
+    let cut = ResponseTemplate::new(200)
+        .insert_header("x-codex-turn-state", TURN_STATE)
+        .set_body_raw("", "text/event-stream");
+    let cut = Mock::given(method("POST")).respond_with(cut);
+    let cut = cut.up_to_n_times(1).with_priority(1);
+    cut.mount(&world.provider).await;
     world.fail_next(|_| {});
-    assert_eq!(world.turn(&agent, GPT).await.len(), 2);
+    assert_eq!(world.turn(&agent, GPT).await.len(), 3);
+    for retry in &world.provider.received_requests().await.unwrap()[2..] {
+        assert_eq!(retry.headers["x-codex-turn-state"], TURN_STATE);
+    }
 
     let uri = format!("/api/v1/agents/{}/history", agent.id);
     let shown = [world.api.get(&uri).await.ok(), json!(tap.drain_history())];
@@ -963,6 +976,7 @@ async fn no_secret_is_stored_or_logged_and_no_state_is_shown() {
         .filter(|data| data["type"] == "saturn_reasoning_provenance")
         .collect();
     assert_eq!(markers.len(), 2);
+    assert!(!json!(stored).to_string().contains(TURN_STATE));
     let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(logged.contains(&agent.id), "nothing was captured");
     for marker in markers {
@@ -973,7 +987,14 @@ async fn no_secret_is_stored_or_logged_and_no_state_is_shown() {
     }
     assert!(!logged.contains("opaque<"));
     for line in logged.lines() {
-        for secret in [key, access, refresh, TEST_CREDENTIAL_KEY] {
+        for secret in [
+            key,
+            access,
+            refresh,
+            "acct-1",
+            TURN_STATE,
+            TEST_CREDENTIAL_KEY,
+        ] {
             assert!(!line.contains(secret), "{line}");
         }
     }

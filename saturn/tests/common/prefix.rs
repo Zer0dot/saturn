@@ -27,6 +27,8 @@ pub enum Wire {
     /// Preserved-thinking model: the mock runs the prefix check on it.
     Anthropic,
     Responses,
+    /// The same API at the backend of a ChatGPT sign-in.
+    Codex,
     Chat,
     Gemini,
     DeepSeek,
@@ -38,11 +40,16 @@ impl Wire {
         match self {
             Self::Anthropic => "claude-opus-5-6",
             Self::Responses => "gpt-5.6",
+            Self::Codex => "openai_resp::gpt-5.6",
             Self::Chat => "openai::gpt-5.6",
             Self::Gemini => "gemini-3.7-flash",
             Self::DeepSeek => "deepseek::deepseek-v4-pro",
             Self::Moonshot => "openai::kimi-k2.6",
         }
+    }
+
+    pub fn is_responses(self) -> bool {
+        matches!(self, Self::Responses | Self::Codex)
     }
 }
 
@@ -60,7 +67,7 @@ const MARKERS: [&str; 2] = ["cache_control", "prompt_cache_breakpoint"];
 /// may send that for it.
 fn plain(blocks: &Value, wire: Wire) -> Value {
     match blocks {
-        Value::String(text) if !matches!(wire, Wire::Responses | Wire::Chat) => {
+        Value::String(text) if !wire.is_responses() && wire != Wire::Chat => {
             json!([{"type": "text", "text": text}])
         }
         Value::Array(blocks) => blocks
@@ -90,7 +97,7 @@ impl Canon {
         };
         let field = match wire {
             Wire::Gemini => "contents",
-            Wire::Responses => "input",
+            _ if wire.is_responses() => "input",
             _ => "messages",
         };
         let mut messages: Vec<Value> = body[field].as_array().unwrap().iter().map(row).collect();
