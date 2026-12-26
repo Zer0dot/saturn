@@ -62,8 +62,8 @@ pub fn ProvidersAndModelsSection() -> Element {
         });
     });
 
-    // Absent on the hosted build, where the routes 404 — the catalog then
-    // offers no subscription sign-in at all.
+    // `None` when the routes 404: the catalog then offers no subscription
+    // sign-in at all.
     let codex = super::codex_sign_in::use_codex_status(reload);
     let codex_status_revision = use_context::<Signal<crate::models::CodexStatusRequestRevision>>();
     let codex_waiting = use_signal(|| false);

@@ -357,10 +357,8 @@ pub fn caddyfile(
          \tbind {binds}\n\n\
          \thandle /health {{\n\t\treverse_proxy 127.0.0.1:{api_port}\n\t}}\n\n\
          \t@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|ws$|health$)\n\thandle @canvas {{\n\t\treverse_proxy 127.0.0.1:{router_port} {{\n\
-         \t\t\theader_up X-Saturn-External-Proto http\n\
          \t\t\tflush_interval -1\n\t\t}}\n\t}}\n\n\
          \thandle /api/* {{\n\t\treverse_proxy 127.0.0.1:{api_port} {{\n\
-         \t\t\theader_up X-Saturn-External-Proto http\n\
          \t\t\tflush_interval -1\n\t\t}}\n\t}}\n\n\
          \thandle /ws {{\n\t\treverse_proxy 127.0.0.1:{viz_port}\n\t}}\n\n\
          \thandle {{\n\

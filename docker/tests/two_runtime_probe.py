@@ -342,8 +342,8 @@ def shared():
     visitor.cookies = {**{name: value for name, value in d.cookies.items() if name not in d.login}, **c.login}
     user = c.json('GET', '/me')['id']
     assert visitor.json('GET', '/me')['id'] == user == d.json('GET', '/me')['id']
-    # A hosted login is a session of its own; an open login is the user id itself.
-    assert set(c.login) == set(d.login) and (c.login != d.login or set(c.login.values()) == {user})
+    # A login is the user id itself.
+    assert c.login == d.login and set(c.login.values()) == {user}
 
     for round_ in range(8):
         results, gate = [], threading.Barrier(2)

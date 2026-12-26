@@ -108,7 +108,7 @@ function welcome(socket) {
     assert.deepEqual(strays,[],'requests left '+(prefix||'the root canvas'));
     assert(dynamic.length>2,'the client made its own API calls');
     assert(!seen.sockets.some(row=>row.path!==prefix+'/ws'),'a socket outside '+(prefix||'the root'));
-    // Codex sign-in is disabled on this open-auth runtime.
+    // Codex sign-in is disabled on this runtime.
     const unbuilt=row=>row.status===404&&row.path===api+'auth/codex/status';
     const failed=seen.responses.filter(row=>row.status>=400&&!unbuilt(row));
     assert.deepEqual(failed,[],'failed responses');

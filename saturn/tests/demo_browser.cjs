@@ -60,7 +60,7 @@ const {chromium} = require('playwright');
       });
       await new Promise(resolve => serve.listen(0, '127.0.0.1', resolve));
       tailnetOrigin = `https://preview.saturn.test:${serve.address().port}`;
-      fixture = spawn('cargo', ['test', '--no-default-features', '--lib', 'api::demos::tests::browser_fixture', '--', '--ignored', '--nocapture'], {
+      fixture = spawn('cargo', ['test', '--lib', 'api::demos::tests::browser_fixture', '--', '--ignored', '--nocapture'], {
         detached: true, env: {...process.env, CARGO_INCREMENTAL: '0', CARGO_PROFILE_DEV_DEBUG: '0', CARGO_PROFILE_TEST_DEBUG: '0', SATURN_DEMO_FIXTURE_INFO: infoFile, SATURN_DEMO_TAILNET_ORIGIN: tailnetOrigin}, stdio: ['ignore', 'inherit', 'inherit']
       });
       const deadline = Date.now() + 120000;
@@ -108,7 +108,7 @@ const {chromium} = require('playwright');
       assert.equal(await frame.evaluate(() => self.origin), 'null');
       const result = JSON.parse(await frame.locator('#results').textContent());
       assert.equal(result.http.body, 'browser-http');
-      for (const secret of ['cookie', 'authorization', 'edge', 'tailnet']) assert.equal(result.http[secret], null, secret + ' must never reach app backend');
+      for (const secret of ['cookie', 'authorization', 'tailnet']) assert.equal(result.http[secret], null, secret + ' must never reach app backend');
       assert.equal(result.sse.id, '7'); assert.equal(result.cookie, 'opaque-blocked'); assert.equal(result.storage, 'opaque-blocked'); assert.equal(result.parent, 'opaque-blocked');
       assert.equal(await frame.locator('#app').evaluate(node => getComputedStyle(node).color), 'rgb(12, 34, 56)');
       assert.equal(await frame.locator('#image').evaluate(image => image.naturalWidth), 2);

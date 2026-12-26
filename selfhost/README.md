@@ -153,7 +153,7 @@ cargo build -p saturn-selfhost --features libkrun
 ./target/debug/saturn-selfhost nuke    # delete VM + image + ~/.saturn
 ```
 
-First run: log in by display name (loopback, no Google), paste a provider key (tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`; secrets in `~/.config/saturn-selfhost/secrets.env`.
+First run: log in by display name, paste a provider key (tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`; secrets in `~/.config/saturn-selfhost/secrets.env`.
 
 ## Building and releasing
 

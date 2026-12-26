@@ -11,11 +11,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 const COOKIE_NAME: &str = "saturn_operator";
-// Caddy overwrites this from server policy, NEVER from client forwarding
-// headers. It is metadata only after configured edge transit is verified.
-const EXTERNAL_PROTO_HEADER: &str = "x-saturn-external-proto";
 const MAX_AGE: i64 = 30 * 24 * 60 * 60;
-#[cfg(not(feature = "hosted"))]
 const CANVAS_COOKIE: &str = "saturn_canvas_operator";
 
 #[derive(Deserialize)]
@@ -33,7 +29,6 @@ struct Capability {
     path_prefix: String,
 }
 
-#[cfg(not(feature = "hosted"))]
 #[derive(Deserialize, Serialize)]
 struct CanvasGrant {
     authority: Capability,
@@ -41,25 +36,22 @@ struct CanvasGrant {
     user_id: String,
 }
 
-pub fn routes(_state: &AppState) -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     let routes = Router::new().route("/operator/session", post(exchange));
-    #[cfg(not(feature = "hosted"))]
-    let routes = if (_state.config.selfhost.managed_vm || _state.config.selfhost.native)
-        && _state.config.paths.canvas_id == crate::db::DEFAULT_CANVAS_ID
-        && _state.config.api.path_prefix.is_empty()
+    if !(state.config.selfhost.managed_vm || state.config.selfhost.native)
+        || state.config.paths.canvas_id != crate::db::DEFAULT_CANVAS_ID
+        || !state.config.api.path_prefix.is_empty()
     {
-        routes.merge(
-            Router::new()
-                .route("/operator/canvas-session", post(canvas_session))
-                .route_layer(axum::middleware::from_fn_with_state(
-                    _state.clone(),
-                    super::auth::require_auth,
-                )),
-        )
-    } else {
-        routes
-    };
-    routes
+        return routes;
+    }
+    routes.merge(
+        Router::new()
+            .route("/operator/canvas-session", post(canvas_session))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                super::auth::require_auth,
+            )),
+    )
 }
 
 fn fingerprint(token: &str) -> String {
@@ -160,7 +152,7 @@ pub(super) fn request_origin(state: &AppState, headers: &HeaderMap) -> Option<St
     if let Some(external) = state.config.api.external_base_url.as_deref() {
         return configured_request_origin(headers, external);
     }
-    request_origin_from_headers(headers, trusted_edge(state, headers))
+    request_origin_from_headers(headers)
 }
 
 /// A configured public URL is server policy, not proxy metadata. Its exact
@@ -191,10 +183,8 @@ fn is_loopback_http(origin: &str) -> bool {
         }
 }
 
-pub(super) fn request_origin_from_headers(
-    headers: &HeaderMap,
-    edge_verified: bool,
-) -> Option<String> {
+/// Forwarding headers cannot change the plain-HTTP local management origin.
+pub(super) fn request_origin_from_headers(headers: &HeaderMap) -> Option<String> {
     let host = single_header(headers, "host")?;
     if host.is_empty()
         || !host
@@ -203,18 +193,7 @@ pub(super) fn request_origin_from_headers(
     {
         return None;
     }
-    let scheme = if edge_verified && headers.contains_key(EXTERNAL_PROTO_HEADER) {
-        match single_header(headers, EXTERNAL_PROTO_HEADER)? {
-            "http" => "http",
-            "https" => "https",
-            _ => return None,
-        }
-    } else {
-        "http"
-    };
-    // Without genuine configured edge proof, client XFP and copied internal
-    // metadata cannot change the plain-HTTP local management origin.
-    canonical_origin(&format!("{scheme}://{host}"))
+    canonical_origin(&format!("http://{host}"))
 }
 
 pub(super) fn same_origin(
@@ -317,19 +296,12 @@ fn launcher_authority(state: &AppState, headers: &HeaderMap) -> Option<Capabilit
     .then_some(capability)
 }
 
-/// Default has no canvas owner. A configured hosted tenant requires its owner
-/// over verified edge transit; otherwise only an explicit launcher grant
-/// authorizes renaming. A delegated child or Tailnet grant is not enough.
-pub(super) fn can_rename_default(state: &AppState, headers: &HeaderMap, _user_id: &str) -> bool {
-    #[cfg(feature = "hosted")]
-    if state.config.tenant.owner.is_some() || state.config.tenant.edge_proof.is_some() {
-        return state.config.tenant.owner.as_deref() == Some(_user_id)
-            && trusted_edge(state, headers);
-    }
+/// Default has no canvas owner: only an explicit launcher grant authorizes
+/// renaming. A delegated child or Tailnet grant is not enough.
+pub(super) fn can_rename_default(state: &AppState, headers: &HeaderMap) -> bool {
     launcher_authority(state, headers).is_some()
 }
 
-#[cfg(not(feature = "hosted"))]
 #[derive(Deserialize)]
 struct CanvasSessionRequest {
     canvas_id: String,
@@ -339,7 +311,6 @@ struct CanvasSessionRequest {
 
 /// Unlike the legacy MemberGate, a delegated grant requires a present registry
 /// row as well as explicit membership, even on the invite-accept route.
-#[cfg(not(feature = "hosted"))]
 async fn registered_member(
     pool: &crate::db::SqlitePool,
     canvas_id: &str,
@@ -355,7 +326,6 @@ async fn registered_member(
     .await
 }
 
-#[cfg(not(feature = "hosted"))]
 async fn canvas_session(
     State(state): State<AppState>,
     super::auth::CurrentUser(user): super::auth::CurrentUser,
@@ -422,7 +392,6 @@ async fn canvas_session(
     Ok((jar.add(cookie), StatusCode::NO_CONTENT).into_response())
 }
 
-#[cfg(not(feature = "hosted"))]
 async fn check_canvas_grant(
     state: &AppState,
     headers: &HeaderMap,
@@ -456,43 +425,17 @@ async fn check_canvas_grant(
     registered_member(&state.pool, canvas, &user.id).await
 }
 
-fn trusted_edge(state: &AppState, headers: &HeaderMap) -> bool {
-    #[cfg(feature = "hosted")]
-    {
-        state
-            .config
-            .tenant
-            .edge_proof
-            .as_deref()
-            .filter(|proof| !proof.is_empty())
-            .is_some_and(|proof| super::auth::has_edge_proof(headers, proof))
-    }
-    #[cfg(not(feature = "hosted"))]
-    {
-        let _ = (state, headers);
-        false
-    }
-}
-
 // Only the protected host Serve backend may inject this server proof.
 fn trusted_tailnet_ingress(state: &AppState, headers: &HeaderMap) -> bool {
-    #[cfg(not(feature = "hosted"))]
-    {
-        if !state.config.selfhost.managed_vm || state.config.api.external_base_url.is_none() {
-            return false;
-        }
-        let Some(token) = operator_token(&state.config) else {
-            return false;
-        };
-        let expected = hex::encode(Sha256::digest(format!("saturn-tailnet-ingress\0{token}")));
-        single_header(headers, "x-saturn-tailnet-proof")
-            .is_some_and(|proof| bool::from(proof.as_bytes().ct_eq(expected.as_bytes())))
+    if !state.config.selfhost.managed_vm || state.config.api.external_base_url.is_none() {
+        return false;
     }
-    #[cfg(feature = "hosted")]
-    {
-        let _ = (state, headers);
-        false
-    }
+    let Some(token) = operator_token(&state.config) else {
+        return false;
+    };
+    let expected = hex::encode(Sha256::digest(format!("saturn-tailnet-ingress\0{token}")));
+    single_header(headers, "x-saturn-tailnet-proof")
+        .is_some_and(|proof| bool::from(proof.as_bytes().ct_eq(expected.as_bytes())))
 }
 
 pub async fn require_authority(
@@ -507,7 +450,6 @@ pub async fn require_authority(
     if has_callback_authority(&state, req.headers()) {
         return next.run(req).await;
     }
-    #[cfg(not(feature = "hosted"))]
     match check_canvas_grant(&state, req.headers(), req.extensions().get()).await {
         Ok(true) => return next.run(req).await,
         Ok(false) => {}
@@ -522,9 +464,7 @@ pub(super) fn local_launcher_expiry(state: &AppState, headers: &HeaderMap) -> Op
 }
 
 pub(super) fn has_callback_authority(state: &AppState, headers: &HeaderMap) -> bool {
-    launcher_authority(state, headers).is_some()
-        || trusted_edge(state, headers)
-        || trusted_tailnet_ingress(state, headers)
+    launcher_authority(state, headers).is_some() || trusted_tailnet_ingress(state, headers)
 }
 
 pub async fn require_callback_authority(
@@ -594,7 +534,6 @@ mod tests {
         headers.insert("host", "saturn.example:8443".parse().unwrap());
         for (key, value) in [
             ("x-forwarded-proto", "http"),
-            ("x-saturn-external-proto", "http"),
             ("x-forwarded-host", "foreign.example"),
         ] {
             headers.insert(key, value.parse().unwrap());
@@ -619,7 +558,6 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert("host", host.parse().unwrap());
             headers.insert("x-forwarded-proto", "https".parse().unwrap());
-            headers.insert("x-saturn-external-proto", "https".parse().unwrap());
             assert_eq!(
                 configured_request_origin(&headers, "https://saturn.example"),
                 Some(format!("http://{host}")),

@@ -83,14 +83,11 @@ jobs:
           target: tenant
           platforms: linux/amd64
           provenance: false
-          build-args: |
-            SATURN_CARGO_FLAGS=--no-default-features
-            DX_FLAGS=--no-default-features --features web,ui-production
           labels: |
             org.opencontainers.image.revision=${{ env.CANDIDATE_SHA }}
             org.opencontainers.image.version=candidate-${{ env.CANDIDATE_SHA }}
           outputs: type=oci,dest=${{ runner.temp }}/recovery-image.tar,compression=gzip,force-compression=true
-          # Same target and build args as tenant-image.yml, so its layers apply.
+          # Same target as tenant-image.yml, so its layers apply.
           cache-from: |
             type=gha,scope=selfhost-canvas-recovery
             type=gha,scope=tenant-amd64

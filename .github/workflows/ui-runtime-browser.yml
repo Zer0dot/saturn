@@ -80,7 +80,7 @@ jobs:
           python3 scripts/test-ui-runtime-provider.py
           python3 scripts/test-ui-configuration-fixtures.py
           node --test scripts/ui-controls-observation.test.cjs scripts/ui-observe-response.test.cjs scripts/ui-held-response.test.cjs scripts/ui-cleanup-agents.test.cjs scripts/test-ui-production-next16-management-poll.cjs
-      - name: Build the actual open-auth production client
+      - name: Build the actual production client
         working-directory: crates/saturn-app-client
         run: dx build --release --platform web --no-default-features --features web,ui-production
       - name: Export exact compiled static client for review reuse
@@ -106,10 +106,10 @@ jobs:
             ${{ runner.temp }}/ui-runtime-evidence/compiled-site-receipt.json
           if-no-files-found: error
           retention-days: 7
-      - name: Build the exact-head open-auth runtime
+      - name: Build the exact-head runtime
         working-directory: saturn
         run: |
-          cargo build --bin saturn --no-default-features
+          cargo build --bin saturn
           mkdir -p "$RUNNER_TEMP/ui-runtime-evidence"
           python3 - <<'PY'
           import hashlib, json, os, subprocess
@@ -121,7 +121,7 @@ jobs:
               'runtime_binary_sha256': digest,
               'run_id': os.environ['GITHUB_RUN_ID'],
               'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
-              'build_command': 'cargo build --bin saturn --no-default-features',
+              'build_command': 'cargo build --bin saturn',
               'rustc_version_verbose': subprocess.check_output(['rustc', '--version', '--verbose'], text=True).strip(),
               'cargo_version': subprocess.check_output(['cargo', '--version'], text=True).strip(),
               'working_directory': 'saturn',

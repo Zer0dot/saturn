@@ -303,7 +303,7 @@ impl Run {
             .env("ROLE", "runtime")
             .env("SATURN_SUPERVISED_CANVAS", "1")
             // The runtime stages backups against the same DB the child viz opens,
-            // even when the parent has an explicit Fly viz path.
+            // even when the parent has an explicit viz path.
             .env("SATURN_DATABASE__VIZ_PATH", self.viz_path())
             .env("SATURN_PATHS__DATA_ROOT", &root)
             .env("SATURN_PATHS__CANVAS_ID", &self.id)

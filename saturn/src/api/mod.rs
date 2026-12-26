@@ -364,7 +364,7 @@ pub fn router(state: AppState) -> Router {
         .merge(dispatcher::routes())
         .merge(auth::authed_routes())
         .merge(auth_github::authed_routes())
-        // Absent unless self-hosted: the client reads the 404 as "unavailable".
+        // Absent unless enabled: the client reads the 404 as "unavailable".
         .merge(if state.config.selfhost.codex_oauth {
             auth_codex::routes()
         } else {
@@ -428,18 +428,10 @@ pub fn router(state: AppState) -> Router {
         ))
         // /api/v1 ceiling: 1MB
         .layer(DefaultBodyLimit::max(1_048_576));
-    // Edge-transit proof gates ALL of /api/v1 (public routes included) when
-    // configured; /webhooks stays outside (URL-token auth, no edge cookie).
-    #[cfg(feature = "hosted")]
-    let api = api.layer(middleware::from_fn_with_state(
-        state.clone(),
-        auth::require_edge_proof,
-    ));
 
     // `/webhooks/{token}` is public, outside `/api/v1`: external senders
     // can't carry cookies, so auth is the URL token; module caps body at 64KB.
-    // `/health` is public too: deploy proxies gate readiness on it, so it must
-    // answer without a cookie or edge proof.
+    // `/health` is public too: readiness probes gate on it without a cookie.
     // `path_prefix` ("" by default) moves all three under one public prefix;
     // bare `/health` stays so a supervisor can probe without knowing it.
     let prefix = state.config.api.path_prefix.clone();

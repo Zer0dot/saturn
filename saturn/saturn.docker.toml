@@ -6,8 +6,7 @@ path = "data/saturn.db"
 busy_timeout_secs = 30
 
 [api]
-# Docker port publishing can't reach a loopback bind. Hosted tenants override
-# to 127.0.0.1 via env and require the edge-transit proof on /api/v1.
+# Docker port publishing can't reach a loopback bind.
 host = "0.0.0.0"
 port = 3000
 

@@ -53,7 +53,7 @@ fn resolve_goal(pick: Pick, chips: &[GoalChip], custom: &str) -> Option<String> 
 }
 
 /// Commit payload. `model` is `Some(alias)` only when the BYOK gate had the
-/// user pick one; `None` keeps the tenant's current default tier.
+/// user pick one; `None` keeps the current default tier.
 #[derive(Clone, PartialEq)]
 pub struct SpawnRequest {
     pub prompt: String,

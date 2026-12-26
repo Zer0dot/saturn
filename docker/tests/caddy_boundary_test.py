@@ -248,7 +248,7 @@ class CaddyBoundary(unittest.TestCase):
                     # A caller's forwarding claims are replaced on the canvas
                     # route exactly as on the default one.
                     spoof = {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https",
-                             "X-Forwarded-Host": "evil.example", "X-Saturn-External-Proto": "https"}
+                             "X-Forwarded-Host": "evil.example"}
                     arrived = []
                     for route, server in (("/api/probe", api), ("/c/x/api/probe", supervisor)):
                         with urllib.request.urlopen(urllib.request.Request(base + route, headers=spoof), timeout=2):
@@ -257,8 +257,7 @@ class CaddyBoundary(unittest.TestCase):
                         server.seen.pop()
                     self.assertEqual(arrived[1], arrived[0])
                     self.assertEqual(arrived[1], {"X-Forwarded-For": ["127.0.0.1"], "X-Forwarded-Proto": ["http"],
-                                                  "X-Forwarded-Host": [f"127.0.0.1:{port}"],
-                                                  "X-Saturn-External-Proto": ["http"]})
+                                                  "X-Forwarded-Host": [f"127.0.0.1:{port}"]})
                     for route in ("/c/x/", "/c/x/health/more", "/c/x/wsx", "/c/api/probe"):
                         with urllib.request.urlopen(base + route, timeout=2) as response:
                             self.assertEqual(response.read(), route.encode() if name == "Caddyfile" else b"trusted static")

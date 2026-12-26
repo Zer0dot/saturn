@@ -8,16 +8,12 @@
 	@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|ws$|health$)
 	handle @canvas {
 		reverse_proxy localhost:3200 {
-			header_up X-Saturn-External-Proto {$SATURN_EXTERNAL_PROTO:http}
 			flush_interval -1
 		}
 	}
 
 	handle /api/* {
 		reverse_proxy localhost:3000 {
-			# Trusted server policy, not caller X-Forwarded-Proto. The API
-			# uses it only after configured edge-transit proof verifies.
-			header_up X-Saturn-External-Proto {$SATURN_EXTERNAL_PROTO:http}
 			# SSE streams need flush to avoid buffering events
 			flush_interval -1
 		}

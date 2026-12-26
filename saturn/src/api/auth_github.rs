@@ -43,12 +43,8 @@ const STATE_COOKIE_NAME: &str = "saturn_github_oauth_state";
 
 fn session_binding(headers: &HeaderMap) -> String {
     let jar = CookieJar::from_headers(headers);
-    #[cfg(feature = "hosted")]
-    let identity_cookie = "__Host-saturn_session";
-    #[cfg(not(feature = "hosted"))]
-    let identity_cookie = super::auth::OPEN_COOKIE_NAME;
     let mut hash = Sha256::new();
-    for name in [identity_cookie, "saturn_operator"] {
+    for name in [super::auth::IDENTITY_COOKIE, "saturn_operator"] {
         hash.update(name.as_bytes());
         hash.update([0]);
         if let Some(cookie) = jar.get(name) {
@@ -1217,7 +1213,6 @@ mod tests {
     fn only_the_host_header_sets_the_request_origin() {
         let forwarded = [
             ("x-forwarded-proto", "https"),
-            ("x-saturn-external-proto", "https"),
             ("x-forwarded-host", "evil.example.com"),
             ("host", "saturn.example.com:8080"),
         ];
@@ -1238,14 +1233,14 @@ mod tests {
             (&[("host", "a b")][..], None),
             (&[("host", "user@evil.com")][..], None),
         ] {
-            let derived = derive_origin(&hm(headers), false);
+            let derived = derive_origin(&hm(headers));
             assert_eq!(derived.as_deref(), expected, "{headers:?}");
         }
     }
 
     #[test]
     fn request_origin_wins_config_is_fallback() {
-        let origin = derive_origin(&hm(&[("host", "localhost:8080")]), false);
+        let origin = derive_origin(&hm(&[("host", "localhost:8080")]));
         assert_eq!(
             resolve_post_auth_redirect(Some("https://saturn.example.com/"), origin.as_deref())
                 .as_deref(),
@@ -1260,7 +1255,7 @@ mod tests {
             .as_deref(),
             Some("http://localhost:8080/api/v1/auth/github/callback")
         );
-        let none = derive_origin(&hm(&[]), false);
+        let none = derive_origin(&hm(&[]));
         assert_eq!(
             resolve_post_auth_redirect(Some("https://saturn.example.com/"), none.as_deref())
                 .as_deref(),

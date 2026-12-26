@@ -966,8 +966,8 @@ mod plain_tests {
     fn markdown_flattens_to_one_line_of_text() {
         for (source, plain) in [
             (
-                "**Deploy** the `edge` app to *Fly*?",
-                "Deploy the edge app to Fly?",
+                "**Deploy** the `docs` app to *Staging*?",
+                "Deploy the docs app to Staging?",
             ),
             (
                 "See [the runbook](https://example.com/runbook)",

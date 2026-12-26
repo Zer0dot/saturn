@@ -4,7 +4,7 @@ use super::SettingsSection;
 use crate::helpers::hooks::set_if_mounted;
 use crate::models::{CurrentUserState, ToastKind, ToastState, UsersState};
 
-/// Lets users with a collision fallback name (`user-<8hex>`) pick a real one.
+/// Lets the user change their display name.
 #[component]
 pub fn DisplayNameSection() -> Element {
     let mut current_user = use_context::<Signal<CurrentUserState>>();

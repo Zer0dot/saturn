@@ -34,8 +34,8 @@ jobs:
             saturn -> saturn/target
       - name: Assemble native test bundle
         run: |
-          cargo build --locked --no-default-features -p saturn-selfhost -p saturn-app-server
-          (cd saturn && cargo build --locked --no-default-features --bin saturn)
+          cargo build --locked -p saturn-selfhost -p saturn-app-server
+          (cd saturn && cargo build --locked --bin saturn)
           source selfhost/package/versions.env
           case "$RUNNER_OS" in
             Linux) asset=linux_amd64; sha=$CADDY_LINUX_AMD64_SHA256 ;;

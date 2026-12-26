@@ -1,8 +1,8 @@
 //! Effective shipped Caddy -> production authentication router regression.
 //! Exercises the HTTP hop plus real disposable TLS termination in front of
-//! shipped HTTP Caddy configurations. No live Fly/Tailscale service is contacted.
+//! shipped HTTP Caddy configurations. No live Tailscale service is contacted.
 mod common;
-#[cfg(all(unix, not(feature = "hosted")))]
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../../crates/saturn-selfhost/src/tailnet.rs"]
 mod tailnet;
@@ -14,9 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const CONFIGS: [&str; 3] = ["Caddyfile", "Caddyfile.prod", "docker/Caddyfile"];
-const HOST: &str = "tenant.test";
-#[cfg(feature = "hosted")]
-const PROOF: &str = "actual_caddy_edge_proof_000000000000000000";
+const HOST: &str = "saturn.test";
 
 struct Fixture {
     caddy: Child,
@@ -35,7 +33,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn start(config: &str, proto: Option<&str>, app: axum::Router) -> Self {
+    async fn start(config: &str, app: axum::Router) -> Self {
         let version = Command::new("caddy")
             .arg("version")
             .output()
@@ -61,7 +59,6 @@ impl Fixture {
                 .join(config),
         )
         .unwrap();
-        assert!(source.contains("header_up X-Saturn-External-Proto {$SATURN_EXTERNAL_PROTO:http}"));
         // Change only disposable listener/upstream bindings. The shipped
         // routing, origin-header policy and disabled admin remain effective.
         let original_site = if config == "docker/Caddyfile" {
@@ -79,13 +76,9 @@ impl Fixture {
         command
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(&path)
-            .env_remove("SATURN_EXTERNAL_PROTO")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap());
-        if let Some(proto) = proto {
-            command.env("SATURN_EXTERNAL_PROTO", proto);
-        }
         drop(reservation);
         let caddy = command.spawn().unwrap();
         let mut fixture = Self {
@@ -168,10 +161,10 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
     let client = client();
     for config in CONFIGS {
         let (_compat, state) = common::test_app_with_config_and_state(common::test_config()).await;
-        let fixture = Fixture::start(config, None, saturn::api::router(state)).await;
+        let fixture = Fixture::start(config, saturn::api::router(state)).await;
         let login = fixture
             .request(&client, reqwest::Method::POST, "/api/v1/login", "")
-            .header("origin", "http://tenant.test")
+            .header("origin", "http://saturn.test")
             .json(&serde_json::json!({"display_name":"local-human", "existing":true}))
             .send()
             .await
@@ -185,7 +178,7 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
                 "/api/v1/dispatcher/pause",
                 &identity,
             )
-            .header("origin", "http://tenant.test")
+            .header("origin", "http://saturn.test")
             .send()
             .await
             .unwrap();
@@ -197,7 +190,7 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
                 "/api/v1/operator/session",
                 &identity,
             )
-            .header("origin", "http://tenant.test")
+            .header("origin", "http://saturn.test")
             .json(&serde_json::json!({"token":common::TEST_OPERATOR_TOKEN}))
             .send()
             .await
@@ -214,7 +207,7 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
         for (label, origin) in [
             ("opaque", "null"),
             ("foreign", "https://foreign.test"),
-            ("spoofed_https", "https://tenant.test"),
+            ("spoofed_https", "https://saturn.test"),
         ] {
             let denied = fixture
                 .request(
@@ -225,7 +218,6 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
                 )
                 .header("origin", origin)
                 .header("x-forwarded-proto", "https")
-                .header("x-saturn-external-proto", "https")
                 .send()
                 .await
                 .unwrap();
@@ -253,9 +245,8 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
                 "/api/v1/dispatcher/pause",
                 &human,
             )
-            .header("origin", "http://tenant.test")
+            .header("origin", "http://saturn.test")
             .header("x-forwarded-proto", "https")
-            .header("x-saturn-external-proto", "https")
             .send()
             .await
             .unwrap();
@@ -263,178 +254,19 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
     }
 }
 
-#[cfg(feature = "hosted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_shipped_proxy_accepts_proven_https_human_over_http_hop_only() {
+async fn configured_https_and_launcher_http_origins_both_work() {
     let client = client();
     for config in CONFIGS {
         let mut configuration = common::test_config();
-        configuration.tenant.owner = Some("google:edge-human".into());
-        configuration.tenant.edge_proof = Some(PROOF.into());
+        configuration.api.external_base_url = Some(" HTTPS://Saturn.test:443/ ".into());
         let (_compat, state) = common::test_app_with_config_and_state(configuration).await;
-        let fixture = Fixture::start(config, Some("https"), saturn::api::router(state)).await;
-        // Signed edge identity ONLY: no synthetic operator capability cookie.
-        let signed = common::mint_signed_session_cookie("google:edge-human");
-        let identity = signed.split(';').next().unwrap();
-        for (label, origin, proof) in [
-            ("opaque", Some("null"), Some(PROOF)),
-            ("foreign", Some("https://foreign.test"), Some(PROOF)),
-            ("originless", None, Some(PROOF)),
-            ("missing_proof", Some("https://tenant.test"), None),
-            (
-                "wrong_proof",
-                Some("https://tenant.test"),
-                Some("wrong-proof"),
-            ),
-            ("spoofed_protocol", Some("http://tenant.test"), Some(PROOF)),
-        ] {
-            let mut denied = fixture
-                .request(
-                    &client,
-                    reqwest::Method::POST,
-                    "/api/v1/dispatcher/pause",
-                    identity,
-                )
-                .header("x-forwarded-proto", "http")
-                .header("x-saturn-external-proto", "http");
-            if let Some(origin) = origin {
-                denied = denied.header("origin", origin);
-            }
-            if let Some(proof) = proof {
-                denied = denied.header("x-saturn-edge-proof", proof);
-            }
-            let denied = denied.send().await.unwrap();
-            assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{label} {config}");
-        }
-        let no_identity = fixture
-            .request(
-                &client,
-                reqwest::Method::POST,
-                "/api/v1/dispatcher/pause",
-                "",
-            )
-            .header("origin", "https://tenant.test")
-            .header("x-saturn-edge-proof", PROOF)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            no_identity.status(),
-            StatusCode::UNAUTHORIZED,
-            "no_identity {config}"
-        );
+        // The remote HTTPS origin comes ONLY from the fixed API configuration.
+        let fixture = Fixture::start(config, saturn::api::router(state)).await;
         let login = fixture
             .request(&client, reqwest::Method::POST, "/api/v1/login", "")
-            .header("origin", "https://tenant.test")
-            .header("x-saturn-edge-proof", PROOF)
-            .json(&serde_json::json!({"display_name":"agent-name"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            login.status(),
-            StatusCode::FORBIDDEN,
-            "tenant_name_login {config}"
-        );
-        let accepted = fixture
-            .request(
-                &client,
-                reqwest::Method::POST,
-                "/api/v1/dispatcher/pause",
-                identity,
-            )
-            .header("origin", "https://tenant.test")
-            .header("x-saturn-edge-proof", PROOF)
+            .header("origin", "https://saturn.test")
             .header("x-forwarded-proto", "http")
-            .header("x-saturn-external-proto", "http")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(accepted.status(), StatusCode::OK, "proven_https {config}");
-        let replay = fixture
-            .request(
-                &client,
-                reqwest::Method::POST,
-                "/api/v1/dispatcher/resume",
-                identity,
-            )
-            .header("origin", "https://tenant.test")
-            .header(
-                "fly-replay-src",
-                format!("instance=test;region=iad;state={PROOF}"),
-            )
-            .header("x-forwarded-proto", "http")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(replay.status(), StatusCode::OK, "fly_replay_https {config}");
-        let manifest = fixture
-            .request(
-                &client,
-                reqwest::Method::GET,
-                "/api/v1/auth/github/app/new",
-                identity,
-            )
-            .header("origin", "https://tenant.test")
-            .header("x-saturn-edge-proof", PROOF)
-            .header("x-forwarded-proto", "http")
-            .header("x-saturn-external-proto", "http")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(manifest.status(), StatusCode::OK, "https_manifest {config}");
-        let manifest = manifest.text().await.unwrap();
-        assert!(
-            manifest.contains("https://tenant.test/api/v1/auth/github/callback"),
-            "{config}: {manifest}"
-        );
-        assert!(
-            !manifest.contains("http://tenant.test/api/v1/auth/github/callback"),
-            "{config}: {manifest}"
-        );
-        let exchange = fixture
-            .request(
-                &client,
-                reqwest::Method::POST,
-                "/api/v1/operator/session",
-                identity,
-            )
-            .header("origin", "https://tenant.test")
-            .header("x-saturn-edge-proof", PROOF)
-            .json(&serde_json::json!({"token":common::TEST_OPERATOR_TOKEN}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            exchange.status(),
-            StatusCode::NO_CONTENT,
-            "https_exchange {config}"
-        );
-        assert!(exchange
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("Secure"));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
-    let client = client();
-    for config in CONFIGS {
-        let mut configuration = common::test_config();
-        configuration.api.external_base_url = Some(" HTTPS://Tenant.test:443/ ".into());
-        let (_compat, state) = common::test_app_with_config_and_state(configuration).await;
-        // Caddy sends HTTP server policy and overwrites caller metadata. The
-        // remote HTTPS origin comes ONLY from the fixed API configuration.
-        let fixture = Fixture::start(config, None, saturn::api::router(state)).await;
-        let login = fixture
-            .request(&client, reqwest::Method::POST, "/api/v1/login", "")
-            .header("origin", "https://tenant.test")
-            .header("x-forwarded-proto", "http")
-            .header("x-saturn-external-proto", "http")
             .json(&serde_json::json!({"display_name":"remote-human", "existing":true}))
             .send()
             .await
@@ -448,7 +280,7 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                 "/api/v1/dispatcher/pause",
                 &identity,
             )
-            .header("origin", "https://tenant.test")
+            .header("origin", "https://saturn.test")
             .send()
             .await
             .unwrap();
@@ -464,9 +296,8 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                 "/api/v1/operator/session",
                 &identity,
             )
-            .header("origin", "https://tenant.test")
+            .header("origin", "https://saturn.test")
             .header("x-forwarded-proto", "http")
-            .header("x-saturn-external-proto", "http")
             .json(&serde_json::json!({"token":common::TEST_OPERATOR_TOKEN}))
             .send()
             .await
@@ -491,12 +322,12 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
             ("opaque", Some("null"), HOST),
             ("foreign", Some("https://foreign.test"), HOST),
             ("originless", None, HOST),
-            ("spoofed_http", Some("http://tenant.test"), HOST),
+            ("spoofed_http", Some("http://saturn.test"), HOST),
             ("foreign_host", Some("https://foreign.test"), "foreign.test"),
             (
                 "noncanonical_host",
-                Some("https://tenant.test"),
-                "tenant.test:443",
+                Some("https://saturn.test"),
+                "saturn.test:443",
             ),
             (
                 "remote_cap_on_local",
@@ -513,8 +344,7 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                     host,
                 )
                 .header("x-forwarded-host", HOST)
-                .header("x-forwarded-proto", "https")
-                .header("x-saturn-external-proto", "https");
+                .header("x-forwarded-proto", "https");
             if let Some(origin) = origin {
                 denied = denied.header("origin", origin);
             }
@@ -531,9 +361,8 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                 "/api/v1/dispatcher/pause",
                 &remote_human,
             )
-            .header("origin", "https://tenant.test")
+            .header("origin", "https://saturn.test")
             .header("x-forwarded-proto", "http")
-            .header("x-saturn-external-proto", "http")
             .send()
             .await
             .unwrap();
@@ -545,16 +374,20 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                 "/api/v1/auth/github/app/new",
                 &remote_human,
             )
-            .header("origin", "https://tenant.test")
+            .header("origin", "https://saturn.test")
             .send()
             .await
             .unwrap();
         assert_eq!(manifest.status(), StatusCode::OK, "https_manifest {config}");
-        assert!(manifest
-            .text()
-            .await
-            .unwrap()
-            .contains("https://tenant.test/api/v1/auth/github/callback"));
+        let manifest = manifest.text().await.unwrap();
+        for (scheme, expected) in [("https", true), ("http", false)] {
+            let callback = format!("{scheme}://{HOST}/api/v1/auth/github/callback");
+            assert_eq!(
+                manifest.contains(&callback),
+                expected,
+                "{config}: {manifest}"
+            );
+        }
 
         for host in ["localhost:9000", "127.0.0.1:9090", "[::1]:8080"] {
             let origin = format!("http://{host}");
@@ -568,7 +401,6 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                 )
                 .header("origin", &origin)
                 .header("x-forwarded-proto", "https")
-                .header("x-saturn-external-proto", "https")
                 .json(&serde_json::json!({"token":common::TEST_OPERATOR_TOKEN}))
                 .send()
                 .await
@@ -599,7 +431,6 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                 )
                 .header("origin", &origin)
                 .header("x-forwarded-proto", "https")
-                .header("x-saturn-external-proto", "https")
                 .send()
                 .await
                 .unwrap();
@@ -615,7 +446,7 @@ async fn configured_selfhost_https_and_launcher_http_work_without_edge_proof() {
                     "/api/v1/dispatcher/pause",
                     &local_human,
                 )
-                .header("origin", "https://tenant.test")
+                .header("origin", "https://saturn.test")
                 .send()
                 .await
                 .unwrap();
@@ -709,18 +540,10 @@ impl TlsFront {
         serde_json::to_string(&tls_events(&self.log)).unwrap()
     }
 
-    async fn start(
-        reservation: std::net::TcpListener,
-        proxy: Fixture,
-        edge_proof: Option<&str>,
-    ) -> Self {
+    async fn start(reservation: std::net::TcpListener, proxy: Fixture) -> Self {
         let port = reservation.local_addr().unwrap().port();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("TLS.Caddyfile");
-        let proof = edge_proof.map_or_else(
-            || "header_up -X-Saturn-Edge-Proof\n".into(),
-            |proof| format!("header_up X-Saturn-Edge-Proof {proof}\n"),
-        );
         // On-demand issuance completes inside the first handshake, not after bind.
         std::fs::write(
             &path,
@@ -728,7 +551,7 @@ impl TlsFront {
                 "{{\n admin off\n auto_https disable_redirects\n skip_install_trust\n\
              log default {{\n level DEBUG\n include tls pki http.stdlib\n }}\n}}\n\
              https://{HOST}:{port} {{\n bind 127.0.0.1\n tls internal {{\n on_demand\n }}\n\
-             reverse_proxy {} {{\n header_up -Fly-Replay-Src\n {proof} }}\n}}\n",
+             reverse_proxy {}\n}}\n",
                 proxy.base
             ),
         )
@@ -743,7 +566,6 @@ impl TlsFront {
             .env("XDG_DATA_HOME", &data)
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .env_remove("SATURN_EXTERNAL_PROTO")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap());
@@ -756,7 +578,7 @@ impl TlsFront {
             port,
             root_ca: Vec::new(),
             log,
-            leaf: data.join("caddy/certificates/local/tenant.test/tenant.test.crt"),
+            leaf: data.join("caddy/certificates/local/saturn.test/saturn.test.crt"),
             _proxy: proxy,
             _directory: directory,
         };
@@ -812,13 +634,12 @@ impl TlsFront {
             ),
             (
                 "noncanonical_origin",
-                Some(format!("HTTPS://Tenant.test:{}", self.port).as_str()),
+                Some(format!("HTTPS://Saturn.test:{}", self.port).as_str()),
             ),
         ] {
             let mut request = self
                 .request(client, "/api/v1/dispatcher/pause", identity)
                 .header("x-forwarded-proto", "http")
-                .header("x-saturn-external-proto", "http")
                 .header("x-forwarded-host", "foreign.test");
             if let Some(origin) = origin {
                 request = request.header("origin", origin);
@@ -879,8 +700,8 @@ async fn cold_tls_fixture_issues_on_first_handshake_before_http() {
         }),
     );
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = Fixture::start("docker/Caddyfile", None, app).await;
-    let front = TlsFront::start(reservation, proxy, None).await;
+    let proxy = Fixture::start("docker/Caddyfile", app).await;
+    let front = TlsFront::start(reservation, proxy).await;
     assert!(
         !front.leaf.exists(),
         "leaf must be issued by the first handshake"
@@ -920,10 +741,10 @@ async fn actual_tls_to_shipped_http_proxy_authenticates_fixed_origin_selfhost() 
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     let mut config = common::test_config();
-    config.api.external_base_url = Some(format!(" HTTPS://Tenant.test:{port}/ "));
+    config.api.external_base_url = Some(format!(" HTTPS://Saturn.test:{port}/ "));
     let (_compat, state) = common::test_app_with_config_and_state(config).await;
-    let proxy = Fixture::start("docker/Caddyfile", None, saturn::api::router(state)).await;
-    let front = TlsFront::start(reservation, proxy, None).await;
+    let proxy = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await;
+    let front = TlsFront::start(reservation, proxy).await;
     // Negative control: the same genuine TLS endpoint is not trusted without
     // this fixture's generated CA. No danger_accept_invalid_* is used.
     let untrusted = front
@@ -960,7 +781,6 @@ async fn actual_tls_to_shipped_http_proxy_authenticates_fixed_origin_selfhost() 
         .request(&client, "/api/v1/operator/session", &identity)
         .header("origin", &front.origin)
         .header("x-forwarded-proto", "http")
-        .header("x-saturn-external-proto", "http")
         .json(&serde_json::json!({"token":common::TEST_OPERATOR_TOKEN}))
         .send()
         .await
@@ -979,52 +799,13 @@ async fn actual_tls_to_shipped_http_proxy_authenticates_fixed_origin_selfhost() 
         .request(&client, "/api/v1/dispatcher/pause", &human)
         .header("origin", &front.origin)
         .header("x-forwarded-proto", "http")
-        .header("x-saturn-external-proto", "http")
         .send()
         .await
         .unwrap();
     assert_eq!(accepted.status(), StatusCode::OK);
 }
 
-#[cfg(feature = "hosted")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actual_tls_edge_to_shipped_http_proxy_authenticates_signed_hosted_human() {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut config = common::test_config();
-    config.tenant.owner = Some("google:tls-edge-human".into());
-    config.tenant.edge_proof = Some(PROOF.into());
-    let (_compat, state) = common::test_app_with_config_and_state(config).await;
-    let proxy = Fixture::start(
-        "docker/Caddyfile",
-        Some("https"),
-        saturn::api::router(state),
-    )
-    .await;
-    let front = TlsFront::start(reservation, proxy, Some(PROOF)).await;
-    let client = front.client(true);
-    let signed = common::mint_signed_session_cookie("google:tls-edge-human");
-    let identity = signed.split(';').next().unwrap();
-    front.reject_foreign_requests(&client, identity).await;
-    let accepted = front
-        .request(&client, "/api/v1/dispatcher/pause", identity)
-        .header("origin", &front.origin)
-        .header("x-forwarded-proto", "http")
-        .header("x-saturn-external-proto", "http")
-        .header("x-saturn-edge-proof", "caller-wrong-proof")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepted.status(), StatusCode::OK);
-    let anonymous = front
-        .request(&client, "/api/v1/dispatcher/pause", "")
-        .header("origin", &front.origin)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[cfg(all(unix, not(feature = "hosted")))]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protected_serve_socket_authorizes_name_login_but_denies_agent_hairpin() {
     use http_body_util::{BodyExt, Full};
@@ -1092,7 +873,7 @@ async fn protected_serve_socket_authorizes_name_login_but_denies_agent_hairpin()
     config.api.external_base_url = Some("https://saturn.tail.test".into());
     let (_, state) = common::test_app_with_config_and_state(config).await;
     let events = state.events.clone();
-    let fixture = Fixture::start("docker/Caddyfile", None, saturn::api::router(state)).await;
+    let fixture = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await;
     let port = reqwest::Url::parse(&fixture.base).unwrap().port().unwrap();
     let policy = Arc::new(
         tailnet::Policy::new(
@@ -1263,7 +1044,7 @@ async fn vm_proxy_sends_every_app_host_path_to_the_saturn_gate() {
     let mut config = common::test_config();
     config.selfhost.managed_vm = true;
     let (_compat, state) = common::test_app_with_config_and_state(config).await;
-    let fixture = Fixture::start("docker/Caddyfile", None, saturn::api::router(state)).await;
+    let fixture = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await;
     let port = fixture.base.rsplit(':').next().unwrap().to_string();
     let app = format!("app-0b3c8f0e-7a6d-4e7b-9c1a-2f3e4d5c6b7a.localhost:{port}");
     for path in ["/", "/ws", "/api/v1/me", "/health", "/c/x/api/v1/me"] {

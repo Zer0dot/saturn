@@ -600,7 +600,7 @@ async fn try_up(a: &Args, dir: PathBuf) -> Result<()> {
 async fn login(base: &str) -> Result<String> {
     let request = Api::new(base.to_string(), String::new())
         .request(reqwest::Method::POST, "/api/v1/login")
-        // existing: open auth 409s a taken name; hosted ignores the field.
+        // Without `existing`, a taken name is a 409.
         .json(&json!({ "display_name": "harness", "existing": true }));
     cookie_set_by(request).await.context("POST /login")
 }

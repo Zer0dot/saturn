@@ -49,7 +49,7 @@ fn only_canonical_app_hosts_reach_the_proxy_and_other_localhost_names_are_refuse
         "localhost:8080",
         "127.0.0.1:8080",
         "[::1]:8080",
-        "tenant.test",
+        "saturn.test",
     ] {
         assert_eq!(classify(&headers(host)), AppHost::Saturn, "{host}");
     }
@@ -134,7 +134,7 @@ fn ambiguous_or_undecodable_localhost_hosts_fail_closed() {
     );
     assert_eq!(classify(&raw), AppHost::Invalid);
     let mut saturn = headers("localhost:8080");
-    saturn.append(header::HOST, "tenant.test".parse().unwrap());
+    saturn.append(header::HOST, "saturn.test".parse().unwrap());
     assert_eq!(classify(&saturn), AppHost::Saturn);
 }
 
@@ -191,7 +191,7 @@ async fn fixture_app() -> u16 {
                 axum::Json(serde_json::json!({
                     "cookie": headers.get("cookie").and_then(|v| v.to_str().ok()),
                     "host": headers.get("host").and_then(|v| v.to_str().ok()),
-                    "saturn": headers.get("x-saturn-external-proto").is_some(),
+                    "saturn": headers.get("x-saturn-tailnet-proof").is_some(),
                 }))
             }),
         )
@@ -280,7 +280,7 @@ impl Session {
             .get(format!("{}{path}", self.base))
             .header("host", &self.host)
             .header("cookie", cookie)
-            .header("x-saturn-external-proto", "https")
+            .header("x-saturn-tailnet-proof", "SECRET")
     }
 }
 

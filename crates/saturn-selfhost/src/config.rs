@@ -461,17 +461,17 @@ mod tests {
     fn invalid_public_url_fails_without_echoing_credentials() {
         for raw in [
             "",
-            "tenant.test",
-            "ftp://tenant.test",
-            "https://user:secret@tenant.test",
-            "https://tenant.test/path",
-            "https://tenant.test/path/..",
-            "https://tenant.test/.",
-            "https://tenant.test\\path",
-            "https://tenant.test?q=secret",
-            "https://tenant.test#secret",
-            "https://ten\nant.test",
-            "https://tenant_bad.test",
+            "saturn.test",
+            "ftp://saturn.test",
+            "https://user:secret@saturn.test",
+            "https://saturn.test/path",
+            "https://saturn.test/path/..",
+            "https://saturn.test/.",
+            "https://saturn.test\\path",
+            "https://saturn.test?q=secret",
+            "https://saturn.test#secret",
+            "https://sat\nurn.test",
+            "https://saturn_bad.test",
         ] {
             let error = cfg(&[("SATURN_API__EXTERNAL_BASE_URL", raw)])
                 .unwrap_err()

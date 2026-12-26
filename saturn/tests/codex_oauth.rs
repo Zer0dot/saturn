@@ -66,8 +66,7 @@ async fn logout(api: &Api) {
         .is(StatusCode::NO_CONTENT);
 }
 
-/// The hosted tenant must never expose a per-user subscription login; the
-/// absent route is also how the client feature-detects.
+/// The absent route is how the client detects that sign-in is off.
 #[tokio::test]
 async fn codex_routes_are_absent_without_the_selfhost_flag() {
     let (api, _) = Api::authed().await;

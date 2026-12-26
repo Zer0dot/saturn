@@ -190,11 +190,11 @@ fn override_picks_preserve_each_providers_closed_state_and_draft() {
 
 #[test]
 fn refresh_lives_with_the_host_title_and_load_errors_still_show() {
-    let hosted = render(
+    let view = render(
         || rsx! { ModelsProvidersView { data: ModelsProvidersData { error: Some("Could not load".into()), ..Default::default() }, on_intent: |_| {} } },
     );
-    assert!(hosted.contains("Could not load"));
-    assert!(!hosted.contains("Refresh providers"));
+    assert!(view.contains("Could not load"));
+    assert!(!view.contains("Refresh providers"));
     let title = render(|| rsx! { RefreshProviders { on_intent: |_| {} } });
     assert!(title.contains("Refresh providers"));
 }

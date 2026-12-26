@@ -18,11 +18,8 @@ async fn find_user<'e>(
     Ok(row.map(row_to_user))
 }
 
-async fn insert_user(
-    conn: &mut SqliteConnection,
-    id: String,
-    display_name: &str,
-) -> Result<User, sqlx::Error> {
+async fn insert_user(conn: &mut SqliteConnection, display_name: &str) -> Result<User, sqlx::Error> {
+    let id = new_id();
     let created_at = now();
     sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
         .bind(&id)
@@ -97,7 +94,7 @@ pub async fn create_user(pool: &SqlitePool, display_name: &str) -> Result<User, 
     if !name_available_on(&mut tx, display_name, None).await? {
         return Err(name_collision("users.display_name"));
     }
-    let user = insert_user(&mut tx, new_id(), display_name).await?;
+    let user = insert_user(&mut tx, display_name).await?;
     tx.commit().await?;
     Ok(user)
 }
@@ -162,45 +159,6 @@ pub async fn ensure_system_user(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// `create_user_with_id` error; callers recover from name collisions.
-#[derive(Debug, thiserror::Error)]
-pub enum CreateUserWithIdError {
-    /// `display_name` UNIQUE collision; caller should retry with a new name.
-    #[error("display_name '{0}' is already taken")]
-    DisplayNameTaken(String),
-    /// Caller passed the sentinel `SYSTEM_USER_ID`.
-    #[error("refusing to create user with sentinel SYSTEM_USER_ID")]
-    SentinelId,
-    /// Any other database error.
-    #[error(transparent)]
-    Db(#[from] sqlx::Error),
-}
-
-/// Inserts a user row with a caller-supplied id (edge-minted session subs).
-/// Race-safe: id-UNIQUE loser re-selects the winner's row; name-UNIQUE
-/// collisions surface as `DisplayNameTaken`; rejects SYSTEM_USER_ID (any case).
-pub async fn create_user_with_id(
-    pool: &SqlitePool,
-    id: &str,
-    display_name: &str,
-) -> Result<User, CreateUserWithIdError> {
-    if id.eq_ignore_ascii_case(SYSTEM_USER_ID) {
-        return Err(CreateUserWithIdError::SentinelId);
-    }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(user) = find_user(&mut *tx, "id", id).await? {
-        return Ok(user);
-    }
-    if !name_available_on(&mut tx, display_name, None).await? {
-        return Err(CreateUserWithIdError::DisplayNameTaken(
-            display_name.to_owned(),
-        ));
-    }
-    let user = insert_user(&mut tx, id.to_string(), display_name).await?;
-    tx.commit().await?;
-    Ok(user)
-}
-
 /// Updates display_name (true if a row changed); UNIQUE violations surface
 /// raw so the API layer can map to 409.
 pub async fn set_user_display_name(
@@ -233,7 +191,7 @@ pub async fn create_or_get_user_by_name(
     if !name_available_on(&mut tx, display_name, None).await? {
         return Err(name_collision("users.display_name"));
     }
-    let user = insert_user(&mut tx, new_id(), display_name).await?;
+    let user = insert_user(&mut tx, display_name).await?;
     tx.commit().await?;
     Ok(user)
 }

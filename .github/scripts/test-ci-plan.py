@@ -52,13 +52,13 @@ class Selection(unittest.TestCase):
     def test_client_does_not_rebuild_independent_cargo_roots(self):
         plan = checks.affected(['crates/saturn-app-client/src/components/button.rs'])
         self.assertEqual(plan['packages'], ['saturn-app-client'])
-        self.assertEqual(plan['configs'], ['default', 'open', 'production-hosted', 'production-open'])
+        self.assertEqual(plan['configs'], ['default', 'production'])
         self.assertFalse(any(plan[key] for key in ('runtime', 'macos', 'isolation', 'harness')))
 
-    def test_auth_reaches_actual_transitive_dependents(self):
-        plan = checks.affected(['crates/saturn-app-auth/src/lib.rs'])
-        self.assertEqual(set(plan['packages']), {'saturn-app-auth', 'saturn-app-server'})
-        self.assertEqual(plan['configs'], ['default', 'open'])
+    def test_a_change_reaches_actual_transitive_dependents(self):
+        plan = checks.affected(['crates/saturn-supervisor/src/lib.rs'])
+        self.assertEqual(set(plan['packages']), {'saturn-selfhost', 'saturn-supervisor'})
+        self.assertEqual(plan['configs'], ['default'])
 
     def test_spliced_tailnet_source_reaches_native_security_consumers(self):
         plan = checks.affected(['crates/saturn-selfhost/src/tailnet.rs'])
@@ -208,7 +208,7 @@ class MacosSelection(unittest.TestCase):
                 self.assertTrue(any(checks.fnmatchcase(source, pattern) for pattern in checks.MACOS_INPUTS))
 
 
-ALL = ['saturn-app-auth', 'saturn-app-client', 'saturn-app-server', 'saturn-selfhost', 'saturn-supervisor']
+ALL = ['saturn-app-client', 'saturn-app-server', 'saturn-selfhost', 'saturn-supervisor']
 EVERY = (ALL, True, True, True, True)
 PLAN_ONLY = ([], False, False, False, False)
 SELFHOST = (['saturn-selfhost'], False, False, False, False)
@@ -315,7 +315,7 @@ class NativeBuilds(unittest.TestCase):
     def test_runtime_boundary_builds_are_found_and_every_form_is_recognized(self):
         builds, _, unrecognized = checks.native_builds(*checks.workspace_graph())
         self.assertEqual(unrecognized, [], 'teach scripts/check.py NativeScan this form, or use cargo -p')
-        self.assertLessEqual({'saturn-supervisor', 'saturn-app-server', 'saturn-app-auth'}, builds['runtime'])
+        self.assertLessEqual({'saturn-supervisor', 'saturn-app-server'}, builds['runtime'])
 
     def test_every_built_package_and_its_path_dependencies_select_the_building_job(self):
         cargo = cargo_path_dependencies()
@@ -358,13 +358,14 @@ class NativeBuilds(unittest.TestCase):
     def test_a_new_build_in_a_gated_job_script_selects_that_job(self):
         root, builds, _, unrecognized = self.scan(
             "    steps:\n      - run: bash .github/scripts/outer.sh\n",
-            [('.github/scripts/outer.sh', 'bash "$(dirname "$0")/inner.sh"\ncargo test -p saturn-app-auth\n'),
+            [('.github/scripts/outer.sh', 'bash "$(dirname "$0")/inner.sh"\ncargo test -p saturn-selfhost\n'),
              ('.github/scripts/inner.sh', "cargo build \\\n    -p 'saturn-app-server' --no-default-features\n"
                                           "(\n  cd saturn || exit 1\n  cargo test --lib\n)\n")])
         self.assertEqual(unrecognized, [])
-        self.assertEqual(builds['isolation'], {'saturn-app-server', 'saturn-app-auth'})
+        self.assertEqual(builds['isolation'], {'saturn-app-server', 'saturn-selfhost', 'saturn-supervisor'})
         self.assertEqual(builds['runtime'], set())
-        self.assertTrue(checks.affected(['crates/saturn-app-auth/src/lib.rs'], root)['isolation'])
+        for package in ('saturn-app-server', 'saturn-selfhost'):
+            self.assertTrue(checks.affected([f'crates/{package}/src/main.rs'], root)['isolation'])
         self.assertFalse(checks.affected(['crates/saturn-app-client/src/lib.rs'], root)['isolation'])
 
     def test_member_manifest_path_and_independent_roots_are_recognized(self):
@@ -378,15 +379,15 @@ class NativeBuilds(unittest.TestCase):
 
     def test_an_independent_root_selects_its_job_with_every_member_it_reaches_by_path(self):
         saturn = (ROOT / 'saturn/Cargo.toml').read_text().replace(
-            '[dependencies]\n', '[dependencies]\nsaturn-app-auth = { path = "../crates/saturn-app-auth" }\n', 1)
+            '[dependencies]\n', '[dependencies]\nsaturn-app-server = { path = "../crates/saturn-app-server" }\n', 1)
         root, builds, roots, unrecognized = self.scan(
             "    steps:\n      - working-directory: harness\n        run: cargo test\n"
             "      - run: |\n          cd saturn || exit 1\n          cargo test --lib\n",
             [('saturn/Cargo.toml', saturn)])
         self.assertEqual(unrecognized, [])
         self.assertEqual(roots['isolation'], {'saturn', 'harness'})
-        self.assertEqual(builds['isolation'], {'saturn-app-auth'})
-        self.assertTrue(checks.affected(['crates/saturn-app-auth/src/lib.rs'], root)['isolation'])
+        self.assertEqual(builds['isolation'], {'saturn-app-server'})
+        self.assertTrue(checks.affected(['crates/saturn-app-server/src/lib.rs'], root)['isolation'])
         self.assertTrue(checks.affected(['harness/src/lib.rs'], root)['isolation'])
         self.assertFalse(checks.affected(['crates/saturn-app-client/src/lib.rs'], root)['isolation'])
 
@@ -396,7 +397,7 @@ class NativeBuilds(unittest.TestCase):
         saturn = (ROOT / 'saturn/Cargo.toml').read_text().replace(
             '[dependencies]\n', '[dependencies]\nsaturn-app-server = { path = "../crates/saturn-app-server" }\n', 1)
         check = ('scripts/check.py', (ROOT / 'scripts/check.py').read_text())
-        job = "    steps:\n      - run: python3 scripts/check.py runtime lint-unit hosted\n"
+        job = "    steps:\n      - run: python3 scripts/check.py runtime lint-unit\n"
         root, builds, roots, unrecognized = self.scan(job, [check, ('saturn/Cargo.toml', saturn)])
         self.assertEqual(unrecognized, [])
         self.assertEqual(roots['isolation'], {'saturn'})
@@ -430,24 +431,23 @@ class NativeBuilds(unittest.TestCase):
                 self.assertTrue(any('plan output' in entry for entry in unrecognized), unrecognized)
 
     def test_each_accepted_form_is_read(self):
-        # The grammar today's native jobs use: option-only flag arrays, `cd DIR || exit N`
-        # (scoped by subshells and substitutions), working-directory, quoted matrix values,
-        # literal repo scripts, allowed actions, and the allowed Python entry points.
-        script = ("#!/usr/bin/env bash\nset -euo pipefail\nflags=()\nflags+=(--no-default-features)\n"
-                  'cargo build -p saturn-app-server "${flags[@]}"\n'
+        # The grammar today's native jobs use: `cd DIR || exit N` (scoped by subshells and
+        # substitutions), working-directory, quoted matrix values, literal repo scripts,
+        # allowed actions, and the allowed Python entry points.
+        script = ("#!/usr/bin/env bash\nset -euo pipefail\n"
+                  "cargo build -p saturn-app-server --no-default-features\n"
                   "x=$(cd harness || exit 1; echo)\n"
                   "(\n  cd saturn || exit 1\n  cargo test --lib\n)\n")
         root, builds, roots, unrecognized = self.scan(
             "    runs-on: ubuntu-latest\n    timeout-minutes: 30\n"
-            "    strategy:\n      fail-fast: false\n      matrix:\n        auth: [hosted, open]\n"
+            "    strategy:\n      fail-fast: false\n      matrix:\n        mode: [lint, tests]\n"
             "    steps:\n      - uses: actions/checkout@v4\n      - uses: dtolnay/rust-toolchain@stable\n"
             "      - working-directory: harness\n        run: cargo test --lib\n"
             "      - run: bash .github/scripts/b.sh\n"
-            "      - run: |\n          cargo build -p saturn-app-auth\n          echo '${{ matrix.auth }}'\n",
+            "      - run: |\n          cargo build -p saturn-supervisor\n          echo '${{ matrix.mode }}'\n",
             [('.github/scripts/b.sh', script)])
         self.assertEqual(unrecognized, [])
-        self.assertEqual(builds['isolation'], {'saturn-app-server', 'saturn-app-auth'} | builds['isolation'])
-        self.assertLessEqual({'saturn-app-server', 'saturn-app-auth'}, builds['isolation'])
+        self.assertEqual(builds['isolation'], {'saturn-app-server', 'saturn-supervisor'})
         self.assertEqual(roots['isolation'], {'saturn', 'harness'})
         self.assertTrue(checks.affected(['crates/saturn-app-server/src/lib.rs'], root)['isolation'])
         self.assertTrue(checks.affected(['harness/src/lib.rs'], root)['isolation'])
@@ -466,12 +466,12 @@ class NativeBuilds(unittest.TestCase):
                   "if [ -n \"${OPEN:-}\" ]; then\n"
                   "  UNIT=$(cargo build -p saturn-app-server --message-format=json | jq -r .executable)\n"
                   "  SATURN_DOMAIN_UNIT_BINARY=\"$UNIT\" SATURN_REQUIRE_USERNS_TEST=1 true\nfi\n"
-                  "CARGO_HOME=\"${CARGO_HOME:-$HOME/.cargo}\" cargo build -p saturn-app-auth\n")
+                  "CARGO_HOME=\"${CARGO_HOME:-$HOME/.cargo}\" cargo build -p saturn-supervisor\n")
         _, builds, _, unrecognized = self.scan(
             "    env:\n      SATURN_RTK_TEST_BIN: /usr/local/bin/rtk\n      SATURN_REQUIRE_RTK_TEST: 1\n"
             "    steps:\n      - run: bash .github/scripts/b.sh\n", [('.github/scripts/b.sh', script)])
         self.assertEqual(unrecognized, [])
-        self.assertLessEqual({'saturn-app-server', 'saturn-app-auth'}, builds['isolation'])
+        self.assertLessEqual({'saturn-app-server', 'saturn-supervisor'}, builds['isolation'])
 
     def test_every_form_outside_the_grammar_is_denied_with_its_line_and_selects_everything(self):
         # Deny by default: each fixture differs from an accepted job by one construct, and must
@@ -482,7 +482,6 @@ class NativeBuilds(unittest.TestCase):
         workspace = [('tools/b.sh', 'cargo build --workspace\n')]
         smoke = 'docker/tests/packaging-smoke.py'
         run_smoke = steps.format(f'python3 {smoke}')
-        options = "flags=()\n          flags+=({})\n          cargo build -p saturn-app-auth \"${{flags[@]}}\"\n"
         saturn = "cd saturn || exit 1\n          {}"
         cases = [
             # Cargo calls: literal workspace packages and allow-listed subcommands and options only.
@@ -497,29 +496,29 @@ class NativeBuilds(unittest.TestCase):
             ('non-literal cargo argument', steps.format('cargo build --manifest-path "$DIR/Cargo.toml"'), []),
             ('non-literal cargo argument', steps.format('cargo install --path "$DIR"'), []),
             ('non-literal cargo argument', block.format(saturn.format('cargo test $EXTRA')), []),
-            ('non-literal cargo argument', block.format('cargo build -p saturn-app-auth $(echo --workspace)'), []),
+            ('non-literal cargo argument', block.format('cargo build -p saturn-supervisor $(echo --workspace)'), []),
             ('non-literal cargo argument', steps.format('bash tools/c.sh -p saturn-app-server'),
-             [('tools/c.sh', 'cargo build -p saturn-app-auth "$@"\n')]),
+             [('tools/c.sh', 'cargo build -p saturn-supervisor "$@"\n')]),
             ('cargo argument -psaturn-app-server not allowed', steps.format('cargo build -psaturn-app-server'), []),
             ('cargo -p of unknown package saturn-app-new', steps.format('cargo build -p saturn-app-new'), []),
             ('cargo subcommand nextest not allowed', steps.format('cargo nextest run -p saturn-app-server'), []),
             ('cargo subcommand -C not allowed', steps.format('cargo -C crates/saturn-app-server build'), []),
-            ('cargo subcommand --config not allowed', block.format('cargo --config tools/c.toml build -p saturn-app-auth'), []),
+            ('cargo subcommand --config not allowed', block.format('cargo --config tools/c.toml build -p saturn-supervisor'), []),
             ('cargo argument --config=build.rustc-wrapper=x not allowed',
-             block.format('cargo build -p saturn-app-auth --config=build.rustc-wrapper="x"'), []),
+             block.format('cargo build -p saturn-supervisor --config=build.rustc-wrapper="x"'), []),
             ('cargo configuration saturn/.cargo/config.toml', block.format(saturn.format('cargo test --lib')),
              [('saturn/.cargo/config.toml', '[target.x86_64-unknown-linux-gnu]\nrunner = "bash ../tools/b.sh"\n')]),
-            ('cargo configuration .cargo/config.toml', block.format('cargo build -p saturn-app-auth'),
+            ('cargo configuration .cargo/config.toml', block.format('cargo build -p saturn-supervisor'),
              [('.cargo/config.toml', '[build]\nrustc-wrapper = "tools/w.sh"\n')]),
             ('saturn path dependency ../vendor/x outside every Cargo package', block.format(saturn.format('cargo test --lib')),
              [('saturn/Cargo.toml', (ROOT / 'saturn/Cargo.toml').read_text().replace(
                  '[dependencies]\n', '[dependencies]\nx = { path = "../vendor/x" }\n', 1))]),
-            # Flag arrays: only value-less cargo flags, assigned literally in this shell.
-            ('array element --workspace is not a value-less cargo flag', block.format(options.format('--workspace')), []),
-            ('array element -p is not a value-less cargo flag', block.format(options.format('-p saturn-app-server')), []),
-            ('array element (expansion) is not a value-less cargo flag', block.format(options.format('"$X"')), []),
-            ('not an option-only array of this shell', block.format('cargo build -p saturn-app-auth "${flags[@]}"'), []),
-            ('heredoc or here-string', block.format(options.format('--no-default-features') + '          read -ra flags <<< "$EXTRA"'), []),
+            # Arrays: neither their assignment nor their expansion.
+            *[('function definition or stray (', block.format(f'{array}\n          cargo build -p saturn-supervisor'), [])
+              for array in ('flags=()', 'flags=(--workspace)', 'flags+=(-p saturn-app-server)', 'flags=("$X")')],
+            *[('parameter expansion ${flags[@]}', block.format(f'{command} "${{flags[@]}}"'), [])
+              for command in ('cargo build -p saturn-supervisor', 'echo')],
+            ('heredoc or here-string', block.format('read -ra flags <<< "$EXTRA"'), []),
             # Working directories: unconditional `cd DIR || exit N`, and no cargo inside a member without -p.
             ('cd other than `cd DIR || exit N`', steps.format('cd crates/saturn-app-server && cargo build'), []),
             ('cd other than `cd DIR || exit N`', block.format('cd "$DIR" || exit 1\n          cargo build'), []),
@@ -575,7 +574,7 @@ class NativeBuilds(unittest.TestCase):
             ('assignment to OUT', steps.format('OUT="$(cargo build --workspace)"'), []),
             ('assignment to BUILD', steps.format('BUILD="cargo build --workspace"; $BUILD'), []),
             ('assignment to PYTHONPATH', block.format('PYTHONPATH=tools python3 docker/tests/x.py'), []),
-            ('assignment to RUSTC_WRAPPER', block.format('RUSTC_WRAPPER=tools/w.sh cargo build -p saturn-app-auth'), []),
+            ('assignment to RUSTC_WRAPPER', block.format('RUSTC_WRAPPER=tools/w.sh cargo build -p saturn-supervisor'), []),
             ('export other than allowed assignments', block.format('export BASH_ENV=tools/b.sh; bash -c true'), workspace),
             ('export other than allowed assignments', block.format('export PATH="$PWD/tools:$PATH"; cat x'), []),
             ('redirection >>', block.format('echo tools >> "$GITHUB_PATH"'), []),
@@ -584,7 +583,7 @@ class NativeBuilds(unittest.TestCase):
             ('env entry not an allowed NAME: value', "    env:\n      PATH: tools:/usr/bin\n    steps:\n      - run: cat x\n", []),
             ('env entry not an allowed NAME: value', "    env:\n      BUILD: make app\n    steps:\n      - run: $BUILD\n", []),
             ('env entry not an allowed NAME: value', "    env:\n      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash tools/b.sh\n"
-                                                     "    steps:\n      - run: cargo test -p saturn-app-auth\n", workspace),
+                                                     "    steps:\n      - run: cargo test -p saturn-supervisor\n", workspace),
             ('workflow-level key outside name/on/permissions/concurrency', steps.format('true'), workspace, 'env:\n  BASH_ENV: tools/b.sh\n'),
             ('workflow-level key outside name/on/permissions/concurrency', steps.format('true'), [], 'defaults:\n  run:\n    shell: bash\n'),
             # Python: only the allowed entry points, each within its static grammar.
@@ -611,24 +610,24 @@ class NativeBuilds(unittest.TestCase):
                  [('docker/tests/threading/__init__.py', '')]),
                 ("2: top-level statement that may run code", "import subprocess\nsubprocess.run(['docker', 'build'])\n", [])]],
             ('scripts/check.py:1: selectors.py beside the script shadows a standard-library module',
-             steps.format('python3 scripts/check.py runtime lint-unit hosted'),
+             steps.format('python3 scripts/check.py runtime lint-unit'),
              [('scripts/check.py', (ROOT / 'scripts/check.py').read_text()), ('scripts/selectors.py', '')]),
             # Round 4, gap 1: a `:-` default sets a new value; only CARGO_HOME/RUSTUP_HOME under $HOME may.
             ('export other than allowed assignments',
-             block.format('export RUSTC_WRAPPER="${RUSTC_WRAPPER:-tools/b.sh}"; cargo build -p saturn-app-auth'), workspace),
+             block.format('export RUSTC_WRAPPER="${RUSTC_WRAPPER:-tools/b.sh}"; cargo build -p saturn-supervisor'), workspace),
             ('assignment to BASH_ENV', block.format('BASH_ENV="${BASH_ENV:-tools/b.sh}" bash tools/ok.sh'),
              workspace + [('tools/ok.sh', 'true\n')]),
             ('assignment to RUSTC_WRAPPER',
-             block.format('env RUSTC_WRAPPER="${RUSTC_WRAPPER:-tools/w.sh}" cargo build -p saturn-app-auth'), []),
+             block.format('env RUSTC_WRAPPER="${RUSTC_WRAPPER:-tools/w.sh}" cargo build -p saturn-supervisor'), []),
             ('assignment to PYTHONPATH', block.format(f'PYTHONPATH="${{PYTHONPATH:-tools}}" python3 {smoke}'), []),
-            ('assignment to CDPATH', block.format('CDPATH="${CDPATH:-crates}" cargo build -p saturn-app-auth'), []),
+            ('assignment to CDPATH', block.format('CDPATH="${CDPATH:-crates}" cargo build -p saturn-supervisor'), []),
             ('assignment to RUSTUP_TOOLCHAIN',
-             block.format('RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}" cargo build -p saturn-app-auth'), []),
-            ('assignment to CARGO_HOME', block.format('CARGO_HOME="${CARGO_HOME:-tools}" cargo build -p saturn-app-auth'), []),
+             block.format('RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}" cargo build -p saturn-supervisor'), []),
+            ('assignment to CARGO_HOME', block.format('CARGO_HOME="${CARGO_HOME:-tools}" cargo build -p saturn-supervisor'), []),
             # Gap 2: unquoted brace and glob characters expand.
-            ('non-literal cargo argument', block.format('cargo test -p saturn-app-auth {--workspace,}'), []),
-            ('non-literal cargo argument', block.format('cargo test -p saturn-app-auth {-p,saturn-app-server}'), []),
-            ('non-literal cargo argument', block.format('mkdir -p ./--workspace\n          cargo test -p saturn-app-auth ?-workspace'), []),
+            ('non-literal cargo argument', block.format('cargo test -p saturn-supervisor {--workspace,}'), []),
+            ('non-literal cargo argument', block.format('cargo test -p saturn-supervisor {-p,saturn-app-server}'), []),
+            ('non-literal cargo argument', block.format('mkdir -p ./--workspace\n          cargo test -p saturn-supervisor ?-workspace'), []),
             ('tar argument that may expand to an option',
              block.format('TMP=$(mktemp -d)\n          tar -xzf "$TMP/a.tar.gz" -C "$TMP" {-I,zstd}'), []),
             ('program from a variable or substitution', steps.format('carg? build -p saturn-app-server'), []),
@@ -669,24 +668,24 @@ class NativeBuilds(unittest.TestCase):
                                              "          command: build\n          args: -p saturn-app-server\n", []),
             ('job key not in the allow-list', "    uses: ./.github/workflows/build.yml\n", []),
             ('job key not in the allow-list', "    uses: Zer0dot/ci/.github/workflows/rust.yml@v1\n", []),
-            ('job key not in the allow-list', "    container: rust:1\n    steps:\n      - run: cargo build -p saturn-app-auth\n", []),
+            ('job key not in the allow-list', "    container: rust:1\n    steps:\n      - run: cargo build -p saturn-supervisor\n", []),
             ('job key not in the allow-list', "    steps:\n    - run: cargo build -p saturn-app-server\n", []),
             ('run: other than `|` or a one-line plain scalar', "    steps:\n      - run: >\n          cargo build\n          -p saturn-app-server\n", []),
             ('run: other than `|` or a one-line plain scalar',
-             "    steps:\n      - run: cargo build -p saturn-app-auth\n          -p saturn-app-server\n", []),
+             "    steps:\n      - run: cargo build -p saturn-supervisor\n          -p saturn-app-server\n", []),
             ('run: other than `|` or a one-line plain scalar', steps.format('"cargo build --workspace"'), []),
             ('run: other than `|` or a one-line plain scalar', "    steps:\n      - run: |2\n            cargo build\n", []),
             ('step key not in the allow-list (or repeated)', "    steps:\n      - {run: bash tools/b.sh}\n", workspace),
             ('step key not in the allow-list (or repeated)', "    steps:\n      - name: x\n        \"run\": bash tools/b.sh\n", workspace),
             ('step key not in the allow-list (or repeated)', "    steps:\n      - shell: python\n        run: print('cargo')\n", []),
             ('step key not in the allow-list (or repeated)', "    steps:\n      - *build\n", []),
-            ('step key not in the allow-list (or repeated)', "    steps:\n      - &build\n        run: cargo build -p saturn-app-auth\n", []),
+            ('step key not in the allow-list (or repeated)', "    steps:\n      - &build\n        run: cargo build -p saturn-supervisor\n", []),
             ('flow-style steps', "    steps: [{run: bash tools/b.sh}]\n", workspace),
             ('defaults: other than run: working-directory:', "    defaults: {run: {working-directory: saturn}}\n    steps:\n      - run: cargo test\n", []),
-            ('runner other than ubuntu-* or macos-*', "    runs-on: windows-latest\n    steps:\n      - run: cargo build -p saturn-app-auth\n", []),
+            ('runner other than ubuntu-* or macos-*', "    runs-on: windows-latest\n    steps:\n      - run: cargo build -p saturn-supervisor\n", []),
             ('GitHub expression in run: other than a quoted matrix value', steps.format('cargo build -p ${{ matrix.package }}'), []),
             ('GitHub expression in run: other than a quoted matrix value', steps.format('${{ matrix.cmd }}'), []),
-            ('GitHub expression in run: other than a quoted matrix value', block.format('cargo build -p saturn-app-auth ${{ matrix.extra }}'), []),
+            ('GitHub expression in run: other than a quoted matrix value', block.format('cargo build -p saturn-supervisor ${{ matrix.extra }}'), []),
             # A job that needs a gated job runs only when it does, so it may not exist outside the scan.
             ('job later needs native-gated job native', steps.format('true') + "  later:\n    needs: native\n    steps:\n"
                                                                              "      - run: cargo build --workspace\n", []),
@@ -847,8 +846,7 @@ class NativeBuilds(unittest.TestCase):
                 patch.object(checks, 'platform_shard', side_effect=lambda found, index: ['case'] if index == 0 else []), \
                 patch('sys.stdout', new_callable=io.StringIO):
             for mode in ('lint-unit', 'tests', 'platform-0', 'platform-1', 'cap'):
-                for auth in ('hosted', 'open'):
-                    checks.runtime(mode, auth)
+                checks.runtime(mode)
         self.assertTrue(any(args[0] == 'cargo' for args, _ in calls))
         sites = process_call_sites(path, ['runtime'], {'run', 'subprocess.run', 'subprocess.check_output'})
         self.assertTrue(sites)
@@ -862,15 +860,15 @@ class NativeBuilds(unittest.TestCase):
 
 
 class CacheKeys(unittest.TestCase):
-    def test_actual_shared_key_partitions_auth_and_build_artifacts(self):
+    def test_actual_shared_key_partitions_build_artifacts(self):
         # rust-cache ignores `key` when `shared-key` is supplied. Lint metadata
         # must not win the immutable entry intended for linked test libraries.
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         blocks = re.findall(r'- uses: Swatinem/rust-cache@v2\n        with:\n((?:          .*\n)+)', workflow)
         partitions = [block for block in blocks if 'shared-key: runtime-${{' in block]
         self.assertEqual(len(partitions), 2)  # PR consumer and main producer.
-        consumer = "runtime-${{ matrix.auth }}-${{ matrix.mode == 'lint-unit' && 'lint' || 'tests' }}"
-        producer = 'runtime-${{ matrix.auth }}-${{ matrix.kind }}'
+        consumer = "runtime-${{ matrix.mode == 'lint-unit' && 'lint' || 'tests' }}"
+        producer = 'runtime-${{ matrix.kind }}'
         self.assertTrue(any('shared-key: ' + consumer in block for block in partitions))
         self.assertTrue(any('shared-key: ' + producer in block for block in partitions))
         for block in partitions:
@@ -883,32 +881,28 @@ class Commands(unittest.TestCase):
             {'name': 'platform', 'kind': ['test']}, {'name': 'new_security', 'kind': ['test']},
             {'name': 'api_rest', 'kind': ['test']}, {'name': 'saturn', 'kind': ['lib']}]}]}
         with patch.object(checks.subprocess, 'check_output', return_value=json.dumps(metadata)), patch.object(checks, 'run') as run:
-            checks.runtime('tests', 'open')
+            checks.runtime('tests')
         self.assertEqual(run.call_args_list[0].args[0], [
-            'cargo', 'test', '--no-default-features',
-            '--test', 'api_rest', '--test', 'new_security'])
+            'cargo', 'test', '--test', 'api_rest', '--test', 'new_security'])
         self.assertEqual(run.call_count, 1)
 
-    def test_each_auth_lint_unit_lane_keeps_strict_lint_then_unit_and_documentation_tests(self):
-        for auth in ('hosted', 'open'):
-            with self.subTest(auth=auth), patch.object(checks, 'run') as run:
-                checks.runtime('lint-unit', auth)
-                flags = [] if auth == 'hosted' else ['--no-default-features']
-                self.assertEqual([call.args[0] for call in run.call_args_list], [
-                    ['cargo', 'fmt', '--check'],
-                    ['cargo', 'clippy', '--all-targets', *flags, '--', '-D', 'warnings'],
-                    ['cargo', 'test', '--lib', '--bins', *flags],
-                    ['cargo', 'test', '--doc', *flags]])
+    def test_lint_unit_lane_keeps_strict_lint_then_unit_and_documentation_tests(self):
+        with patch.object(checks, 'run') as run:
+            checks.runtime('lint-unit')
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ['cargo', 'fmt', '--check'],
+            ['cargo', 'clippy', '--all-targets', '--', '-D', 'warnings'],
+            ['cargo', 'test', '--lib', '--bins'],
+            ['cargo', 'test', '--doc']])
 
-    def test_runtime_matrix_runs_every_mode_for_both_auths(self):
+    def test_runtime_matrix_runs_every_mode(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        self.assertIn('        auth: [hosted, open]\n', workflow)
         self.assertIn('        mode: [lint-unit, tests, platform-0, platform-1, cap, boundary]\n', workflow)
 
     def test_native_command_failure_propagates_instead_of_becoming_success(self):
         with patch.object(checks.subprocess, 'run', side_effect=subprocess.CalledProcessError(7, 'cargo')) as run, patch('sys.stdout', new_callable=io.StringIO):
             with self.assertRaises(subprocess.CalledProcessError):
-                checks.runtime('lint-unit', 'open')
+                checks.runtime('lint-unit')
             self.assertTrue(run.call_args.kwargs['check'])
 
     def test_captured_test_failure_keeps_diagnostics_and_propagates(self):
@@ -922,29 +916,31 @@ class Commands(unittest.TestCase):
     def test_cap_keeps_the_exact_existing_oracle(self):
         result = subprocess.CompletedProcess([], 0, stdout=f'test {checks.CAP} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;')
         with patch.object(checks, 'run', return_value=result) as run, patch('sys.stdout', new_callable=io.StringIO):
-            checks.runtime('cap', 'open')
-        self.assertEqual(run.call_args.args[0], ['cargo', 'test', '--test', 'platform', '--no-default-features', checks.CAP, '--', '--exact'])
+            checks.runtime('cap')
+        self.assertEqual(run.call_args.args[0], ['cargo', 'test', '--test', 'platform', checks.CAP, '--', '--exact'])
         with patch.object(checks, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='0 tests')), patch('sys.stdout', new_callable=io.StringIO):
             with self.assertRaises(AssertionError):
-                checks.runtime('cap', 'hosted')
+                checks.runtime('cap')
 
     def test_workspace_configurations_retain_native_and_wasm_checks(self):
-        for config in ('default', 'open', 'production-hosted', 'production-open'):
+        for config in ('default', 'production'):
             with self.subTest(config=config), patch.object(checks, 'run') as run:
                 checks.workspace(config, ['saturn-app-client'])
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertTrue(any(command[:2] == ['cargo', 'test'] for command in commands))
                 self.assertTrue(any('--target' in command and 'wasm32-unknown-unknown' in command for command in commands))
                 self.assertTrue(all(command[-3:] == ['--', '-D', 'warnings'] for command in commands if command[1] == 'clippy'))
-                if config in ('open', 'production-open'):
-                    self.assertTrue(all('--no-default-features' in command for command in commands))
+                if config == 'production':
+                    features = ['--no-default-features', '--features', 'web,ui-production']
+                    self.assertTrue(all(command[4:7] == features for command in commands), commands)
 
-    def test_open_server_is_not_dropped_when_frontend_is_unaffected(self):
+    def test_server_is_not_dropped_when_frontend_is_unaffected(self):
+        self.assertEqual(checks.affected(['crates/saturn-app-server/src/ws.rs'])['configs'], ['default'])
         with patch.object(checks, 'run') as run:
-            checks.workspace('open', ['saturn-app-server'])
+            checks.workspace('default', ['saturn-app-server'])
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(len(commands), 2)
-        self.assertTrue(all('saturn-app-server' in command and '--no-default-features' in command for command in commands))
+        self.assertTrue(all('saturn-app-server' in command for command in commands))
 
 
 class PlatformShards(unittest.TestCase):
@@ -964,7 +960,7 @@ class PlatformShards(unittest.TestCase):
             with self.subTest(names=names, index=index), self.assertRaises(AssertionError):
                 checks.platform_shard(names, index)
 
-    def exercise(self, auth, index, output=None, listing=None):
+    def exercise(self, index, output=None, listing=None):
         names = self.names()
         selected = checks.platform_shard(names, index)
         artifact = {'reason': 'compiler-artifact', 'target': {'name': 'platform', 'kind': ['test']},
@@ -975,29 +971,27 @@ class PlatformShards(unittest.TestCase):
         registry = listing if listing is not None else ''.join(f'{name}: test\n' for name in names)
         with patch.object(checks, 'run', side_effect=[compiled, result]) as run, patch.object(
                 checks.subprocess, 'check_output', return_value=registry), patch('sys.stdout', new_callable=io.StringIO):
-            checks.runtime(f'platform-{index}', auth)
+            checks.runtime(f'platform-{index}')
         return run.call_args_list, selected
 
-    def test_each_auth_runs_exact_assigned_cases_with_normal_cargo_environment(self):
-        for auth in ('hosted', 'open'):
-            for index in (0, 1):
-                with self.subTest(auth=auth, index=index):
-                    calls, selected = self.exercise(auth, index)
-                    flags = [] if auth == 'hosted' else ['--no-default-features']
-                    self.assertEqual(calls[0].args[0], ['cargo', 'test', '--test', 'platform', *flags,
-                                                      '--no-run', '--message-format=json'])
-                    self.assertEqual(calls[1].args[0], ['cargo', 'test', '--test', 'platform', *flags,
-                                                      '--', '--exact', '--color', 'never', *selected])
+    def test_each_shard_runs_exact_assigned_cases_with_normal_cargo_environment(self):
+        for index in (0, 1):
+            with self.subTest(index=index):
+                calls, selected = self.exercise(index)
+                self.assertEqual(calls[0].args[0], ['cargo', 'test', '--test', 'platform',
+                                                  '--no-run', '--message-format=json'])
+                self.assertEqual(calls[1].args[0], ['cargo', 'test', '--test', 'platform',
+                                                  '--', '--exact', '--color', 'never', *selected])
 
     def test_zero_or_partial_execution_and_unknown_listing_fail_closed(self):
         for output, listing in (('running 0 tests\n', None), ('test prefix ... ok\n', None),
                                 (None, 'unexpected registry format')):
             with self.subTest(output=output, listing=listing), self.assertRaises(AssertionError):
-                self.exercise('hosted', 0, output=output, listing=listing)
+                self.exercise(0, output=output, listing=listing)
 
 
 class BoundaryCommands(unittest.TestCase):
-    def exercise(self, auth, fail=False, probe=None):
+    def exercise(self, fail=False, probe=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tool = root / 'tool'
@@ -1030,57 +1024,43 @@ if name == 'cargo':
             trace = root / 'trace'
             result = subprocess.run(['/bin/bash', '.github/scripts/runtime-boundary.sh'], cwd=ROOT,
                                     env={**os.environ, 'PATH': str(root) + ':' + os.environ['PATH'],
-                                         'AUTH': auth, 'TRACE': str(trace), 'FAIL_CARGO': '1' if fail else '0',
+                                         'TRACE': str(trace), 'FAIL_CARGO': '1' if fail else '0',
                                          'FAIL_PROBE': probe or '',
                                          'CARGO_PROFILE_DEV_DEBUG': '0', 'CARGO_PROFILE_TEST_DEBUG': '0'},
                                     capture_output=True, text=True)
             calls = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
             return result, calls
 
-    def test_hosted_executes_actual_userns_and_packaged_unit_entrypoints(self):
-        result, calls = self.exercise('hosted')
+    def test_executes_actual_userns_and_packaged_unit_entrypoints(self):
+        result, calls = self.exercise()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(name == 'cargo' and '--test' in args and 'target_shell' in args for name, args, *_ in calls))
         self.assertTrue(any(name == 'sudo' and args[0] == 'env' and 'SATURN_REQUIRE_USERNS_TEST=1' in args for name, args, *_ in calls))
         packaged = [call for call in calls if call[0] == 'python3']
         self.assertEqual(packaged, [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor', '/fixture/app-server']])
-        app_server = [args for name, args, *_ in calls if name == 'cargo' and 'saturn-app-server' in args]
-        self.assertEqual(len(app_server), 1)
-        self.assertNotIn('--no-default-features', app_server[0])
 
-    def test_open_keeps_network_prerequisites_and_no_default_features(self):
-        result, calls = self.exercise('open')
+    def test_keeps_network_prerequisites_and_builds_each_binary_once(self):
+        result, calls = self.exercise()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any(name == 'sudo' and args == ['modprobe', 'tun'] for name, args, *_ in calls))
         cargo = [args for name, args, *_ in calls if name == 'cargo']
-        self.assertEqual([args[0] for args in cargo], ['test', 'build', 'build', 'build'])
-        for args in cargo[:2] + cargo[3:]:
-            self.assertIn('--no-default-features', args)
-        self.assertEqual(cargo[2][:3], ['build', '-p', 'saturn-supervisor'])
-        self.assertEqual(cargo[3][:3], ['build', '-p', 'saturn-app-server'])
-        self.assertEqual([call for call in calls if call[0] == 'python3'],
-                         [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', None, '/fixture/runtime', '/fixture/supervisor', '/fixture/app-server']])
+        self.assertEqual([args[0] for args in cargo], ['test', 'test', 'build', 'build', 'build', 'test'])
+        self.assertEqual(cargo[3][:3], ['build', '-p', 'saturn-supervisor'])
+        self.assertEqual(cargo[4][:3], ['build', '-p', 'saturn-app-server'])
 
-    def test_hosted_packaged_proof_survives_earlier_probe_failure(self):
+    def test_packaged_proof_survives_earlier_probe_failure(self):
         for probe in ('workspace', 'userns'):
             with self.subTest(probe=probe):
-                result, calls = self.exercise('hosted', probe=probe)
+                result, calls = self.exercise(probe=probe)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue(any(name == 'cargo' and 'target_shell' in args for name, args, *_ in calls))
                 self.assertEqual([call for call in calls if call[0] == 'python3'],
                                  [['python3', ['docker/tests/packaging-smoke.py'], '/fixture/domain', '/fixture/unit', '/fixture/runtime', '/fixture/supervisor', '/fixture/app-server']])
 
     def test_compiler_pipeline_failure_cannot_be_reported_as_boundary_success(self):
-        for auth in ('hosted', 'open'):
-            with self.subTest(auth=auth):
-                result, calls = self.exercise(auth, fail=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(any(call[0] == 'python3' for call in calls))
-
-    def test_unknown_auth_fails_before_provisioning(self):
-        result, calls = self.exercise('unknown')
+        result, calls = self.exercise(fail=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, [])
+        self.assertFalse(any(call[0] == 'python3' for call in calls))
 
 
 if __name__ == '__main__':

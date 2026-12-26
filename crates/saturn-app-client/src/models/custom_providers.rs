@@ -84,8 +84,8 @@ pub struct ListProvidersResponse {
     pub providers: Vec<CustomProvider>,
 }
 
-/// Mirrors `GET /auth/codex/status`. Absent route (404) = the runtime is not
-/// self-hosted, so the sign-in never renders.
+/// Mirrors `GET /auth/codex/status`. Absent route (404) = the runtime does
+/// not offer the sign-in, so it never renders.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct CodexStatus {
     pub connected: bool,

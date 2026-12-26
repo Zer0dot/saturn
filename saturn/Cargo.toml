@@ -7,9 +7,6 @@ edition = "2021"
 [workspace]
 
 [features]
-default = ["hosted"]
-# Signed session cookie + tenant binding; off = selfhost open auth.
-hosted = []
 # Exposes `saturn::fuzz_api` for the out-of-workspace `fuzz/` crate only.
 fuzzing = []
 # Offline auto-mode classifier eval (`approval_eval` binary); never shipped.
@@ -39,9 +36,9 @@ hmac = "0.12"
 hex = "0.4"
 # Grapheme bounds match the client activity labels.
 unicode-segmentation = "=1.12.0"
-# Constant-time compare for the edge-transit proof secret.
+# Constant-time compare for operator tokens and ingress proofs.
 subtle = "2"
-# Session cookie construction and signed-jar test minting.
+# Cookie construction and signed-jar test minting.
 cookie = { version = "0.18", features = ["signed"] }
 # crates.io/crates/jsonwebtoken: RS256 GitHub App JWTs (`use_pem` default).
 jsonwebtoken = "9"

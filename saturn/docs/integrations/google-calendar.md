@@ -1,6 +1,6 @@
 # Google Calendar
 
-One Google account for on-demand event lookup. Self-hosted only (hosted Fly has no remote MCP OAuth).
+One Google account for on-demand event lookup.
 
 ## Security
 

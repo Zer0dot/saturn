@@ -256,12 +256,11 @@ async fn route(State(proxy): State<Proxy>, request: Request) -> Response {
     // The viz server knows nothing of canvases: this canvas's own runtime,
     // and no other, decides whether the caller may open the socket. It asks
     // for a login and membership, not the operator grant, whose cookie a
-    // browser does not send on this path. Fly carries its transit proof in
-    // fly-replay-src; the child runtime still verifies it before admission.
+    // browser does not send on this path.
     let mut gate = HeaderMap::new();
     for (name, value) in request.headers() {
         let name_str = name.as_str();
-        if matches!(name_str, "cookie" | "origin" | "host" | "fly-replay-src")
+        if matches!(name_str, "cookie" | "origin" | "host")
             || name_str.starts_with("sec-fetch-")
             || name_str.starts_with("x-saturn-")
         {

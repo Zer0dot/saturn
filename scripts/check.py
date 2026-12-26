@@ -183,7 +183,7 @@ RUNNERS = re.compile(r'(?:ubuntu|macos)-[\w.]+')  # bash is the default shell on
 
 # Variables a job or script may set. Lower-case names are shell-local; an
 # identity pass-through (`NAME="$NAME"`, `NAME="${NAME:-...}"`) is always allowed.
-ASSIGNABLE = frozenset({'TMP', 'BINARY', 'RUNTIME', 'SUPERVISOR', 'APP_SERVER', 'UNIT', 'EXPECTED_HEAD', 'AUTH',
+ASSIGNABLE = frozenset({'TMP', 'BINARY', 'RUNTIME', 'SUPERVISOR', 'APP_SERVER', 'UNIT', 'EXPECTED_HEAD',
                         'CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG'})
 ASSIGNABLE_PREFIXES = ('SATURN_', 'RTK_')  # Test inputs; neither cargo nor bash reads them.
 DEFAULTED = frozenset({'RUSTUP_HOME', 'CARGO_HOME'})  # NAME="${NAME:-$HOME/...}" is allowed for these.
@@ -424,30 +424,8 @@ class Lexer:
                 self.i += len(operator)
             else:
                 line = self.line
-                parts = self.word()
-                if self.i < len(text) and text[self.i] == '(' and len(parts) == 1 and parts[0][0] == 'lit' and \
-                        re.fullmatch(r'[A-Za-z_]\w*\+?=', parts[0][1]):
-                    tokens.append(('array', self.array(parts[0][1]), line))
-                else:
-                    tokens.append(('word', parts, line))
+                tokens.append(('word', self.word(), line))
         return tokens
-
-    def array(self, head):
-        """`name=(...)` or `name+=(...)`: the name, whether it appends, and each element's parts."""
-        self.i += 1
-        elements = []
-        while True:
-            while self.i < len(self.text) and self.text[self.i] in ' \t':
-                self.i += 1
-            if self.i >= len(self.text) or self.text[self.i] == '\n':
-                raise Denied('multi-line or unterminated array', self.line)
-            if self.text[self.i] == ')':
-                self.i += 1
-                return head.rstrip('+='), head.endswith('+='), elements
-            parts = self.word()
-            if not parts:
-                raise Denied('array syntax', self.line)
-            elements.append(parts)
 
     def word(self):
         parts, literal, text = [], [], self.text
@@ -545,8 +523,6 @@ class Lexer:
                 return ('var', body, None)
             if match := re.fullmatch(r'([A-Za-z_]\w*|\d):-(.*)', body, re.DOTALL):
                 return ('var', match.group(1), Lexer(match.group(2), self.line).quoted(stop=None))
-            if match := re.fullmatch(r'([A-Za-z_]\w*)\[@\]', body):
-                return ('array', match.group(1))
             raise Denied(f'parameter expansion ${{{body}}}', self.line)
         if match := NAME.match(text, i):
             self.i = match.end()
@@ -616,12 +592,12 @@ class Shell:
     def __init__(self, origin, text, first_line, cwd, args=(), here=None):
         self.origin, self.source, self.first_line = origin, text.splitlines(), first_line
         self.cwd, self.args, self.here = cwd, list(args), here
-        self.values, self.arrays, self.depth = {}, {}, 0
+        self.values, self.depth = {}, 0
 
     def subshell(self, depth=0):
         child = Shell.__new__(Shell)
         child.__dict__.update(self.__dict__)
-        child.values, child.arrays, child.depth = dict(self.values), dict(self.arrays), depth
+        child.values, child.depth = dict(self.values), depth
         return child
 
     def snippet(self, line):
@@ -876,8 +852,6 @@ class NativeScan:
             for token in stream.tokens[start:stream.index]:
                 if token[0] == 'word' and (pair := assignment(token[1])):
                     shell.values[pair[0]] = None
-                elif token[0] == 'array':
-                    shell.arrays[token[1][0]] = False
 
     def command(self, stream, shell):
         token = stream.peek()
@@ -909,7 +883,7 @@ class NativeScan:
         self.simple(stream, shell)
 
     def no_redirections(self, stream):
-        if stream.peek() and stream.peek()[0] in ('redir', 'word', 'array'):
+        if stream.peek() and stream.peek()[0] in ('redir', 'word'):
             raise Denied('unexpected words after a compound command', stream.peek()[2])
 
     def if_clause(self, stream, shell):
@@ -971,7 +945,7 @@ class NativeScan:
         tokens = []
         while not stream.word(']]'):
             token = stream.next()
-            if token is None or token[0] in ('nl', 'array'):
+            if token is None or token[0] == 'nl':
                 raise Denied('[[ syntax', line)
             if token[0] == 'word':
                 self.data(token[1], shell)
@@ -1012,10 +986,6 @@ class NativeScan:
                 target = unquoted(target[1]) if target and target[0] == 'word' else None
                 if target is None or token[1] + target not in REDIRECTIONS:
                     raise Denied(f'redirection {token[1]}', token[2])
-            elif token[0] == 'array':
-                if words:
-                    raise Denied('array syntax in arguments', token[2])
-                self.array(token[1], shell, token[2])
             elif not words and assignment(token[1]):
                 assignments.append(assignment(token[1]))
             else:
@@ -1058,8 +1028,6 @@ class NativeScan:
         return not (text and ((self.root / text).exists() or cwd and (self.root / cwd / text).exists()))
 
     def assign(self, shell, name, value):
-        if name in shell.arrays:
-            shell.arrays[name] = False
         inner = value[0][1] if len(value) == 1 and value[0][0] == 'dq' else value
         if len(inner) == 1 and inner[0][0] == 'sub' and inner[0][1].split()[:1] == ['cargo']:
             # The substitution was read as cargo; its output names what cargo built. Kept even when
@@ -1071,18 +1039,6 @@ class NativeScan:
             shell.values[name] = TEMP
         else:
             shell.values[name] = shell.resolve(value)
-
-    def array(self, array, shell, line):
-        name, append, elements = array
-        if not re.fullmatch(r'[a-z_][a-z0-9_]*', name):
-            raise Denied(f'array assignment to {name}', line)
-        for element in elements:
-            if unquoted(element) not in CARGO_FLAGS:
-                raise Denied(f'array element {unquoted(element) or "(expansion)"} is not a value-less cargo flag', line)
-        if append and not shell.arrays.get(name):
-            raise Denied(f'{name}+=(...) before {name}=(...)', line)
-        if not append:
-            shell.arrays[name] = True
 
     def run(self, words, shell, line):
         program = shell.resolve(words[0])
@@ -1098,8 +1054,6 @@ class NativeScan:
             if not args or (shell.resolve(args[0]) or '-').startswith('-'):
                 raise Denied(f'{program} with an option, or without a literal command', line)
             return self.run(args, shell, line)
-        if program != 'cargo' and any(part[0] == 'array' for word in words for part in flat(word)):
-            raise Denied('array expansion outside cargo arguments', line)
         if program == 'cd':
             raise Denied('cd other than `cd DIR || exit N` starting an and-or list', line)
         if program in ('bash', 'python3'):
@@ -1181,11 +1135,6 @@ class NativeScan:
     def cargo(self, args, shell, line):
         words = []
         for word in args:
-            inner = word[0][1] if len(word) == 1 and word[0][0] == 'dq' else word
-            if len(inner) == 1 and inner[0][0] == 'array' and len(word) == 1 and word[0][0] == 'dq':
-                if not shell.arrays.get(inner[0][1]):
-                    raise Denied(f'cargo argument "${{{inner[0][1]}[@]}}" not an option-only array of this shell', line)
-                continue  # Holds only value-less cargo flags.
             text = unquoted(word)
             if text is None:
                 raise Denied('non-literal cargo argument', line)
@@ -1708,10 +1657,8 @@ def affected(paths, root=ROOT, push=False):
     configs = []
     if selected:
         configs.append('default')
-    if selected & {'saturn-app-server', 'saturn-app-client'}:
-        configs.append('open')
     if 'saturn-app-client' in selected:
-        configs.extend(('production-hosted', 'production-open'))
+        configs.append('production')
     return {'packages': sorted(selected), 'configs': configs, 'runtime': runtime,
             'macos': macos, 'harness': harness, 'isolation': isolation}
 
@@ -1747,21 +1694,8 @@ def workspace(config, packages):
         run(['cargo', 'test', *flags])
         if 'saturn-app-client' in packages:
             run(['cargo', 'clippy', '-p', 'saturn-app-client', '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings'])
-    elif config == 'open':
-        for name in ('saturn-app-server', 'saturn-app-client'):
-            if name not in packages:
-                continue
-            flags = ['-p', name, '--no-default-features']
-            if name == 'saturn-app-client':
-                flags += ['--features', 'web']
-            run(['cargo', 'clippy', *flags, '--all-targets', '--', '-D', 'warnings'])
-            run(['cargo', 'test', *flags])
-            if name == 'saturn-app-client':
-                run(['cargo', 'clippy', *flags, '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings'])
     else:
-        flags = ['-p', 'saturn-app-client', '--features', 'ui-production']
-        if config == 'production-open':
-            flags = ['-p', 'saturn-app-client', '--no-default-features', '--features', 'web,ui-production']
+        flags = ['-p', 'saturn-app-client', '--no-default-features', '--features', 'web,ui-production']
         run(['cargo', 'clippy', *flags, '--all-targets', '--', '-D', 'warnings'])
         run(['cargo', 'test', *flags])
         run(['cargo', 'clippy', *flags, '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings'])
@@ -1777,26 +1711,25 @@ def platform_shard(names, index):
     return selected
 
 
-def runtime(mode, auth):
+def runtime(mode):
     cwd = ROOT / 'saturn'
-    flags = [] if auth == 'hosted' else ['--no-default-features']
     if mode == 'lint-unit':
         run(['cargo', 'fmt', '--check'], cwd)
-        run(['cargo', 'clippy', '--all-targets', *flags, '--', '-D', 'warnings'], cwd)
-        run(['cargo', 'test', '--lib', '--bins', *flags], cwd)
-        run(['cargo', 'test', '--doc', *flags], cwd)
+        run(['cargo', 'clippy', '--all-targets', '--', '-D', 'warnings'], cwd)
+        run(['cargo', 'test', '--lib', '--bins'], cwd)
+        run(['cargo', 'test', '--doc'], cwd)
     elif mode == 'tests':
         metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version=1'], cwd=cwd))
         targets = sorted(target['name'] for package in metadata['packages'] for target in package['targets']
                          if 'test' in target['kind'] and target['name'] != 'platform')
         assert targets, 'No runtime integration targets found'
-        command = ['cargo', 'test', *flags]
+        command = ['cargo', 'test']
         for target in targets:
             command += ['--test', target]
         run(command, cwd)
     elif mode in ('platform-0', 'platform-1'):
         # Discover the real compiled test registry, including newly added cases.
-        compiled = run(['cargo', 'test', '--test', 'platform', *flags, '--no-run', '--message-format=json'],
+        compiled = run(['cargo', 'test', '--test', 'platform', '--no-run', '--message-format=json'],
                        cwd, stdout=subprocess.PIPE, text=True)
         artifacts = [json.loads(line) for line in compiled.stdout.splitlines()]
         binaries = [item['executable'] for item in artifacts
@@ -1813,13 +1746,13 @@ def runtime(mode, auth):
         print(f'PLATFORM_SHARD={index}/2 discovered={len(names)} assigned={len(selected)} cap_separate=1', flush=True)
         # Cargo retains its normal package environment; exact filters prevent
         # prefix collisions. Both shards together cover every non-cap case.
-        result = run(['cargo', 'test', '--test', 'platform', *flags, '--', '--exact', '--color', 'never', *selected],
+        result = run(['cargo', 'test', '--test', 'platform', '--', '--exact', '--color', 'never', *selected],
                      cwd, stdout=subprocess.PIPE, text=True)
         print(result.stdout, end='', flush=True)
         executed = re.findall(r'^test (.+) \.\.\. ok$', result.stdout, re.MULTILINE)
         assert len(executed) == len(selected) and set(executed) == set(selected), 'Platform shard did not execute every assigned case'
     elif mode == 'cap':
-        result = run(['cargo', 'test', '--test', 'platform', *flags, CAP, '--', '--exact'], cwd,
+        result = run(['cargo', 'test', '--test', 'platform', CAP, '--', '--exact'], cwd,
                      stdout=subprocess.PIPE, text=True)
         print(result.stdout, end='', flush=True)
         assert f'test {CAP} ... ok' in result.stdout
@@ -1831,7 +1764,7 @@ def runtime(mode, auth):
 def quick(plan):
     os.environ.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
     os.environ.setdefault('CARGO_PROFILE_TEST_DEBUG', '0')
-    # Deliberately a useful local preflight, not the hosted feature/security matrix.
+    # Deliberately a useful local preflight, not the full CI feature/security matrix.
     if plan['packages']:
         run(['cargo', 'fmt', '--all', '--check'])
         flags = package_flags(plan['packages'])
@@ -1854,11 +1787,10 @@ def main():
         item.add_argument('--head')
         item.add_argument('--event', help='GitHub event name; push always selects the macOS job')
     item = sub.add_parser('workspace')
-    item.add_argument('config', choices=('default', 'open', 'production-hosted', 'production-open'))
+    item.add_argument('config', choices=('default', 'production'))
     item.add_argument('--packages', required=True, help='JSON package list from the canonical plan')
     item = sub.add_parser('runtime')
     item.add_argument('mode', choices=('lint-unit', 'tests', 'platform-0', 'platform-1', 'cap'))
-    item.add_argument('auth', choices=('hosted', 'open'))
     args = parser.parse_args()
     if args.command in ('plan', 'quick'):
         plan = selection(args.base, args.head, args.event)
@@ -1877,7 +1809,7 @@ def main():
             parser.error('Expected nonempty canonical workspace packages')
         workspace(args.config, packages)
     else:
-        runtime(args.mode, args.auth)
+        runtime(args.mode)
 
 
 if __name__ == '__main__':

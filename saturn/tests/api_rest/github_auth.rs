@@ -165,7 +165,7 @@ async fn callback_session_mismatch_redirects_with_error() {
     assert!(gh.installation().await.is_none());
 }
 
-/// A deleted user's still-signed session redirects with `session_lost`,
+/// A deleted user's cookie redirects with `session_lost`,
 /// not raw 401 JSON: the callback is a public route.
 #[tokio::test]
 async fn callback_stale_session_redirects_with_session_lost() {

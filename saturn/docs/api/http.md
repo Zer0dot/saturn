@@ -13,21 +13,15 @@
 
 ## Auth
 
-| Build | Cookie | Attributes | Session |
-|---|---|---|---|
-| hosted (default features) | `__Host-saturn_session` = HMAC-signed `<user_id>:<nonce>` | `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000` | Server row per login; dies on logout, 7 idle days, 30 days absolute; nonce-less cookies rejected |
-| open (`--no-default-features`) | `saturn_user` = `<user_id>`, unsigned | `HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000`, no `Secure` | None, no revocation; a request with two `saturn_user` cookies gets 401 |
-
 | Topic | Rule |
 |---|---|
+| Identity cookie | `saturn_user` = `<user_id>`, unsigned: an identity tag, not a credential (gate 4 is the authority) |
+| Attributes | `HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000`, no `Secure` |
+| Lifetime | No server-side session, so no revocation; a request with two `saturn_user` cookies gets 401 |
 | Reserved identity | `system` (any case) → `403 forbidden`; login refuses it |
-| `SATURN_SESSION__SECRET` | Needed by both builds (open mode signs GitHub OAuth state with it) |
+| `SATURN_SESSION__SECRET` | Required (≥32 bytes); signs the operator, canvas-grant, GitHub OAuth state and app-preview cookies |
 | Browsers | `fetch(..., {credentials: 'include'})`, `new EventSource(url, {withCredentials: true})` |
 | CORS | No headers are sent: serve the client from the Saturn origin |
-| Hosted: `SATURN_TENANT__OWNER=<provider>:<sub>` | Only the owner and provisioned users pass (`403 not_tenant_member`); `POST /login` → `403 login_disabled` |
-| Hosted: `SATURN_TENANT__EDGE_PROOF` | Every `/api/v1` request, public ones included, must prove edge transit (`403 edge_proof_required`) |
-| Hosted: signed identity with no user row | Creates the user (`500 user_provision_failed` on failure) |
-| Hosted: created `display_name` | Identity without its `<provider>:` prefix, control characters stripped, ≤64 chars, else `user`; a collision gets `user-<8hex>` salted by the session secret |
 
 ## Gates
 
@@ -38,13 +32,13 @@ Authenticated routes pass these in order:
 | 1 | Identity cookie | `401 unauthorized` |
 | 2 | Canvas membership (only when a user store is attached) | `403 not_canvas_member` |
 | 3 | Same origin: `Sec-Fetch-Site` is `same-origin`/`none`; `Origin`, required except on GET/HEAD, is the Saturn origin | `403 management_origin_required` |
-| 4 | Human authority: `saturn_operator` cookie, hosted edge proof, managed-VM tailnet proof, or a child-canvas `saturn_canvas_operator` grant | `403 human_authority_required` |
+| 4 | Human authority: `saturn_operator` cookie, managed-VM tailnet proof, or a child-canvas `saturn_canvas_operator` grant | `403 human_authority_required` |
 
 | Route | Gates |
 |---|---|
 | `POST /login` | 3 only when `Origin`/`Sec-Fetch-Site` is present |
 | `POST /operator/session` | 3 |
-| `GET /auth/github/callback`, `GET /auth/github/app/callback` | 3 (also accepts a cross-site top-level navigation) + launcher, edge or tailnet authority; the handler resolves the session |
+| `GET /auth/github/callback`, `GET /auth/github/app/callback` | 3 (also accepts a cross-site top-level navigation) + launcher or tailnet authority; the handler resolves the session |
 | `GET /mcp/oauth/callback`, `GET`/`POST /mcp/oauth/launch` | Own checks (see Remote MCP OAuth) |
 | `GET /canvas/access` | 1, 2, and 3 when an origin header is present |
 | `POST /canvas/invites/accept` | 1, 3, 4 |
@@ -84,8 +78,8 @@ Body:
 
 | Endpoint | Request | OK | Errors | Notes |
 |---|---|---|---|---|
-| `POST /login` | `{display_name, timezone?, existing?}` | 200 `User` + `Set-Cookie` | 400 `invalid_display_name` · `invalid_timezone`; 403 `login_disabled`; 409 `name_collision` · `name_exists` | Public |
-| `POST /logout` | — | 200 `{"ok":true}` + expiring cookie | — | Hosted revokes the session row |
+| `POST /login` | `{display_name, timezone?, existing?}` | 200 `User` + `Set-Cookie` | 400 `invalid_display_name` · `invalid_timezone`; 409 `name_collision` · `name_exists` | Public |
+| `POST /logout` | — | 200 `{"ok":true}` + expiring cookie | — | |
 | `GET /me` | — | 200 `User` | — | Header `Saturn-History-Sync: 1` advertises `POST …/history/sync` |
 | `PUT /me/display-name` | `{display_name}` | 200 `User` | 400 `invalid_display_name`; 404 `user_not_found`; 409 `name_collision` | |
 | `PUT /me/timezone` | `{timezone}`; `null` or `""` clears | 204 | 400 `invalid_timezone`; 404 `user_not_found` | |
@@ -96,8 +90,7 @@ Body:
 |---|---|
 | `display_name` | Trimmed, 1–64 chars, not `system`, unique among users and live agent titles (`name_collision`) |
 | `timezone` | IANA name checked against `chrono-tz`; a repeat login with it updates the stored value |
-| Login, hosted | Creates the user or returns the existing one; `existing` ignored |
-| Login, open | An existing name without `existing: true` → `409 name_exists` with body `{error, code, name}` and no cookie; re-POST exactly `name` with `existing: true`. A case-only match always gets 409 |
+| Login | An existing name without `existing: true` → `409 name_exists` with body `{error, code, name}` and no cookie; re-POST exactly `name` with `existing: true`. A case-only match always gets 409 |
 | `/me/recent` | One row per live persistent agent, holding this user's latest `standard` send to it, newest first |
 
 ## GitHub
@@ -392,7 +385,7 @@ Body:
 |---|---|---|---|---|
 | `GET /canvases` | — | 200 `[{id, name, path, role, can_rename, can_delete, can_import_as_new, created_at}]`; `[]` without a user store | — | Only the serving canvas advertises actions |
 | `POST /canvases` | `{name}` (1–64 after trim) | 201 `{id, name, path}` | 400 `invalid_name`; 403 `not_canvas_member`; 404 `canvases_unavailable`; 409 `canvas_limit` | Caller must belong to some canvas on the host |
-| `PUT /canvas/name` | `{name}` | 200 registry entry | 400 `invalid_name`; 403 `canvas_rename_forbidden`; 404 `canvases_unavailable` | Child: owner. Default: hosted tenant owner over edge, else launcher grant |
+| `PUT /canvas/name` | `{name}` | 200 registry entry | 400 `invalid_name`; 403 `canvas_rename_forbidden`; 404 `canvases_unavailable` | Child: owner. Default: launcher grant |
 | `DELETE /canvas` | — | 202 `{"status":"retiring"}` | 403 `canvas_delete_forbidden`; 404 `canvases_unavailable`; 410 `canvas_retired` | Child owner only; Default cannot be deleted |
 | `GET /canvas/members` | — | 200 `[{user_id, display_name, role, added_at}]` | 404 `canvases_unavailable` | Owners first; `display_name` null if user gone |
 | `DELETE /canvas/members/{user_id}` | — | 204 | 403 `not_canvas_owner`; 404 `member_not_found` · `canvases_unavailable`; 409 `last_owner` | |
@@ -434,13 +427,13 @@ Body:
 | Export keeps | Every other encrypted secret; it decrypts only with the same `SATURN_CREDENTIALS__KEY` |
 | Not scrubbed | Secrets typed into free-form config such as an HTTP `headers` value. Keep secrets in credentials |
 | In-place import | Validates (integrity check, schema ceiling), stages `*.import`, responds, then exits with code 75; the next boot swaps files in |
-| In-place import: restart | Automatic on Docker and Fly; manual for a bare binary |
+| In-place import: restart | Automatic under the launcher and in Docker; manual for a bare binary |
 | Import as new | Linux supervised hosts only; the creator is the sole owner; retry with the same key, name and bytes |
 | Import as new: restored | Agents (terminated), ordered history, positions |
 | Import as new: dropped | Pending work, integrations, callbacks, credentials, repo access, files, members, invites |
-| `[database] import_max_bytes` | Compressed size: default 2 GiB on selfhost, 512 MiB elsewhere; plus 16 KiB multipart framing |
-| `[database] import_max_expanded_bytes` | Default 25 GiB on selfhost, else `import_max_bytes` |
-| Upload deadline | 20 min (selfhost default) or 5 min (hosted) |
+| `[database] import_max_bytes` | Compressed size: default 2 GiB; plus 16 KiB multipart framing |
+| `[database] import_max_expanded_bytes` | Default 25 GiB |
+| Upload deadline | 5 min per 512 MiB of `import_max_bytes`, 20 min at most |
 | Free space | ≥ upload + extracted DBs, with 128 MiB headroom on Unix |
 | GNU sparse members | Rejected |
 
@@ -532,7 +525,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 |---|---|---|
 | Public | Everything not below | Yes |
 | Grantable private | RFC 1918 `10/8`, `172.16/12`, `192.168/16`; CGNAT `100.64/10`; IPv6 ULA `fc00::/7` | Only with a per-agent grant |
-| Hard-denied | Loopback `127/8`, `::1`; link-local `169.254/16`, `fe80::/10`; metadata `100.100.100.200`, `192.0.0.192`, `168.63.129.16`, `fd00:ec2::254`; Fly 6PN `fdaa::/16` on a Fly Machine (elsewhere an ordinary ULA); multicast; broadcast; `0/8`, `::` | Never |
+| Hard-denied | Loopback `127/8`, `::1`; link-local `169.254/16`, `fe80::/10`; metadata `100.100.100.200`, `192.0.0.192`, `168.63.129.16`, `fd00:ec2::254`; multicast; broadcast; `0/8`, `::` | Never |
 
 | Topic | Rule |
 |---|---|
@@ -542,7 +535,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | Grants: each request | Re-resolves and must match a granted pair |
 | Grants: lifetime | Outlive turns; bundles drop them on export and import |
 | Custom-provider `base_url`s | Never use grants |
-| Remote MCP | `https` required, except a loopback server (`localhost`, `127.0.0.1`, `::1`; never hosted) may use `http` and reach loopback |
+| Remote MCP | `https` required, except a loopback server (`localhost`, `127.0.0.1`, `::1`) may use `http` and reach loopback |
 
 | Endpoint | Request | OK | Errors | Emits |
 |---|---|---|---|---|
@@ -573,7 +566,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 
 | Endpoint | Request | OK | Errors |
 |---|---|---|---|
-| `POST /integrations/{int_id}/mcp/authorize` | `?agent_id` · `?desktop=true`; optional client body (below) | 200 `{authorization_url, expires_in, authorization_server, server}` + `saturn_mcp_oauth_<id>` cookie (`HttpOnly; SameSite=Lax`); or `{setup:{…}}`; desktop: `/mcp/oauth/launch#<ticket>` | 400 `invalid_oauth_client`; 404 `not_found`; 409 `not_oauth` · `not_awaiting_authorization` · `callback_base_unavailable`; 501 `oauth_unsupported_hosted`; 502 `authorization_unavailable` |
+| `POST /integrations/{int_id}/mcp/authorize` | `?agent_id` · `?desktop=true`; optional client body (below) | 200 `{authorization_url, expires_in, authorization_server, server}` + `saturn_mcp_oauth_<id>` cookie (`HttpOnly; SameSite=Lax`); or `{setup:{…}}`; desktop: `/mcp/oauth/launch#<ticket>` | 400 `invalid_oauth_client`; 404 `not_found`; 409 `not_oauth` · `not_awaiting_authorization` · `callback_base_unavailable`; 502 `authorization_unavailable` |
 | `GET /mcp/oauth/launch` | `#<ticket>` | HTML that POSTs the ticket | — |
 | `POST /mcp/oauth/launch` | `{ticket}` | Nonce cookie + redirect to the provider | — |
 | `GET /mcp/oauth/callback` | `code`, `state`, `iss?` | Success page | 403 JSON (no authority or attempt); 400 HTML (bad or expired state) |

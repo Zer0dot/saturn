@@ -34,7 +34,6 @@ async fn fixture_app() -> (u16, tokio::task::JoinHandle<()>) {
             "body": body,
             "cookie": headers.get("cookie").and_then(|v| v.to_str().ok()),
             "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
-            "edge": headers.get("x-saturn-edge-proof").and_then(|v| v.to_str().ok()),
             "tailnet": headers.get("x-saturn-tailnet-proof").and_then(|v| v.to_str().ok()),
             "host": headers.get("host").and_then(|v| v.to_str().ok()),
         })) }))
@@ -79,7 +78,7 @@ async fn http_strips_human_secrets_and_trusted_response_headers() {
     let app = broker(registry);
     let response = app.clone().oneshot(http_request(&id, json!({
         "method": "POST", "path": "/echo", "body_base64": "dGVzdA==", "headers": {
-            "cookie": "saturn_operator=SECRET", "authorization": "Bearer SECRET", "x-saturn-edge-proof": "SECRET", "x-forwarded-host": "evil", "host": "core:3000", "connection": "upgrade", "content-type": "text/plain"
+            "cookie": "saturn_operator=SECRET", "authorization": "Bearer SECRET", "x-saturn-tailnet-proof": "SECRET", "x-forwarded-host": "evil", "host": "core:3000", "connection": "upgrade", "content-type": "text/plain"
         }
     }))).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -88,7 +87,7 @@ async fn http_strips_human_secrets_and_trusted_response_headers() {
     assert_eq!(data["body"], "test");
     assert!(data["cookie"].is_null());
     assert!(data["authorization"].is_null());
-    assert!(data["edge"].is_null());
+    assert!(data["tailnet"].is_null());
     assert_eq!(data["host"], format!("127.0.0.1:{port}"));
     let response = app
         .oneshot(http_request(

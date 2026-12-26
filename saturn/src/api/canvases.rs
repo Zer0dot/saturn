@@ -73,8 +73,8 @@ async fn list_canvases(
         let current = canvas.id == state.config.paths.canvas_id;
         let default = canvas.id == db::DEFAULT_CANVAS_ID;
         let can_delete = current && !default && canvas.role.as_deref() == Some("owner");
-        let can_rename = can_delete
-            || (current && default && operator::can_rename_default(&state, &headers, &user.id));
+        let can_rename =
+            can_delete || (current && default && operator::can_rename_default(&state, &headers));
         out.push(canvas_json(
             canvas,
             can_rename,
@@ -146,7 +146,7 @@ async fn rename_canvas(
     require_registry(&state, "this runtime has no canvas registry").await?;
     let id = &state.config.paths.canvas_id;
     let can_rename_default =
-        id == db::DEFAULT_CANVAS_ID && operator::can_rename_default(&state, &headers, &user.id);
+        id == db::DEFAULT_CANVAS_ID && operator::can_rename_default(&state, &headers);
     let canvas = db::rename_canvas(&state.pool, id, &user.id, name, can_rename_default)
         .await?
         .ok_or_else(|| {

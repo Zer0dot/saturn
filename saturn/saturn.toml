@@ -85,7 +85,7 @@ enabled = true
 root = "/workspace"
 
 # Absolute commands agent-created MCP integrations may run, after realpath.
-# Selfhost users can approve others in chat; hosted allows only these.
+# Users can approve others in chat.
 # Catalog installs bypass the list.
 [mcp]
 command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]

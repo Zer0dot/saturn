@@ -936,11 +936,11 @@ mod tests {
             .unwrap()
             .is_none());
         drop(adopted);
-        let mut hosted = reopen(&base);
-        assert!(hosted.begin("valid").is_err());
-        hosted.boot = Some(boot('c', 'd', true));
-        assert!(hosted.begin("valid").is_err());
-        drop(hosted);
+        let mut other_boot = reopen(&base);
+        assert!(other_boot.begin("valid").is_err());
+        other_boot.boot = Some(boot('c', 'd', true));
+        assert!(other_boot.begin("valid").is_err());
+        drop(other_boot);
         let mut adopted = reopen(&base);
         adopted.boot = Some(boot('a', 'd', true));
         adopted.begin("valid").unwrap();

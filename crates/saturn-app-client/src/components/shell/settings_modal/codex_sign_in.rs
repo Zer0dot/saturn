@@ -17,8 +17,7 @@ const POLL_MS: u32 = 2000;
 const POLL_LIMIT: u32 = 240;
 
 /// Sign-in status, refetched on every `reload` tick. `None` means the runtime
-/// does not expose the routes at all — the hosted build, where the catalog
-/// must not offer a per-user subscription login.
+/// does not expose the routes, so the catalog must not offer the sign-in.
 ///
 /// The signal is app-wide context, not mount-local: a `codex.auth_invalidated`
 /// SSE event (background token refresh rejected) writes to it while Settings

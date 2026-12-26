@@ -297,16 +297,9 @@ fn embedded_ipv4s(v6: &std::net::Ipv6Addr) -> Vec<std::net::Ipv4Addr> {
     out
 }
 
-/// Whether this process is a Fly Machine, so `fdaa::/16` means the 6PN fleet
-/// rather than a self-hoster's own randomly-numbered ULA prefix.
-pub(crate) fn running_on_fly() -> bool {
-    std::env::var_os("FLY_APP_NAME").is_some() || std::env::var_os("FLY_ALLOC_ID").is_some()
-}
-
 /// True if `ip` may never be reached, approval or not: loopback (Saturn's own
-/// API, and the host's loopback under the self-host microVM), the cloud
-/// metadata endpoints that vend credentials to any local caller, and the Fly
-/// 6PN range carrying the hosted tenant fleet.
+/// API, and the host's loopback under the self-host microVM) and the cloud
+/// metadata endpoints that vend credentials to any local caller.
 pub fn is_hard_denied_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -338,10 +331,6 @@ pub fn is_hard_denied_ip(ip: &IpAddr) -> bool {
                 || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
                 // fd00:ec2::254 — AWS IMDS over v6, inside grantable ULA.
                 || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                // fdaa::/16 — Fly 6PN: sibling tenants and the identity DB.
-                // Only on Fly: ULA prefixes are random, so ~1/256 self-hosted
-                // LANs would otherwise be permanently un-grantable.
-                || (segs[0] == 0xfdaa && running_on_fly())
         }
     }
 }
@@ -567,6 +556,7 @@ pub(crate) mod tests {
             "172.16.0.1",
             "100.64.0.1",
             "fd00::1",
+            "fdaa:0:1::3",
         ] {
             assert!(
                 !is_hard_denied_ip(&ip.parse().unwrap()),
@@ -683,28 +673,6 @@ pub(crate) mod tests {
             bypassed.is_ok(),
             "bypass should let loopback through: {bypassed:?}"
         );
-    }
-
-    /// ULA prefixes are randomly numbered, so hard-denying fdaa::/16 off Fly
-    /// would permanently break ~1/256 of self-hosted LANs.
-    #[test]
-    fn fly_6pn_is_denied_only_on_fly() {
-        let _g = env_guard();
-        let addr: IpAddr = "fdaa:0:1::3".parse().unwrap();
-        // SAFETY: env mutation; ENV_LOCK serializes every env-touching test.
-        unsafe {
-            std::env::remove_var("FLY_APP_NAME");
-            std::env::remove_var("FLY_ALLOC_ID");
-        }
-        assert!(!is_hard_denied_ip(&addr), "off Fly, fdaa::/16 is grantable");
-        unsafe {
-            std::env::set_var("FLY_APP_NAME", "tenant-app");
-        }
-        let on_fly = is_hard_denied_ip(&addr);
-        unsafe {
-            std::env::remove_var("FLY_APP_NAME");
-        }
-        assert!(on_fly, "on Fly, fdaa::/16 is the tenant fleet");
     }
 
     /// Anything hard-denied must also read as non-public, or callers that

@@ -4,14 +4,7 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 
-[features]
-default = ["hosted"]
-# HMAC-verified `__Host-saturn_session` on WS upgrade. Off = open auth
-# (selfhost image): the plain `saturn_user` id cookie names the presence user.
-hosted = ["dep:saturn-app-auth"]
-
 [dependencies]
-saturn-app-auth = { path = "../saturn-app-auth", optional = true }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

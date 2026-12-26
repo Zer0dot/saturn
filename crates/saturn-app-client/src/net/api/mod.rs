@@ -279,7 +279,7 @@ pub enum AuthError {
     Unauthorized,
     /// 400/409 from `/login` or a rename: the server's user-readable reason.
     InvalidDisplayName(String),
-    /// 409 `name_exists` from `/login` (open auth): the taken name, so the
+    /// 409 `name_exists` from `/login`: the taken name, so the
     /// form can offer "log in as X?" and re-post with `existing: true`.
     NameExists(String),
     /// Network failure, JSON parse error, or unexpected status.

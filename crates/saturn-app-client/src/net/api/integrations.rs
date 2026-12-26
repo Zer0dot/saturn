@@ -230,7 +230,6 @@ fn authorization_failure(stage: Stage, submitting: bool) -> &'static str {
         Stage::Status(404 | 409) => {
             "Integration or callback unavailable. Refresh Integrations and retry."
         }
-        Stage::Status(501) => "Remote MCP OAuth requires self-hosted Saturn.",
         _ if submitting => {
             "Reopen setup. Check the registered redirect URI, client details and scopes."
         }
@@ -312,11 +311,6 @@ mod tests {
             ),
             (Stage::Status(404), true, unavailable),
             (Stage::Status(409), false, unavailable),
-            (
-                Stage::Status(501),
-                true,
-                "Remote MCP OAuth requires self-hosted Saturn.",
-            ),
             (Stage::Status(400), true, reopen),
             (Stage::Status(500), false, prepare),
         ] {

@@ -33,8 +33,6 @@ mod provider_keys;
 mod rtk;
 mod scenes;
 mod scout_receipts;
-#[cfg(feature = "hosted")]
-mod sessions;
 mod settings;
 mod skills;
 mod system_credentials;
@@ -67,8 +65,6 @@ pub use provider_keys::*;
 pub use rtk::*;
 pub(crate) use scenes::*;
 pub use scout_receipts::*;
-#[cfg(feature = "hosted")]
-pub use sessions::*;
 pub use settings::*;
 pub use skills::*;
 pub use thinking_exclusions::*;

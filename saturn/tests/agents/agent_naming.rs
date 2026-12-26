@@ -280,9 +280,6 @@ async fn user_name_guards_ignore_case_without_changing_principal_lookup() {
     assert!(db::create_or_get_user_by_name(&pool, "alice")
         .await
         .is_err());
-    assert!(db::create_user_with_id(&pool, "new-id", "ALICE")
-        .await
-        .is_err());
     assert_eq!(user_named(&pool, "alice").await, None);
     assert_eq!(user_named(&pool, "Alice").await, Some(first.id.clone()));
     assert!(db::set_user_display_name(&pool, &first.id, "alice")
@@ -297,10 +294,6 @@ async fn user_name_guards_ignore_case_without_changing_principal_lookup() {
         Some("legacy-user")
     );
     assert_eq!(user_named(&pool, "alice").await, Some(first.id.clone()));
-    let same = db::create_user_with_id(&pool, &first.id, "ignored name")
-        .await
-        .unwrap();
-    assert_eq!(same.id, first.id);
 }
 
 #[tokio::test]

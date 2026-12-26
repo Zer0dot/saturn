@@ -1,4 +1,4 @@
-# Isolated runtime image for disposable guest/hosted tests; never run it
+# Isolated runtime image for disposable guest tests; never run it
 # alongside host-owned Caddy or visualizer processes.
 
 FROM ubuntu:24.04

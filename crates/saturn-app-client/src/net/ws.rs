@@ -1,8 +1,8 @@
 //! WebSocket client for viz-server multiplayer presence.
 //!
 //! Connects to `ws://<host>:3100/ws`, sends cursor/focus updates, receives
-//! remote users' presence data. The browser sends the `__Host-saturn_session`
-//! cookie automatically (same-origin).
+//! remote users' presence data. The browser sends the `saturn_user` cookie
+//! automatically (same-origin).
 
 use std::cell::Cell;
 use std::collections::HashSet;

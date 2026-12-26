@@ -42,8 +42,8 @@ const fn moved(name: &'static str, empty_only: bool, cached: bool) -> Moved {
 
 /// Parents before children (`custom_models` references `custom_providers`).
 const MOVED: &[Moved] = &[
-    // Merged by key: canvas rows reference user ids, and a dropped session
-    // row would let its revoked cookie pass as a first sighting.
+    // Merged by key: canvas rows reference user ids. `sessions` holds legacy
+    // rows that nothing reads.
     moved("users", false, false),
     moved("sessions", false, false),
     moved("user_credentials", true, true),
@@ -674,8 +674,8 @@ async fn copy_into_store(
                 adopt_renamed_users(&mut tx, &source, &insert_cols).await?;
             }
             if name == "sessions" {
-                // A nonce both sides know: revoked on either stays revoked,
-                // and the earlier issue time keeps the absolute expiry.
+                // A nonce both sides know keeps its revocation and the
+                // earlier issue time.
                 sqlx::query(&format!(
                     "UPDATE us.sessions AS dst SET \
                        revoked_at = COALESCE(dst.revoked_at, src.revoked_at), \

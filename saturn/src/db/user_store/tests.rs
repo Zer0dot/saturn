@@ -428,34 +428,11 @@ async fn skill_deletes_do_not_deadlock_with_a_canvas_writer() {
     }
 }
 
-#[cfg(feature = "hosted")]
 #[tokio::test]
-async fn sessions_and_skill_names_are_shared_between_canvases() {
+async fn skill_names_are_shared_between_canvases() {
     let dir = tempfile::tempdir().unwrap();
     let pool_a = boot(dir.path(), "a").await;
     let pool_b = boot(dir.path(), "b").await;
-
-    // A session first seen (and later revoked) on A is the same row on B.
-    use db::SessionCheck;
-    assert_eq!(
-        db::check_session(&pool_a, "nonce-1", "alice")
-            .await
-            .unwrap(),
-        SessionCheck::Valid
-    );
-    assert_eq!(
-        db::check_session(&pool_b, "nonce-1", "mallory")
-            .await
-            .unwrap(),
-        SessionCheck::IdentityMismatch
-    );
-    db::revoke_session(&pool_a, "nonce-1").await.unwrap();
-    assert_eq!(
-        db::check_session(&pool_b, "nonce-1", "alice")
-            .await
-            .unwrap(),
-        SessionCheck::Revoked
-    );
 
     // One catalog: the second claim of a name loses, whichever canvas asks.
     assert!(db::claim_skill(&pool_a, &skill("deploy"), "a")
@@ -515,10 +492,8 @@ async fn generation_moves_on_credential_writes_from_any_canvas() {
         .await
         .unwrap();
     assert!(generation(&pool_b).await.unwrap() > after_key);
-    // Login and catalog writes are read from the database on use; no reload.
+    // Catalog writes are read from the database on use; no reload.
     let settled = generation(&pool_b).await.unwrap();
-    #[cfg(feature = "hosted")]
-    db::check_session(&pool_a, "n", "alice").await.unwrap();
     db::upsert_skill(&pool_a, &skill("s")).await.unwrap();
     assert_eq!(generation(&pool_b).await.unwrap(), settled);
 }
@@ -599,16 +574,6 @@ async fn adopted_sessions_keep_their_revocations() {
             ("shared".to_string(), 10, Some(30)),
         ]
     );
-    #[cfg(feature = "hosted")]
-    for nonce in ["gone", "shared", "host-revoked"] {
-        assert!(
-            !matches!(
-                db::check_session(&host, nonce, "alice").await.unwrap(),
-                db::SessionCheck::Valid
-            ),
-            "{nonce} must not revive"
-        );
-    }
 }
 
 #[tokio::test]

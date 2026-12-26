@@ -1080,7 +1080,7 @@ impl Attribution {
     }
 
     fn archived_label(&mut self, rest: &str) -> Result<String, BackupError> {
-        // Find the longest known id, including namespaced hosted ids. The
+        // Find the longest known id, including namespaced provider ids. The
         // rendered label may itself contain ':'; it isn't an identity source.
         let known = |id| self.archive.contains_key(id) || self.host.contains_key(id);
         let (key, fallback) = if rest.len() <= MAX_HISTORIC_USER_ID_BYTES && known(rest) {
@@ -1127,7 +1127,6 @@ impl Attribution {
                 }
             }
         };
-        // Hosted auth namespaces its subjects, and open auth emits bare UUIDs.
         // This synthetic id never grants admission, even for a matched host id.
         let id = loop {
             let id = format!("archive-{}", Uuid::new_v4());

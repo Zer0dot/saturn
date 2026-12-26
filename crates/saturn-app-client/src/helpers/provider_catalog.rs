@@ -22,7 +22,7 @@ pub enum CatalogAction {
 }
 
 impl CatalogAction {
-    /// One-axis kind tag. A non-https preset, which the hosted https guard
+    /// One-axis kind tag. A non-https preset, which the runtime's https guard
     /// rejects, reads "local dev" so its failed connection test is expected.
     pub fn tag(&self) -> &'static str {
         match self {
@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(c.iter().filter(|e| is_builtin(e)).count(), PROVIDERS.len());
         assert_eq!(c.iter().filter(|e| is_preset(e)).count(), 4);
         assert_eq!(count(&CatalogAction::Custom), 1);
-        // The hosted build 404s the sign-in routes: no OAuth row unless offered.
+        // The sign-in routes can be absent: no OAuth row unless offered.
         assert_eq!(count(&CatalogAction::OAuth), 0);
         for e in &c {
             match e.action {

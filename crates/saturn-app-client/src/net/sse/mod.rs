@@ -104,7 +104,7 @@ sse_signals! {
     provider_keys: ProviderKeysState,
     tier_models: TierModelsState,
     models_registry: ModelsState,
-    /// Self-host Codex sign-in status; `None` until loaded or on hosted builds.
+    /// Codex sign-in status; `None` until loaded or when not offered.
     codex_status: Option<CodexStatus>,
     codex_status_revision: CodexStatusRequestRevision,
     model_context: ModelContextState,

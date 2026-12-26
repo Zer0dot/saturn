@@ -72,13 +72,6 @@ async fn authorize(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    if crate::tools::ssrf_guard::running_on_fly() {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "oauth_unsupported_hosted",
-            "Remote MCP OAuth is not available on hosted Saturn yet; use a bearer token",
-        ));
-    }
     if !super::operator::has_callback_authority(&state, &headers) {
         return Ok(super::operator::forbidden());
     }

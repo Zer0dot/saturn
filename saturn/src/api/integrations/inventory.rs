@@ -47,7 +47,6 @@ pub(super) async fn list_embeds(
         .ok_or_else(ApiError::agent_not_found)?;
     let auth_supported = agent.status != db::AgentStatus::Terminated
         && agent.ephemeral_parent_id.is_none()
-        && !crate::tools::ssrf_guard::running_on_fly()
         && crate::api::operator::has_callback_authority(&state, &headers);
     let rows = db::get_integrations_for_agent(&state.pool, &agent_id).await?;
     let entries = rows

@@ -178,8 +178,7 @@ def public_origin_smoke(endpoint, root):
     status, _, _ = client.request('GET', '/api/v1/graph')
     require(status == 403, 'public-name-only-denied')
     client.cookies['saturn_operator'] = operator
-    spoof = {'X-Forwarded-Proto': 'http', 'X-Saturn-External-Proto': 'http',
-             'X-Forwarded-Host': 'foreign.invalid'}
+    spoof = {'X-Forwarded-Proto': 'http', 'X-Forwarded-Host': 'foreign.invalid'}
     status, _, body = client.request('GET', '/api/v1/graph', extra_headers=spoof)
     graph = json.loads(body)
     require(status == 200 and isinstance(graph.get('nodes'), list) and

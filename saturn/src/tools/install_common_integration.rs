@@ -100,9 +100,6 @@ async fn install(
         return Err("A catalog install already uses this prefix. Uninstall it first or choose another prefix.".into());
     }
     if let Some(remote) = entry.remote_mcp {
-        if super::ssrf_guard::running_on_fly() {
-            return Err("Remote OAuth requires self-hosted Saturn".into());
-        }
         let url = if slug == "bubbles" {
             super::mcp_catalog::bubbles::install_url(args)?
         } else {

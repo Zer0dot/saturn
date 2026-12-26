@@ -1030,29 +1030,6 @@ async fn avatar_fields_patch_persist_and_clear() {
     assert!(api.get(&uri).await.ok()["avatar_transform"].is_null());
 }
 
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn login_creates_then_returns_the_same_user() {
-    let (app, _pool) = test_app().await;
-    let anon = Api::anon(&app);
-    let reply = anon
-        .post("/api/v1/login", json!({"display_name": "alice"}))
-        .await;
-    let set_cookie = reply.header("set-cookie").to_string();
-    let body = reply.ok();
-    assert!(set_cookie.contains("__Host-saturn_session="));
-    assert!(set_cookie.contains("HttpOnly"));
-    assert!(set_cookie.contains("SameSite=Lax"));
-    assert_eq!(body["display_name"], "alice");
-    assert!(body["id"].is_string());
-
-    let again = anon
-        .post("/api/v1/login", json!({"display_name": "alice"}))
-        .await
-        .ok();
-    assert_eq!(again["id"], body["id"]);
-}
-
 #[tokio::test]
 async fn login_trims_and_validates_display_name() {
     let (app, _pool) = test_app().await;
@@ -1074,7 +1051,7 @@ async fn login_trims_and_validates_display_name() {
 #[tokio::test]
 async fn unauthenticated_requests_are_rejected() {
     let (app, _pool) = test_app().await;
-    let bogus = "__Host-saturn_session=definitely-not-a-valid-signed-cookie";
+    let bogus = "saturn_user=definitely-not-a-user";
     for (case, cookie, uri, code) in [
         ("no cookie", "", "/api/v1/agents", Some("unauthorized")),
         ("bogus cookie", bogus, "/api/v1/agents", None),

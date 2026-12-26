@@ -13,8 +13,6 @@ use uuid::Uuid;
 
 use crate::db::{self, Db};
 use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
-#[cfg(feature = "hosted")]
-use saturn_app_auth::{extract_session_cookie, split_session_value, SessionSecret};
 
 const CANVAS_ID: &str = "default";
 
@@ -73,8 +71,6 @@ async fn outbound_loop<S, E>(
 /// Shared server state accessible from all handlers.
 pub struct AppState {
     pub db: Db,
-    #[cfg(feature = "hosted")]
-    pub secret: SessionSecret,
     pub sessions: Mutex<HashMap<Uuid, Session>>,
     pub tx: broadcast::Sender<ServerMessage>,
 }
@@ -83,29 +79,13 @@ pub struct Session {
     pub user_id: Arc<str>,
 }
 
-/// Presence identity from the upgrade request's signed session cookie.
-/// Cookie value is `<identity>:<nonce>`; presence keys on identity only.
-#[cfg(feature = "hosted")]
-fn session_user_id(secret: &SessionSecret, headers: &HeaderMap) -> Result<String, &'static str> {
-    let cookie_value = extract_session_cookie(headers).ok_or("no session cookie")?;
-    let signed = secret
-        .verify(&cookie_value)
-        .ok_or("invalid cookie signature")?;
-    Ok(split_session_value(&signed)
-        .map_or(signed.as_str(), |(id, _)| id)
-        .to_string())
-}
-
 /// Identity cookie name; MUST stay byte-identical to the runtime's
-/// `api::auth::OPEN_COOKIE_NAME` (separate cargo root).
-#[cfg(not(feature = "hosted"))]
-pub const OPEN_COOKIE_NAME: &str = "saturn_user";
-#[cfg(not(feature = "hosted"))]
-const MAX_OPEN_ID_LEN: usize = 64;
+/// `api::auth::IDENTITY_COOKIE` (separate cargo root).
+const IDENTITY_COOKIE: &str = "saturn_user";
+const MAX_ID_LEN: usize = 64;
 
 /// Presence identity from the plain id cookie. Unverifiable here (no runtime
-/// DB): open auth trusts the network, so presence is what the client claims.
-#[cfg(not(feature = "hosted"))]
+/// DB): login trusts the network, so presence is what the client claims.
 fn session_user_id(headers: &HeaderMap) -> Result<String, &'static str> {
     let header = headers
         .get(axum::http::header::COOKIE)
@@ -114,11 +94,11 @@ fn session_user_id(headers: &HeaderMap) -> Result<String, &'static str> {
     let value = header
         .split(';')
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(name, value)| *name == OPEN_COOKIE_NAME && !value.is_empty())
+        .find(|(name, value)| *name == IDENTITY_COOKIE && !value.is_empty())
         .map(|(_, value)| value)
         .ok_or("no saturn_user cookie")?;
     // Ids are uuids; anything longer is a forged value, not an identity.
-    if value.len() > MAX_OPEN_ID_LEN {
+    if value.len() > MAX_ID_LEN {
         return Err("saturn_user cookie too long");
     }
     // The runtime reserves this id; a forged presence must not wear it.
@@ -134,11 +114,7 @@ pub async fn ws_handler(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    #[cfg(feature = "hosted")]
-    let resolved = session_user_id(&state.secret, &headers);
-    #[cfg(not(feature = "hosted"))]
-    let resolved = session_user_id(&headers);
-    let user_id = match resolved {
+    let user_id = match session_user_id(&headers) {
         Ok(id) => id,
         Err(reason) => {
             tracing::warn!("WS upgrade rejected: {reason}");
@@ -284,24 +260,9 @@ mod tests {
         h
     }
 
-    #[cfg(feature = "hosted")]
-    #[test]
-    fn hosted_upgrade_resolves_the_signed_identity_only() {
-        use saturn_app_auth::COOKIE_NAME;
-        let secret = SessionSecret::from_raw("test-secret-test-secret-test-secret-0000");
-        let cookie = secret.mint(&saturn_app_auth::session_payload("google:123", "n0nce"));
-        let ok = cookie_headers(&format!("{COOKIE_NAME}={cookie}"));
-        assert_eq!(session_user_id(&secret, &ok).unwrap(), "google:123");
-        assert!(
-            session_user_id(&secret, &cookie_headers(&format!("{COOKIE_NAME}=garbage"))).is_err()
-        );
-        assert!(session_user_id(&secret, &HeaderMap::new()).is_err());
-    }
-
-    #[cfg(not(feature = "hosted"))]
     #[test]
     fn open_upgrade_reads_the_plain_id_cookie() {
-        assert_eq!(OPEN_COOKIE_NAME, "saturn_user");
+        assert_eq!(IDENTITY_COOKIE, "saturn_user");
         let ok = cookie_headers("other=1; saturn_user=abc-123; x=y");
         assert_eq!(session_user_id(&ok).unwrap(), "abc-123");
         assert!(session_user_id(&HeaderMap::new()).is_err());
@@ -311,8 +272,7 @@ mod tests {
         let max = format!("saturn_user={}", "x".repeat(64));
         assert_eq!(session_user_id(&cookie_headers(&max)).unwrap().len(), 64);
         assert!(session_user_id(&cookie_headers("saturn_user=System")).is_err());
-        // An upgraded install's stale hosted cookie must not pass as an id.
-        assert!(session_user_id(&cookie_headers("__Host-saturn_session=zzz")).is_err());
+        assert!(session_user_id(&cookie_headers("session=zzz")).is_err());
     }
 
     // Idle channel must Ping within one interval or proxies cull the socket.

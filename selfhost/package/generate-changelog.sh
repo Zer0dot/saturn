@@ -23,7 +23,6 @@ SATURN_PATHS=(
   "saturn/**"
   "crates/saturn-app-client/**"
   "crates/saturn-app-server/**"
-  "crates/saturn-app-auth/**"
 )
 # Paths whose commits change the launcher binary / bundle itself.
 CLI_PATHS=(

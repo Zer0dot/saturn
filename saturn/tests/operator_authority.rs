@@ -213,107 +213,74 @@ async fn expired_and_forged_operator_cookies_are_not_authority() {
 }
 
 #[tokio::test]
-async fn unproved_forwarding_headers_cannot_change_the_management_origin() {
+async fn forwarding_headers_cannot_change_the_management_origin() {
     let (app, _) = test_app().await;
-    for header in ["x-forwarded-proto", "x-saturn-external-proto"] {
-        let request = with(
-            exchange_req("", TEST_OPERATOR_TOKEN),
-            &[("origin", "https://localhost"), (header, "https")],
-        );
-        refused(&send(&app, request).await, StatusCode::FORBIDDEN, header);
-    }
-}
-
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn proven_server_https_policy_sets_secure_without_authorizing_anonymous_identity() {
-    const PROOF: &str = "operator_https_edge_proof_000000000000";
-    let mut config = common::test_config();
-    config.tenant.edge_proof = Some(PROOF.into());
-    let (app, _) = common::test_app_with_config(config).await;
-    let proven = [
-        ("origin", "https://localhost"),
-        ("x-saturn-external-proto", "https"),
-        ("x-saturn-edge-proof", PROOF),
-    ];
-    let request = with(exchange_req("", TEST_OPERATOR_TOKEN), &proven);
-    let request = with(request, &[("x-forwarded-proto", "http")]);
-    let reply = send(&app, request).await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
-    assert!(reply.header("set-cookie").contains("Secure"));
-    let request = with(get_req("/api/v1/graph", &pair(&reply)), &proven);
-    assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
-}
-
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn proven_metadata_must_be_single_and_canonical_even_for_originless_reads() {
-    const PROOF: &str = "operator_canonical_edge_proof_0000000000";
-    let mut config = common::test_config();
-    config.tenant.edge_proof = Some(PROOF.into());
-    let (app, state) = common::test_app_with_config_and_state(config).await;
-    drop(app);
-    // The production router, not compatibility auto-header test middleware.
-    let app = saturn::api::router(state);
-    let signed = common::mint_signed_session_cookie("google:metadata-human");
-    let identity = signed.split(';').next().unwrap();
-    for values in [
-        vec!["HTTPS"],
-        vec!["https,http"],
-        vec!["https "],
-        vec![""],
-        vec!["https", "http"],
-    ] {
-        let mut request = Request::builder()
-            .uri("/api/v1/graph")
-            .header("host", "tenant.test")
-            .header("cookie", identity)
-            .header("x-saturn-edge-proof", PROOF);
-        for value in &values {
-            request = request.header("x-saturn-external-proto", *value);
-        }
-        let reply = send(&app, request.body(Body::empty()).unwrap()).await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{values:?}");
-    }
-    for hosts in [
-        vec!["tenant.test/foreign"],
-        vec!["tenant.test:443"],
-        vec!["tenant.test", "foreign.test"],
-    ] {
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/dispatcher/pause")
-            .header("origin", "https://tenant.test")
-            .header("cookie", identity)
-            .header("x-saturn-edge-proof", PROOF)
-            .header("x-saturn-external-proto", "https");
-        for host in &hosts {
-            request = request.header("host", *host);
-        }
-        let reply = send(&app, request.body(Body::empty()).unwrap()).await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{hosts:?}");
-    }
-}
-
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn configured_edge_and_genuine_signed_human_session_preserve_hosted_access() {
-    let mut config = common::test_config();
-    config.tenant.owner = Some("google:human".into());
-    config.tenant.edge_proof = Some("edge_proof_00000000000000000000000000".into());
-    let (app, _) = common::test_app_with_config(config).await;
-    let signed = common::mint_signed_session_cookie("google:human");
-    let identity = signed.split(';').next().unwrap();
     let request = with(
-        get_req("/api/v1/graph", identity),
-        &[(
-            "x-saturn-edge-proof",
-            "edge_proof_00000000000000000000000000",
-        )],
+        exchange_req("", TEST_OPERATOR_TOKEN),
+        &[
+            ("origin", "https://localhost"),
+            ("x-forwarded-proto", "https"),
+        ],
     );
-    assert_eq!(send(&app, request).await.status, StatusCode::OK);
-    let unproved = send(&app, get_req("/api/v1/graph", identity)).await;
-    assert_eq!(unproved.status, StatusCode::FORBIDDEN);
+    refused(&send(&app, request).await, StatusCode::FORBIDDEN, "proto");
+}
+
+#[tokio::test]
+async fn management_host_must_be_single_and_canonical() {
+    let mut tailnet = common::test_config();
+    tailnet.selfhost.managed_vm = true;
+    tailnet.api.external_base_url = Some("https://tailnet.test".into());
+    // Only the operator cookie is bound to an origin; the proof is not.
+    for (config, proof) in [
+        (common::test_config(), None),
+        (tailnet, Some(tailnet_proof())),
+    ] {
+        let (compat, state) = common::test_app_with_config_and_state(config).await;
+        let authority = match proof {
+            Some(_) => login_only(&compat).await,
+            None => human_cookie(&compat).await,
+        };
+        // The production router: the test one adds a missing Host.
+        let app = saturn::api::router(state);
+        for (hosts, allowed) in [
+            (&["localhost"][..], true),
+            (&["localhost/foreign"], false),
+            (&["localhost:80"], false),
+            (&["localhost", "foreign.test"], false),
+            (&[], false),
+        ] {
+            for (method, path, origin) in [
+                (
+                    Method::POST,
+                    "/api/v1/dispatcher/pause",
+                    Some("http://localhost"),
+                ),
+                (Method::GET, "/api/v1/graph", None),
+            ] {
+                let why = format!("{method} {hosts:?} proof: {}", proof.is_some());
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("cookie", &authority);
+                for host in hosts {
+                    request = request.header("host", *host);
+                }
+                if let Some(origin) = origin {
+                    request = request.header("origin", origin);
+                }
+                if let Some(proof) = &proof {
+                    request = request.header("x-saturn-tailnet-proof", proof);
+                }
+                let reply = send(&app, request.body(Body::empty()).unwrap()).await;
+                if allowed {
+                    assert_eq!(reply.status, StatusCode::OK, "{why}: {}", reply.text);
+                } else {
+                    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{why}");
+                    assert_eq!(reply.body["code"], "management_origin_required", "{why}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -335,7 +302,7 @@ async fn public_name_login_rejects_opaque_origin_without_issuing_identity() {
 }
 
 #[tokio::test]
-async fn tailnet_proof_is_scoped_to_managed_open_auth_and_keeps_origin_and_identity_gates() {
+async fn tailnet_proof_is_scoped_to_the_managed_vm_and_keeps_origin_and_identity_gates() {
     let proof = tailnet_proof();
     let tailnet = [("host", "tailnet.test"), ("origin", "https://tailnet.test")];
     for managed in [false, true] {
@@ -348,7 +315,7 @@ async fn tailnet_proof_is_scoped_to_managed_open_auth_and_keeps_origin_and_ident
         let login = send(&app, login).await;
         let identity = pair(&login);
         login.is(StatusCode::OK);
-        let named = if managed && !cfg!(feature = "hosted") {
+        let named = if managed {
             StatusCode::OK
         } else {
             StatusCode::FORBIDDEN
@@ -383,7 +350,6 @@ async fn tailnet_proof_is_scoped_to_managed_open_auth_and_keeps_origin_and_ident
     }
 }
 
-#[cfg(not(feature = "hosted"))]
 mod local_canvas {
     use super::*;
     use common::{exec, test_app_on_user_store, test_config};
@@ -757,9 +723,6 @@ async fn saturn_session_cookies_are_host_only_so_app_hosts_never_receive_them() 
         assert!(!lowered.contains("domain"), "{header}");
         assert!(lowered.contains("httponly"), "{header}");
     }
-    #[cfg(feature = "hosted")]
-    assert!(identity.starts_with("__Host-saturn_session="));
-    #[cfg(not(feature = "hosted"))]
     assert!(identity.starts_with("saturn_user="));
 }
 
@@ -831,7 +794,6 @@ async fn app_origins_cannot_drive_or_read_the_saturn_api() {
         .is_empty());
 }
 
-#[cfg(not(feature = "hosted"))]
 #[tokio::test]
 async fn a_planted_second_identity_cookie_is_unauthenticated() {
     let (app, _) = test_app().await;

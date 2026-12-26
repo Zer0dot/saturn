@@ -402,71 +402,10 @@ pub async fn test_app_authed() -> (Router, SqlitePool, String) {
         .unwrap()
 }
 
-/// Session cookie name on the wire (sync with `saturn::api::auth::COOKIE_NAME`).
-#[cfg(feature = "hosted")]
-pub const SESSION_COOKIE_NAME: &str = "__Host-saturn_session";
-
-/// Mint a signed session cookie without `POST /login` — exercises
-/// `require_auth`'s auto-create branch (HMAC verifies, no `users` row yet).
-/// Value shape is `<identity>:<nonce>` (edge-style, fresh nonce per call).
-#[cfg(feature = "hosted")]
-pub fn mint_signed_session_cookie(id: &str) -> String {
-    mint_signed_session_cookie_with_nonce(id, &format!("testnonce{}", rand_suffix()))
-}
-
-/// Same as `mint_signed_session_cookie` but with a caller-pinned nonce, for
-/// revocation/expiry tests that need to target the sessions row.
-#[cfg(feature = "hosted")]
-pub fn mint_signed_session_cookie_with_nonce(id: &str, nonce: &str) -> String {
-    mint_signed_session_cookie_raw_value(&format!("{id}:{nonce}"))
-}
-
-/// Sign an arbitrary raw cookie value (e.g. a nonce-less legacy shape).
-#[cfg(feature = "hosted")]
-pub fn mint_signed_session_cookie_raw_value(value: &str) -> String {
-    use cookie::{Cookie, CookieJar};
-    let key = test_session_key();
-    let mut jar = CookieJar::new();
-    jar.signed_mut(&key)
-        .add(Cookie::new(SESSION_COOKIE_NAME, value.to_string()));
-    let signed = jar
-        .get(SESSION_COOKIE_NAME)
-        .expect("expected signed cookie in jar");
-    format!(
-        "{SESSION_COOKIE_NAME}={}; {}",
-        signed.value(),
-        mint_operator_cookie()
-    )
-}
-
-#[cfg(feature = "hosted")]
-fn rand_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    format!("{:08x}", COUNTER.fetch_add(1, Ordering::Relaxed))
-}
-
-pub fn mint_operator_cookie() -> String {
-    use cookie::{Cookie, CookieJar};
-    use sha2::{Digest, Sha256};
-    let mut jar = CookieJar::new();
-    let value = serde_json::json!({
-        "origin": TEST_ORIGIN,
-        "expires": chrono::Utc::now().timestamp() + 3600,
-        "token_hash": hex::encode(Sha256::digest(TEST_OPERATOR_TOKEN.as_bytes())),
-    });
-    jar.signed_mut(&test_session_key())
-        .add(Cookie::new("saturn_operator", value.to_string()));
-    format!(
-        "saturn_operator={}",
-        jar.get("saturn_operator").unwrap().value()
-    )
-}
-
 /// Log in a user on an existing router; returns the `Cookie` header value
 /// (multi-user tests / routers built via `test_app_with_events`).
 pub async fn make_test_cookie(app: &Router, display_name: &str) -> Result<String, String> {
-    // `existing: true` = "log in as, or create, this name" in both auth modes.
+    // `existing: true` = log in as, or create, this name.
     let body = format!(r#"{{"display_name":"{}","existing":true}}"#, display_name);
     let resp = app
         .clone()

@@ -234,7 +234,6 @@ fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
     assert!(file.contains(":8080 {\n\tbind 127.0.0.1\n"), "{file}");
     assert!(file.contains("handle /health {\n\t\treverse_proxy 127.0.0.1:3000"));
     assert!(file.contains("handle /api/* {\n\t\treverse_proxy 127.0.0.1:3000"));
-    assert!(file.contains("header_up X-Saturn-External-Proto http"));
     assert!(file.contains("flush_interval -1"));
     assert!(file.contains("handle /ws {\n\t\treverse_proxy 127.0.0.1:3100"));
     assert!(file.contains("root * \"/opt/saturn bundle/web\""));

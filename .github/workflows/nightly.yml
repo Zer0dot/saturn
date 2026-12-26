@@ -137,7 +137,7 @@ jobs:
           echo "$(dirname "$DX")" >> "$GITHUB_PATH"
           npm install --prefix "$RUNNER_TEMP/ui-browser" --no-audit --no-fund playwright@1.64.0
           "$RUNNER_TEMP/ui-browser/node_modules/.bin/playwright" install --with-deps chromium
-      - name: Build the open-auth production client
+      - name: Build the production client
         working-directory: crates/saturn-app-client
         run: dx build --release --platform web --no-default-features --features web,ui-production
       - name: Run smokes against the deterministic test transport

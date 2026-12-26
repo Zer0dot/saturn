@@ -22,8 +22,8 @@ fn operator_failure(stage: Stage) -> &'static str {
 
 /// `POST /login {display_name, timezone?, existing?}` — creates/fetches the
 /// user, sets the identity cookie. `timezone` omitted → server keeps any
-/// previously-stored value. `existing` confirms reusing a taken name (open
-/// auth answers `409 name_exists` without it; hosted ignores the flag).
+/// previously-stored value. `existing` confirms reusing a taken name
+/// (`409 name_exists` without it).
 pub async fn login(
     display_name: &str,
     timezone: Option<&str>,
@@ -80,8 +80,8 @@ fn display_name_rejection(status: u16, body: Option<ErrorBody>) -> AuthError {
     })
 }
 
-/// `PUT /me/display-name {display_name}` — rename current user (e.g. an OAuth
-/// fallback `user-<8hex>`). Rejects >64 chars, `"system"`, name collisions (409).
+/// `PUT /me/display-name {display_name}` — rename the current user. Rejects
+/// >64 chars, `"system"`, name collisions (409).
 pub async fn set_display_name(display_name: &str) -> Result<User, AuthError> {
     let result = put("me/display-name")
         .body(json!({ "display_name": display_name }))
@@ -121,11 +121,8 @@ fn forbidden_me_message(body: Option<ErrorBody>) -> &'static str {
 }
 
 /// Only the ordinary local launcher path can use Default's scoped cookie to
-/// prepare a child. Hosted and Tailnet keep their existing ingress authority.
+/// prepare a child. Tailnet keeps its existing ingress authority.
 pub(super) async fn local_canvas_session(invite: Option<&str>) -> Option<u16> {
-    if cfg!(feature = "hosted") {
-        return None;
-    }
     let canvas_id = saturn_app_client::canvas::prefix().strip_prefix("/c/")?;
     let location = web_sys::window()?.location();
     if location.protocol().ok()?.as_str() != "http:"

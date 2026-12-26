@@ -25,7 +25,7 @@ macro_rules! wire_strings {
     };
 }
 
-/// Human participant on the canvas; auth via signed session cookie with id.
+/// Human participant on the canvas; the `saturn_user` cookie holds the id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,

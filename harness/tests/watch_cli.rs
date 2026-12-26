@@ -119,7 +119,7 @@ fn state_dir(port: u16) -> tempfile::TempDir {
         "mock_port": port,
         "saturn_pid": std::process::id(),
         "mock_pid": std::process::id(),
-        "cookie": "__Host-saturn_session=test",
+        "cookie": "saturn_user=test",
     });
     write!(f, "{state}").unwrap();
     dir

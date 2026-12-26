@@ -1,5 +1,5 @@
 //! Saturn App Server — Axum collab layer: WS presence (cursors/focus/typing),
-//! node positions in SQLite, and Saturn's shared HMAC cookie on WS upgrade.
+//! node positions in SQLite, and the `saturn_user` id cookie on WS upgrade.
 
 mod db;
 mod protocol;
@@ -8,8 +8,6 @@ mod ws;
 use std::sync::Arc;
 
 use axum::{routing::get, Router};
-#[cfg(feature = "hosted")]
-use saturn_app_auth::SessionSecret;
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -25,17 +23,12 @@ async fn main() {
         )
         .init();
 
-    #[cfg(feature = "hosted")]
-    let secret = SessionSecret::from_env();
-
     let database = db::init_db();
 
     let (tx, _) = tokio::sync::broadcast::channel(256);
 
     let state = Arc::new(AppState {
         db: database,
-        #[cfg(feature = "hosted")]
-        secret,
         sessions: Default::default(),
         tx,
     });

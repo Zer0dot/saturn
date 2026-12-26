@@ -31,9 +31,9 @@ pub struct DatabaseConfig {
     pub max_connections: u32,
     /// Visualizer SQLite file, opaque to the runtime; bundled on export/import.
     pub viz_path: Option<String>,
-    /// Override the deployment default compressed canvas-import limit (bytes).
+    /// Compressed canvas-import limit in bytes; unset: 2 GiB.
     pub import_max_bytes: Option<usize>,
-    /// Expanded tar limit; unset: 25 GiB self-host, else `import_max_bytes`.
+    /// Expanded tar limit in bytes; unset: 25 GiB.
     pub import_max_expanded_bytes: Option<u64>,
 }
 
@@ -321,7 +321,8 @@ impl Default for UploadsConfig {
     }
 }
 
-/// Signs the `__Host-saturn_session` cookie; startup fails when unset.
+/// Signs the operator, OAuth-state and app-preview cookies; startup fails
+/// when unset.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
@@ -334,63 +335,6 @@ impl std::fmt::Debug for SessionConfig {
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
-}
-
-/// Hosted tenant binding; both unset = open single-user behavior.
-#[cfg(feature = "hosted")]
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct TenantConfig {
-    /// `google:<sub>`: the only identity that may be auto-provisioned.
-    pub owner: Option<String>,
-    /// Edge<->runtime proof secret; when set, `/api/v1` requires edge transit.
-    pub edge_proof: Option<String>,
-}
-
-#[cfg(feature = "hosted")]
-impl std::fmt::Debug for TenantConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TenantConfig")
-            .field("owner", &self.owner)
-            .field(
-                "edge_proof",
-                &self.edge_proof.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
-}
-
-#[cfg(feature = "hosted")]
-impl TenantConfig {
-    /// A delimiter, whitespace or non-ASCII secret would make the header and
-    /// fly-replay `state=` compares diverge, so it must fail boot instead.
-    pub fn validate_edge_proof(&self) -> Result<(), String> {
-        match self.edge_proof.as_deref() {
-            Some(raw) => validate_edge_proof_secret(raw),
-            None => Ok(()),
-        }
-    }
-}
-
-#[cfg(feature = "hosted")]
-fn validate_edge_proof_secret(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("edge proof secret must not be empty".to_string());
-    }
-    if trimmed != raw {
-        return Err("edge proof secret must not have leading/trailing whitespace".to_string());
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(
-            "edge proof secret must match ^[A-Za-z0-9_-]+$ (e.g. `openssl rand -hex 32`)"
-                .to_string(),
-        );
-    }
-    Ok(())
 }
 
 /// SHA-256 of `key` encrypts `credentials` rows; startup fails when unset.
@@ -603,7 +547,7 @@ impl Default for LimitsConfig {
     }
 }
 
-/// Self-host-only surfaces, set by the launcher and off on hosted tenants.
+/// Settings the launcher supplies.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SelfhostConfig {
@@ -797,27 +741,6 @@ impl Default for DiscoveryConfig {
             gemini_models_url: "https://generativelanguage.googleapis.com/v1beta/models".into(),
             openai_models_url: "https://api.openai.com/v1/models".into(),
             deepseek_models_url: "https://api.deepseek.com/v1/models".into(),
-        }
-    }
-}
-
-#[cfg(all(test, feature = "hosted"))]
-mod tenant_tests {
-    use super::*;
-
-    const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn edge_proof_accepts_only_url_safe_ascii() {
-        assert!(TenantConfig::default().validate_edge_proof().is_ok());
-        let cfg = TenantConfig {
-            owner: None,
-            edge_proof: Some(HEX32.to_string()),
-        };
-        assert!(cfg.validate_edge_proof().is_ok());
-        assert!(validate_edge_proof_secret("abc_DEF-123").is_ok());
-        for bad in ["abc;def", "  deadbeef  ", "dead beef", "caf\u{e9}1234", ""] {
-            assert!(validate_edge_proof_secret(bad).is_err(), "{bad:?}");
         }
     }
 }

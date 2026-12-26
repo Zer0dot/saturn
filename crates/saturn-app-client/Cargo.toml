@@ -83,11 +83,8 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 
 [features]
 # Only dx serve has a hot-reload socket; dev.sh builds without defaults.
-default = ["web", "hosted", "dioxus/devtools"]
+default = ["web", "dioxus/devtools"]
 web = ["dioxus/web"]
-# Edge-terminated Google sign-in on non-loopback hosts. Off = open auth
-# (selfhost image): the display-name form is the only door, on any host.
-hosted = []
 # Verbose dev-time tracing of SSE events + agent state transitions to the
 # browser console. Off by default; enable with `dx serve --features dev-logs`
 # (or `cargo build ... --features dev-logs`) when diagnosing wire/state bugs.

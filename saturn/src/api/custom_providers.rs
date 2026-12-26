@@ -163,7 +163,7 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ApiError> {
 }
 
 /// Requires https (loopback relaxed under SSRF test-bypass env); blocks
-/// private/loopback/link-local/6PN.
+/// private, loopback and link-local addresses.
 async fn validate_base_url(raw: &str) -> Result<(), ApiError> {
     let allow_insecure = std::env::var_os(ssrf_guard::TEST_BYPASS_ENV).is_some();
     if !allow_insecure && !raw.starts_with("https://") {

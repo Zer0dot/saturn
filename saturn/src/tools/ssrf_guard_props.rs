@@ -146,7 +146,6 @@ proptest! {
                 ) // 6to4
             }
         };
-        let _g = env_guard(); // FLY_* is read for fdaa:: only, but stay serialized
         prop_assert_eq!(observed(IpAddr::V6(v6)), oracle(v4), "{}", v6);
     }
 

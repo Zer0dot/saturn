@@ -1,4 +1,4 @@
-//! Global persistent-agent cap, a safety rail.
+//! Global persistent-agent cap.
 //!
 //! - DB: `count_persistent_agents` excludes forks + terminated; cap check
 //!   errors `Reached{current,max}` at boundary.

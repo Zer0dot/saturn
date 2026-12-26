@@ -1,6 +1,6 @@
 # Bubbles
 
-Shared pages, apps and approved comments through Bubbles' remote MCP server. On demand: not a chat bot or watcher. Self-hosted only.
+Shared pages, apps and approved comments through Bubbles' remote MCP server. On demand: not a chat bot or watcher.
 
 ## Security
 

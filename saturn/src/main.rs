@@ -83,7 +83,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.dispatcher.default_model = tier.to_string();
     }
 
-    // Shared with the visualizer collab layer for the same session cookie.
     let session_secret = require_secret(
         config.session.secret.as_deref(),
         "SATURN_SESSION__SECRET",
@@ -125,12 +124,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shape only: the live tiers overlay DB settings once the pool is open.
     if let Err(e) = config.resolve_tiers() {
         eprintln!("Invalid tier configuration: {}", e);
-        std::process::exit(1);
-    }
-
-    #[cfg(feature = "hosted")]
-    if let Err(msg) = config.tenant.validate_edge_proof() {
-        eprintln!("FATAL: invalid SATURN_TENANT__EDGE_PROOF: {msg}");
         std::process::exit(1);
     }
 

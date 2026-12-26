@@ -1,6 +1,6 @@
 # Gmail
 
-Self-hosted only. Ask a persistent agent to **install Gmail** (`install_common_integration` with `slug: gmail`): Google's [Gmail MCP server](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server) for on-demand thread search and message reads, not an inbox watcher.
+Ask a persistent agent to **install Gmail** (`install_common_integration` with `slug: gmail`): Google's [Gmail MCP server](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server) for on-demand thread search and message reads, not an inbox watcher.
 
 ## Security
 

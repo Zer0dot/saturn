@@ -21,13 +21,12 @@ pub struct Reach {
 impl Reach {
     /// The reach implied by the configured MCP server URL.
     pub fn for_server(url: &url::Url) -> Self {
-        let loopback = !ssrf_guard::running_on_fly()
-            && match url.host() {
-                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                None => false,
-            };
+        let loopback = match url.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
         Self { loopback }
     }
 

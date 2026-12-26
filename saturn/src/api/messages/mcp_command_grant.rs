@@ -13,9 +13,7 @@ pub(super) async fn handle_mcp_command_grant(
     callback: &db::Callback,
     payload: &str,
 ) -> Result<(), Response> {
-    if !payload.trim().eq_ignore_ascii_case("approve")
-        || !command_allowlist::user_approval_enabled()
-    {
+    if !payload.trim().eq_ignore_ascii_case("approve") {
         return Ok(());
     }
     let Some(path) = callback.purpose_ref.as_deref() else {

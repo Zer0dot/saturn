@@ -2,12 +2,8 @@
 #
 # Saturn-tenant image: runtime + visualizer behind Caddy. The final `tenant`
 # stage is the public image selfhosters pull; tenant-image.yml publishes it to
-# ghcr. docker/entrypoint.sh picks the processes to start from $ROLE.
-#
-# Published builds pass SATURN_CARGO_FLAGS=--no-default-features and
-# DX_FLAGS="--no-default-features --features web,ui-production" (open auth,
-# both UIs with legacy default). Without them a build gets the `hosted` cargo
-# feature.
+# ghcr. docker/entrypoint.sh picks the processes to start from $ROLE. The
+# client ships both UIs: legacy by default, ?ui-production=1 opts in.
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust + dx WASM builder.
@@ -23,9 +19,6 @@
 FROM rust:1-bookworm AS builder
 
 ENV CARGO_TERM_COLOR=always
-
-ARG SATURN_CARGO_FLAGS=""
-ARG DX_FLAGS=""
 
 # pkg-config + libssl-dev for crates that pull openssl-sys
 # (genai, reqwest in some configs). sqlite is bundled via sqlx / rusqlite
@@ -49,7 +42,7 @@ COPY saturn/ .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/saturn/target,id=saturn-target \
-    cargo build --release --bin saturn ${SATURN_CARGO_FLAGS} \
+    cargo build --release --bin saturn \
     && cp target/release/saturn /usr/local/bin/saturn
 
 # --- Visualizer server-side binaries ---
@@ -58,7 +51,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
-    cargo build --release -p saturn-app-server -p saturn-supervisor ${SATURN_CARGO_FLAGS} \
+    cargo build --release -p saturn-app-server -p saturn-supervisor \
     && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server \
     && cp target/release/saturn-supervisor /usr/local/bin/saturn-supervisor
 
@@ -75,7 +68,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     cd crates/saturn-app-client \
     && rm -rf /build/visualizer/target/dx/saturn-app-client/release/web/public \
     && export SATURN_WASM_REVISION="$(printf %.12s "$SATURN_WASM_REVISION")" \
-    && dx build --release --platform web ${DX_FLAGS} \
+    && dx build --release --platform web --no-default-features --features web,ui-production \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
 

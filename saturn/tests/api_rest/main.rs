@@ -4,10 +4,6 @@ mod common;
 mod api;
 mod ask_exchange;
 mod asked_questions;
-#[cfg(feature = "hosted")]
-mod auth_hardening;
-#[cfg(feature = "hosted")]
-mod auto_create_user;
 mod callbacks_api;
 mod credential_answer_receipts;
 mod custom_provider_races;
@@ -24,11 +20,9 @@ mod inbox_clear;
 mod list_pending_callbacks;
 mod models_discovery;
 mod name_admission;
-#[cfg(not(feature = "hosted"))]
 mod open_auth;
 mod path_prefix;
 mod priority_reservations;
-
 mod rtk;
 mod scene_resources;
 mod scenes;

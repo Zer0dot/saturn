@@ -4,7 +4,6 @@
 #   web/, saturn.native.toml, licenses/}
 # packed as <name>.tar.gz plus a one-line <name>.tar.gz.sha256 for SHA256SUMS.
 #
-# Binaries are open-auth (--no-default-features), matching the selfhost image.
 # On Linux run it in the UBUNTU_BASE container from versions.env (glibc floor).
 #
 # Env:
@@ -60,11 +59,11 @@ if [ "${os}" = linux ]; then
     fi
 fi
 
-echo "→ cargo build saturn + saturn-app-server (open auth)"
+echo "→ cargo build saturn + saturn-app-server"
 rt_target="${CARGO_TARGET_DIR:-${REPO_ROOT}/saturn/target}"
 viz_target="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-(cd "${REPO_ROOT}/saturn" && cargo build --release --locked --bin saturn --no-default-features)
-(cd "${REPO_ROOT}" && cargo build --release --locked -p saturn-app-server --no-default-features)
+(cd "${REPO_ROOT}/saturn" && cargo build --release --locked --bin saturn)
+(cd "${REPO_ROOT}" && cargo build --release --locked -p saturn-app-server)
 
 echo "→ caddy ${CADDY_VERSION} (${caddy_asset})"
 mkdir -p "${BUILD_DIR}"

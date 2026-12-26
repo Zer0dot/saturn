@@ -1,13 +1,14 @@
-//! Open-auth (selfhost) identity: a plain `saturn_user` id cookie, login by
-//! name with an explicit confirm to reuse an existing one.
+//! Identity: a plain `saturn_user` id cookie, login by name with an explicit
+//! confirm to reuse an existing one, and display-name changes.
 
 use crate::common::{
-    create_test_agent, test_app, test_app_with_config_and_state, test_config, Api, Reply,
+    create_test_agent, test_app, test_app_with_config_and_state, test_config, test_pool, Api, Reply,
 };
 use axum::http::header::COOKIE;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::Router;
 use saturn::api::auth::session_user;
+use saturn::db;
 use serde_json::{json, Value};
 
 async fn login(app: &Router, body: Value) -> Reply {
@@ -100,19 +101,20 @@ async fn login_rejects_agent_title_collision_and_reserved_name() {
     reply.code(StatusCode::BAD_REQUEST, "invalid_display_name");
 }
 
-/// An upgraded install still carries the hosted cookie; it must not log in.
+/// Neither an unknown id nor an unrelated cookie logs in or creates a user.
 #[tokio::test]
 async fn only_a_known_id_cookie_authenticates() {
-    let (api, _pool) = Api::authed().await;
+    let (api, pool) = Api::authed().await;
     for (cookie, status) in [
         (api.cookie.as_str(), StatusCode::OK),
         ("saturn_user=not-a-user", StatusCode::UNAUTHORIZED),
         ("", StatusCode::UNAUTHORIZED),
-        ("__Host-saturn_session=abc:def", StatusCode::UNAUTHORIZED),
+        ("session=abc:def", StatusCode::UNAUTHORIZED),
     ] {
         let reply = Api::new(&api.app, cookie).get("/api/v1/me").await;
         assert_eq!(reply.status, status, "{cookie:?}");
     }
+    assert!(db::get_user(&pool, "not-a-user").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -125,8 +127,8 @@ async fn logout_clears_the_id_cookie() {
     assert!(removal.contains("Max-Age=0"), "{removal}");
 }
 
-/// The GitHub callbacks resolve the session themselves; the open cookie must
-/// reach them or App connect dies with `session_lost` in selfhost.
+/// The GitHub callbacks resolve the session themselves; without this cookie
+/// App connect fails with `session_lost`.
 #[tokio::test]
 async fn session_user_resolves_the_plain_cookie_for_public_callbacks() {
     let (app, state) = test_app_with_config_and_state(test_config()).await;
@@ -161,4 +163,61 @@ async fn forged_system_cookie_is_forbidden() {
     let mut headers = HeaderMap::new();
     headers.insert(COOKIE, "saturn_user=system".parse().unwrap());
     assert!(session_user(&state, &headers).await.unwrap().is_none());
+}
+
+/// `PUT /me/display-name` validates like `/login`, refuses names held by
+/// another user or an agent, allows re-setting your own name, and needs auth.
+#[tokio::test]
+async fn set_display_name_validates_and_persists() {
+    async fn rename(user: &Api, name: &str) -> Reply {
+        let body = json!({ "display_name": name });
+        user.put("/api/v1/me/display-name", body).await
+    }
+
+    let (app, pool) = test_app().await;
+    Api::login(&app, "alice").await;
+    create_test_agent(&pool, "Charlie", None).await;
+    let user = Api::login(&app, "bob").await;
+
+    let oversize = "a".repeat(65);
+    let invalid = (StatusCode::BAD_REQUEST, "invalid_display_name");
+    let collision = (StatusCode::CONFLICT, "name_collision");
+    for (name, (status, code)) in [
+        ("   ", invalid),
+        (oversize.as_str(), invalid),
+        ("System", invalid),
+        ("alice", collision),
+        ("Charlie", collision),
+    ] {
+        let reply = rename(&user, name).await;
+        assert_eq!(reply.status, status, "{name:?}: {}", reply.text);
+        assert_eq!(reply.body["code"], code, "{name:?}");
+    }
+
+    for _ in 0..2 {
+        let body = rename(&user, "dana").await.ok();
+        assert_eq!(body["display_name"], "dana");
+    }
+    let me = user.get("/api/v1/me").await.ok();
+    assert_eq!(me["display_name"], "dana");
+
+    let anonymous = rename(&Api::anon(&app), "dana").await;
+    anonymous.is(StatusCode::UNAUTHORIZED);
+}
+
+/// The rename handler maps a raced UNIQUE violation to 409 by matching
+/// `users.display_name` in the message; without it the race is a 500.
+#[tokio::test]
+async fn set_display_name_translates_unique_race_to_409() {
+    let pool = test_pool().await;
+    db::create_user(&pool, "alice").await.unwrap();
+    let bob = db::create_user(&pool, "bob").await.unwrap();
+    let err = db::set_user_display_name(&pool, &bob.id, "alice")
+        .await
+        .expect_err("must hit UNIQUE constraint");
+    let sqlx::Error::Database(db_err) = err else {
+        panic!("expected sqlx::Error::Database, got: {err:?}");
+    };
+    let message = db_err.message();
+    assert!(message.contains("users.display_name"), "{message}");
 }

@@ -128,8 +128,8 @@ fn App() -> Element {
     use_context_provider(|| Signal::new(PendingBuiltinKeysState::default()));
     let mut tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
     let mut models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
-    // Self-host Codex sign-in status, shared so `codex.auth_invalidated` can
-    // fail a mounted Settings closed. None until loaded / on hosted builds.
+    // Codex sign-in status, shared so `codex.auth_invalidated` can fail a
+    // mounted Settings closed. None until loaded / when not offered.
     use_context_provider(|| Signal::new(None::<models::CodexStatus>));
     use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
     let mut model_context = use_context_provider(|| Signal::new(ModelContextState::default()));

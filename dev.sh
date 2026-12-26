@@ -54,8 +54,8 @@ if [[ -z "$BUNDLE" ]]; then
     exit 1
   fi
   RT_TARGET="${CARGO_TARGET_DIR:-$ROOT/saturn/target}"
-  (cd "$ROOT/saturn" && cargo build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} --bin saturn --no-default-features)
-  (cd "$ROOT" && cargo build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} -p saturn-app-server --no-default-features)
+  (cd "$ROOT/saturn" && cargo build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} --bin saturn)
+  (cd "$ROOT" && cargo build ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"} -p saturn-app-server)
   rm -rf "$TARGET/dx/saturn-app-client/$PROFILE/web/public"
   (cd "$ROOT/crates/saturn-app-client"
     if [[ "$PROFILE" == debug ]]; then

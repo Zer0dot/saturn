@@ -64,7 +64,6 @@ async fn forged_prompt(pool: &SqlitePool, agent_id: &str, path: &str) -> String 
         .id
 }
 
-#[cfg(not(feature = "hosted"))]
 #[tokio::test]
 async fn only_the_users_approval_adds_an_unlisted_binary() {
     let Some((name, bin)) = system_bin() else {
@@ -117,7 +116,6 @@ async fn only_the_users_approval_adds_an_unlisted_binary() {
     assert_eq!(rows[0].config["resolved_command"], bin.to_str().unwrap());
 }
 
-#[cfg(not(feature = "hosted"))]
 #[tokio::test]
 async fn deny_adds_nothing() {
     let Some((name, _)) = system_bin() else {
@@ -155,24 +153,6 @@ async fn an_already_resolved_callback_grants_nothing() {
 
     assert!(!reply.status.is_success(), "{}", reply.status);
     assert!(approved(&pool).await.is_empty());
-}
-
-#[cfg(feature = "hosted")]
-#[tokio::test]
-async fn hosted_refuses_without_asking() {
-    let Some((name, _)) = system_bin() else {
-        return;
-    };
-    let pool = test_pool().await;
-    let agent = create_test_agent(&pool, "asker", None).await;
-    let args = json!({"name": "z", "command": name});
-
-    let error = exec_tool(&pool, &agent.id, "create_mcp_integration", args)
-        .await
-        .err();
-
-    assert!(error.contains("create_remote_mcp_integration"), "{error}");
-    assert_eq!(callbacks(&pool).await, 0);
 }
 
 #[tokio::test]

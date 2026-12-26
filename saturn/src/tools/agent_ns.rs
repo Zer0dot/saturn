@@ -28,9 +28,7 @@ pub fn is_native() -> bool {
 }
 
 pub async fn initialize_runtime(config: &crate::Config) -> Result<(), String> {
-    let hosted_vm =
-        std::env::var_os("FLY_MACHINE_ID").is_some() && std::env::var_os("FLY_APP_NAME").is_some();
-    let domain = resolve_exec_domain(config, hosted_vm).await?;
+    let domain = resolve_exec_domain(config).await?;
     EXEC_DOMAIN
         .set(domain)
         .map_err(|_| "isolation already initialized".to_string())
@@ -38,11 +36,8 @@ pub async fn initialize_runtime(config: &crate::Config) -> Result<(), String> {
 
 /// Startup guard: an explicit, valid domain or refusal. Managed never degrades
 /// to native; native needs an explicit opt-in and no isolation settings.
-pub async fn resolve_exec_domain(
-    config: &crate::Config,
-    hosted_vm: bool,
-) -> Result<ExecDomain, String> {
-    let managed = config.selfhost.managed_vm || hosted_vm;
+pub async fn resolve_exec_domain(config: &crate::Config) -> Result<ExecDomain, String> {
+    let managed = config.selfhost.managed_vm;
     if managed && config.selfhost.native {
         return Err("selfhost.native conflicts with the managed VM execution domain".into());
     }
@@ -51,17 +46,11 @@ pub async fn resolve_exec_domain(
             "run Saturn through saturn-selfhost, or set selfhost.native for host execution".into(),
         );
     }
-    #[cfg(feature = "hosted")]
-    let verified_human =
-        managed && config.tenant.owner.is_some() && config.tenant.edge_proof.is_some();
-    #[cfg(not(feature = "hosted"))]
-    let verified_human = false;
-    if !verified_human
-        && config
-            .selfhost
-            .operator_token
-            .as_ref()
-            .is_none_or(|token| token.len() < 32)
+    if config
+        .selfhost
+        .operator_token
+        .as_ref()
+        .is_none_or(|token| token.len() < 32)
     {
         return Err("startup requires a launcher-issued human operator capability".into());
     }
@@ -1082,12 +1071,17 @@ mod tests {
 
     #[tokio::test]
     async fn startup_guard_accepts_explicit_native_with_operator_capability() {
-        let domain = resolve_exec_domain(&startup(false, true), false).await;
+        let domain = resolve_exec_domain(&startup(false, true)).await;
         assert!(matches!(domain, Ok(ExecDomain::Native)), "{domain:?}");
 
-        let mut tokenless = startup(false, true);
-        tokenless.selfhost.operator_token = Some("short".into());
-        assert!(resolve_exec_domain(&tokenless, false).await.is_err());
+        for managed in [true, false] {
+            for token in [None, Some("short")] {
+                let mut config = startup(managed, !managed);
+                config.selfhost.operator_token = token.map(Into::into);
+                let error = resolve_exec_domain(&config).await.unwrap_err();
+                assert!(error.contains("operator capability"), "{error}");
+            }
+        }
     }
 
     async fn approval_pool(mode: Option<crate::approval::Mode>) -> sqlx::SqlitePool {
@@ -1141,7 +1135,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_guard_refuses_when_no_domain_is_chosen() {
-        let error = resolve_exec_domain(&startup(false, false), false)
+        let error = resolve_exec_domain(&startup(false, false))
             .await
             .unwrap_err();
         assert!(error.contains("selfhost.native"), "{error}");
@@ -1150,28 +1144,20 @@ mod tests {
     #[tokio::test]
     async fn invalid_managed_domain_fails_closed_instead_of_running_native() {
         let mut missing_paths = startup(true, false);
-        let error = resolve_exec_domain(&missing_paths, false)
-            .await
-            .unwrap_err();
+        let error = resolve_exec_domain(&missing_paths).await.unwrap_err();
         assert!(error.contains("managed VM"), "{error}");
-        assert!(resolve_exec_domain(&startup(false, false), true)
-            .await
-            .is_err());
 
         let dir = tempfile::tempdir().unwrap();
         missing_paths.tools.bash.namespace_pid_file =
             Some(dir.path().join("absent.pid").to_string_lossy().into_owned());
         missing_paths.tools.bash.namespace_root = Some("/data/agentroot/merged".into());
-        assert!(resolve_exec_domain(&missing_paths, false).await.is_err());
+        assert!(resolve_exec_domain(&missing_paths).await.is_err());
     }
 
     #[tokio::test]
     async fn native_refuses_managed_and_isolation_settings() {
-        for hosted_vm in [false, true] {
-            let config = startup(!hosted_vm, true);
-            let error = resolve_exec_domain(&config, hosted_vm).await.unwrap_err();
-            assert!(error.contains("conflicts with the managed VM"), "{error}");
-        }
+        let error = resolve_exec_domain(&startup(true, true)).await.unwrap_err();
+        assert!(error.contains("conflicts with the managed VM"), "{error}");
         type Set = fn(&mut crate::config::BashConfig);
         let isolation: [Set; 4] = [
             |bash| bash.user = Some("agent".into()),
@@ -1182,7 +1168,7 @@ mod tests {
         for set in isolation {
             let mut config = startup(false, true);
             set(&mut config.tools.bash);
-            let error = resolve_exec_domain(&config, false).await.unwrap_err();
+            let error = resolve_exec_domain(&config).await.unwrap_err();
             assert!(
                 error.contains("remove tools.bash isolation keys"),
                 "{error}"

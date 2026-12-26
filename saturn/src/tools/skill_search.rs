@@ -206,7 +206,7 @@ mod tests {
             "Independent PR review procedure.",
             Some("Reviewing a pull request."),
         ),
-        ("deploy-fly", "Deploy the tenant app to Fly.", None),
+        ("deploy-site", "Deploy the marketing site.", None),
         ("note-search", "Search notes and memory dumps.", None),
     ];
 
@@ -265,7 +265,7 @@ mod tests {
         ] {
             assert_eq!(names(q).first(), Some(&"search-memories"), "{q}");
         }
-        assert_eq!(names("deployment"), ["deploy-fly"]);
+        assert_eq!(names("deployment"), ["deploy-site"]);
         for (a, b) in [
             ("notes", "note"),
             ("rules", "rule"),

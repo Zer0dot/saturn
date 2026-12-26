@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
-#[cfg(not(feature = "hosted"))]
 #[path = "common/tailnet_ingress.rs"]
 mod tailnet_ingress;
 
@@ -41,7 +40,6 @@ async fn tool(
     execute_tool(&managed(&rig, agent_id), name, &args).await
 }
 
-#[cfg(not(feature = "hosted"))]
 fn value(result: ToolResult) -> Value {
     result.ok()
 }
@@ -420,7 +418,6 @@ PY"#
     let args = json!({"command":command,"bypass_rtk":true});
     let denied = run("bash", args).await.ok();
     serving.abort();
-    #[cfg(not(feature = "hosted"))]
     tailnet_ingress::assert_worker_cannot_use_ingress(&config, &pool, &agent.id, core).await;
     assert_eq!(denied["exit_code"], 0, "{denied}");
     assert!(denied["stdout"]

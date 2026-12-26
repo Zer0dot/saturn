@@ -1,8 +1,8 @@
 //! Which binaries an agent may register as a stdio MCP server: the operator's
-//! `[mcp] command_allowlist`, plus absolute paths the user approved in chat
-//! (selfhost only). Checked at create and again before every spawn. Shells,
-//! interpreters and launchers are never allowed via approval, and a binary
-//! must live where agents cannot write.
+//! `[mcp] command_allowlist`, plus absolute paths the user approved in chat.
+//! Checked at create and again before every spawn. Shells, interpreters and
+//! launchers are never allowed via approval, and a binary must live where
+//! agents cannot write.
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -23,12 +23,6 @@ pub const REFUSED_MARKER: &str = "[mcp-command-refused]";
 pub struct ApprovedCommand {
     pub path: String,
     pub added_at: i64,
-}
-
-/// Whether a refused binary may be offered to the user for approval. Hosted
-/// tenants keep the operator list only.
-pub fn user_approval_enabled() -> bool {
-    !cfg!(feature = "hosted")
 }
 
 /// Shells, interpreters and launchers: each runs whatever it is handed, so
@@ -343,21 +337,13 @@ pub fn check(
     if approved.iter().any(|a| Path::new(&a.path) == candidate) {
         return Verdict::Allowed(candidate);
     }
-    if user_approval_enabled() && candidate.starts_with("/nix/store") {
+    if candidate.starts_with("/nix/store") {
         return Verdict::Refused(format!(
             "MCP command '{command}' is a direct Nix store path, which anyone can add, so it \
              cannot be offered for approval. {INSTALL_HINT}"
         ));
     }
-    if user_approval_enabled() {
-        return Verdict::NeedsApproval(candidate);
-    }
-    Verdict::Refused(format!(
-        "MCP command '{command}' (resolved to {candidate:?}) is not in the configured \
-         allowlist {allowlist:?}. Use `install_common_integration` for catalog entries, \
-         or create_remote_mcp_integration for a server reachable by URL; the operator \
-         can add binaries to `[mcp] command_allowlist`."
-    ))
+    Verdict::NeedsApproval(candidate)
 }
 
 /// Directories agents can write outside their own workspace: uploads, the
@@ -572,12 +558,10 @@ mod tests {
             format!("/nix/var/../store/{rel}"),
         ] {
             let verdict = check(&spelled, &[], &config(&[], false), &[], &resolver);
-            if user_approval_enabled() {
-                assert!(
-                    matches!(&verdict, Verdict::Refused(m) if m.contains("Nix store")),
-                    "{spelled}: {verdict:?}"
-                );
-            }
+            assert!(
+                matches!(&verdict, Verdict::Refused(m) if m.contains("Nix store")),
+                "{spelled}: {verdict:?}"
+            );
         }
     }
 
@@ -656,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_binary_needs_approval_only_without_hosted() {
+    fn unlisted_binary_needs_approval() {
         let dir = tempfile::tempdir().unwrap();
         let tool = fake_bin(dir.path(), "mcp-server");
         let verdict = check(
@@ -666,13 +650,7 @@ mod tests {
             &[],
             &sys(&[]),
         );
-        if user_approval_enabled() {
-            assert_eq!(verdict, Verdict::NeedsApproval(tool));
-        } else {
-            assert!(
-                matches!(verdict, Verdict::Refused(m) if m.contains("create_remote_mcp_integration"))
-            );
-        }
+        assert_eq!(verdict, Verdict::NeedsApproval(tool));
     }
 
     #[tokio::test]

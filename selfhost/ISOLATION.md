@@ -1,6 +1,6 @@
 # Trusted core and agent execution
 
-The runtime runs in one execution domain chosen at startup: the managed Linux guest (selfhost/development), the hosted tenant environment, or explicit opt-in native mode. A managed domain has no native/same-UID fallback: an absent, stale, invalid or unjoinable domain prevents startup, and an executor error never silently substitutes a host shell or host file operation.
+The runtime runs in one execution domain chosen at startup: the managed Linux guest, or explicit opt-in native mode. A managed domain has no native/same-UID fallback: an absent, stale, invalid or unjoinable domain prevents startup, and an executor error never silently substitutes a host shell or host file operation.
 
 ## Boundary
 
@@ -11,7 +11,7 @@ Caddy, the runtime, the visualizer and privileged launch helpers are trusted. Ag
 - File tools and prompt/skill includes resolve paths inside the pinned worker view, as the agent filesystem identity with no effective capabilities or supplementary groups. Queued attachments are consumed in that domain at delivery, not reopened as core after an earlier pathname check; upload opens pin regular inodes and use kernel-enforced directory containment.
 - The guest source root is backend read-only, including on macOS simplified virtiofs. Trusted writable `/run`, `/tmp`, `/etc` and core state are separate. `saturn up` replaces unverifiable rootfs caches with a fresh verified pull; a failed refresh prevents boot. Valid sealed caches need no network.
 - Caddy's admin API is disabled. Runtime import restarts only Saturn; worker failure and import do not stop the proxy or visualizer. Worker listeners cannot claim the core network's reserved ports.
-- Open name login is only an identity tag. Management also needs the protected host tailnet ingress or a launcher-issued browser capability. Hosted signed-session/edge-proof authentication is unchanged. Sensitive APIs reject opaque and foreign browser origins independently.
+- Name login is only an identity tag. Management also needs the protected host tailnet ingress or a launcher-issued browser capability. Sensitive APIs reject opaque and foreign browser origins independently.
 
 **Not promised:** availability under CPU/memory/PID/storage exhaustion; protection from malicious kernels/hypervisors, compromised trusted code, or an operator deliberately sharing trusted files/secrets with agents.
 
@@ -31,7 +31,7 @@ Caddy, the runtime, the visualizer and privileged launch helpers are trusted. Ag
 
 ## Native mode
 
-`selfhost.native = true` (with a launcher-issued operator token and no `tools.bash` namespace, user or home keys) runs agents as the host user, the way Claude Code does. It conflicts with `selfhost.managed_vm` and hosted tenants, which stay managed. **Native mode is not a sandbox.**
+`selfhost.native = true` (with a launcher-issued operator token and no `tools.bash` namespace, user or home keys) runs agents as the host user, the way Claude Code does. It conflicts with `selfhost.managed_vm`. **Native mode is not a sandbox.**
 
 On Linux a launch check independent of Auto Mode rejects recognized unsafe `Xvfb` and `xvfb-run` commands. Prefer true headless; if necessary use a known `xvfb-run -a` wrapper (default 99, or `-n HIGH -a` for a higher canvas base) with `AUTO_DISPLAY` unset. Require a private, preseeded `-auth` file, TCP off and verified server readiness before running clients; abort if the child exits. Not all wrappers do this: avoid the Nixpkgs `1+g87f6705` wrapper. This is an accident guard, not shell enforcement: scripts, indirect execution and descendants can still affect the desktop. A high display number does not guarantee vacancy.
 
@@ -64,7 +64,7 @@ Use the VM for real isolation from the host.
 
 ## Constrained app previews
 
-- An agent may publish a **new supervised command**, not an arbitrary address, existing listener, core port or proxy configuration. The broker assigns a worker port and tracks the child and worker generation. The Open demo viewer runs at the existing reachable Saturn address, including hosted tenants.
+- An agent may publish a **new supervised command**, not an arbitrary address, existing listener, core port or proxy configuration. The broker assigns a worker port and tracks the child and worker generation. The Open demo viewer runs at the existing reachable Saturn address.
 - Agent HTML runs in a sandboxed opaque-origin frame. A fixed trusted viewer mediates app-scoped HTTP, SSE and WebSocket traffic; the frame gets neither management cookies nor an authorization bearer token. Normal cookies/storage, service workers and ordinary same-origin behavior are unavailable; apps may need a base-path setting. It is not a transparent arbitrary web host.
 - Previews require authenticated human access. There is no public-sharing route or toggle; any public exposure must remain a separate human-only decision.
 - A shared worker does not isolate demos from other agents in that worker.
@@ -75,18 +75,13 @@ On a loopback browser, self-host previews of the default canvas open on their ow
 
 - **Capability.** Only the authenticated, same-origin `/demos/<id>/view` route mints a ticket. The app host trades it for a cookie that admits only that app, signed with a key derived only for grants and stripped before proxying, so the app never sees it.
 - **Saturn credentials stay home.** Saturn cookies carry no `Domain`, so browsers never send them to an app host. App hosts and `localhost` are different sites, and API origin checks reject app-origin requests.
-- **Cookie planting.** App `Set-Cookie` headers with a `Domain` are dropped. Chromium was verified to refuse `Domain=localhost` cookies set from app script; other browsers should by public-suffix handling but are untested. In open auth, a request carrying two `saturn_user` cookies is unauthenticated.
+- **Cookie planting.** App `Set-Cookie` headers with a `Domain` are dropped. Chromium was verified to refuse `Domain=localhost` cookies set from app script; other browsers should by public-suffix handling but are untested. A request carrying two `saturn_user` cookies is unauthenticated.
 - **Containment.** Saturn replaces the app's CSP and refuses service-worker scripts, so no worker can serve pages without Saturn's headers. Each app's cookies stay on its own host, so one app cannot act on another with credentials.
 - **Not an exfiltration boundary.** Images may load from any HTTPS host, so an app can send data out in an image URL.
 - **Exact values** (ticket, cookie, CSP): [app previews](../saturn/docs/api/http.md#app-previews).
-- **Limits.** The tab is top-level: a `SameSite=Strict` cookie is not sent inside a cross-site frame. Remote browsers, non-default canvases and hosted tenants keep the opaque viewer, where modules, cookies and storage do not work.
+- **Limits.** The tab is top-level: a `SameSite=Strict` cookie is not sent inside a cross-site frame. Remote browsers and non-default canvases keep the opaque viewer, where modules, cookies and storage do not work.
 
 ## Required verification
 
 - `docker/tests/packaging-smoke.py` must run on a disposable namespace-capable Docker runner; it does not substitute for a real libkrun boot.
 - `selfhost/package/verify-isolation.sh` boots a packaged launcher and an immutable candidate image on real Linux KVM or Apple Silicon HVF with isolated temporary state; missing support fails instead of skipping.
-
-## External browser origin through the trusted proxy
-
-- Caddy overwrites `X-Saturn-External-Proto` from server-controlled `SATURN_EXTERNAL_PROTO` (default `http`). `https` is only for a trusted TLS-terminating proxy that supplies the edge proof.
-- The API uses that value only after validating the configured edge proof, never a client `Forwarded` or `X-Forwarded-Proto`. This keeps same-origin mutation checks working across the TLS-to-HTTP internal hop; opaque and foreign origins still fail, and client headers cannot select a different scheme.

@@ -3,8 +3,8 @@
 //! `GET /canvas/export` streams a `.tar.gz` (scrubbed runtime DB + opaque
 //! positions DB). `POST /canvas/import` validates and stages such an archive,
 //! then exits the process so the next boot loads it cleanly (no live pool
-//! hot-swap) — a Fly machine restart, or locally restarting both the runtime
-//! and the visualizer server (staged positions live in its separate DB).
+//! hot-swap). Restart the visualizer server too: staged positions live in its
+//! separate DB.
 
 use super::{ApiError, AppState};
 use crate::backup::{self, BackupError};

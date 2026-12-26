@@ -10,8 +10,8 @@ pub type Db = Arc<Mutex<rusqlite::Connection>>;
 /// Default SQLite path (cwd-relative) when `VIZ_DB_PATH` is not set.
 const DEFAULT_DB_PATH: &str = "viz-server.db";
 
-/// Opens/creates the SQLite DB + runs migrations. Path from `VIZ_DB_PATH`
-/// (Fly tenants: root-only volume, container layer wiped on redeploy), else cwd.
+/// Opens/creates the SQLite DB + runs migrations. Path from `VIZ_DB_PATH`,
+/// else cwd.
 pub fn init_db() -> Db {
     let db_path = std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
 

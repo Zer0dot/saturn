@@ -45,8 +45,8 @@ fn api() -> Router {
             "/c/one/api/v1/canvas/access",
             get(|headers: HeaderMap| async move {
                 let cookie = headers.get("cookie").and_then(|c| c.to_str().ok());
-                let seen =
-                    headers.get("origin").is_some() && headers.get("x-saturn-edge-proof").is_some();
+                let seen = headers.get("origin").is_some()
+                    && headers.get("x-saturn-tailnet-proof").is_some();
                 match (cookie, seen) {
                     (Some("session=member"), true) => StatusCode::NO_CONTENT,
                     (Some("session=member"), false) => StatusCode::BAD_REQUEST,
@@ -277,7 +277,7 @@ async fn hop_headers_stop_and_forwarding_headers_pass_unchanged() {
             ("proxy-authorization", "Basic c2VjcmV0"),
             ("x-forwarded-for", "203.0.113.7"),
             ("x-forwarded-proto", "https"),
-            ("x-saturn-external-proto", "https"),
+            ("x-saturn-tailnet-proof", "proof"),
             ("cookie", "session=member"),
         ],
     )
@@ -290,7 +290,7 @@ async fn hop_headers_stop_and_forwarding_headers_pass_unchanged() {
          host=canvas.example:8443\n\
          x-forwarded-for=203.0.113.7\n\
          x-forwarded-proto=https\n\
-         x-saturn-external-proto=https"
+         x-saturn-tailnet-proof=proof"
     );
     assert_eq!(headers["x-reply-kept"], "1");
     for name in ["x-reply-hop", "keep-alive", "upgrade"] {
@@ -378,7 +378,7 @@ fn socket(
         headers.insert("cookie", cookie.parse().unwrap());
     }
     headers.insert("origin", "http://canvas.example".parse().unwrap());
-    headers.insert("x-saturn-edge-proof", "proof".parse().unwrap());
+    headers.insert("x-saturn-tailnet-proof", "proof".parse().unwrap());
     request
 }
 
@@ -410,7 +410,7 @@ async fn viz_socket_opens_only_for_a_caller_the_runtime_accepts() {
     }
     // The gate forwards the caller's own headers, nothing invented.
     let mut bare = socket(port, "one", "session=member");
-    bare.headers_mut().remove("x-saturn-edge-proof");
+    bare.headers_mut().remove("x-saturn-tailnet-proof");
     match tokio_tungstenite::connect_async(bare).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
             assert_eq!(response.status(), 400)

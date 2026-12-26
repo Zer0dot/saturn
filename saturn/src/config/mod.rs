@@ -37,10 +37,8 @@ pub(crate) use tiers::{closest_effort, openai_responses_efforts, uses_openai_res
 use serde::Deserialize;
 use std::collections::HashMap;
 
-/// Expand the session secret to the 64 bytes `cookie::Key::from` needs. Not a
-/// KDF (input is a high-entropy operator secret) — the SHA-512 length match is
-/// load-bearing: the edge derives the identical key, so both verify each
-/// other's cookies. Sole derivation site for the runtime.
+/// Expands the session secret to the 64 bytes `cookie::Key::from` needs. Not a
+/// KDF: the input is a high-entropy secret. Changing it drops issued cookies.
 pub fn derive_session_key(secret: &str) -> axum_extra::extract::cookie::Key {
     use sha2::{Digest, Sha512};
     axum_extra::extract::cookie::Key::from(&Sha512::digest(secret.as_bytes()))
@@ -56,8 +54,6 @@ pub struct Config {
     pub api: ApiConfig,
     pub uploads: UploadsConfig,
     pub session: SessionConfig,
-    #[cfg(feature = "hosted")]
-    pub tenant: TenantConfig,
     pub credentials: CredentialsConfig,
     /// Custom model providers, keyed by CLI/config alias (e.g. "my-kimi", "local").
     pub models: HashMap<String, ModelConfig>,
@@ -75,23 +71,15 @@ pub struct Config {
 
 impl Config {
     pub fn canvas_import_upload_limit(&self) -> usize {
-        self.database.import_max_bytes.unwrap_or(
-            if self.selfhost.native || self.selfhost.managed_vm {
-                2 * 1024 * 1024 * 1024
-            } else {
-                512 * 1024 * 1024
-            },
-        )
+        self.database
+            .import_max_bytes
+            .unwrap_or(2 * 1024 * 1024 * 1024)
     }
 
     pub(crate) fn canvas_import_expanded_limit(&self) -> u64 {
-        self.database.import_max_expanded_bytes.unwrap_or({
-            if self.selfhost.native || self.selfhost.managed_vm {
-                25 * 1024 * 1024 * 1024
-            } else {
-                self.canvas_import_upload_limit() as u64
-            }
-        })
+        self.database
+            .import_max_expanded_bytes
+            .unwrap_or(25 * 1024 * 1024 * 1024)
     }
 
     /// Operator `protected_paths` + the user store and DB with their sidecars
@@ -261,8 +249,8 @@ pub fn take_secrets_file(config: &mut Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Per-canvas path defaults under data root `root`; mirrors the hosted and
-/// self-host guest layout (`/data` reproduces it exactly).
+/// Per-canvas path defaults under data root `root`; `/data` reproduces the
+/// guest layout exactly.
 fn data_root_defaults(root: &str) -> Result<[(&'static str, String); 8], &'static str> {
     let root = root.trim_end_matches('/');
     if !root.starts_with('/')
@@ -294,6 +282,24 @@ mod tests {
         })
     }
 
+    /// Any other derivation rejects the signed cookies browsers already hold.
+    #[test]
+    fn session_key_mints_and_verifies_the_golden_cookie() {
+        use cookie::{Cookie, CookieJar};
+        const GOLDEN: &str = "kv3Ft4Y71K6hkwhjoZzEcxa0Hw/pj8hGWiAAVFiUx8M=golden-value";
+        let key = derive_session_key("golden-vector-secret-000000000000000");
+        let mut minted = CookieJar::new();
+        minted
+            .signed_mut(&key)
+            .add(Cookie::new("saturn_operator", "golden-value"));
+        assert_eq!(minted.get("saturn_operator").unwrap().value(), GOLDEN);
+
+        let mut received = CookieJar::new();
+        received.add(Cookie::new("saturn_operator", GOLDEN));
+        let verified = received.signed(&key).get("saturn_operator").unwrap();
+        assert_eq!(verified.value(), "golden-value");
+    }
+
     #[test]
     fn unset_data_root_keeps_every_path_default() {
         let config = load_toml("").unwrap();
@@ -316,39 +322,29 @@ mod tests {
 
     #[test]
     fn canvas_import_defaults_separate_selfhost_expansion_from_uploads() {
-        const MIB: u64 = 1024 * 1024;
-        for (toml, compressed_mib, expanded_mib) in [
-            ("", 512, 512),
-            ("[selfhost]\nmanaged_vm = true", 2048, 25 * 1024),
-            ("[selfhost]\nnative = true", 2048, 25 * 1024),
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for toml in [
+            "",
+            "[selfhost]\nmanaged_vm = true",
+            "[selfhost]\nnative = true",
         ] {
             let config = load_toml(toml).unwrap();
-            assert_eq!(
-                config.canvas_import_upload_limit() as u64,
-                compressed_mib * MIB
-            );
-            assert_eq!(config.canvas_import_expanded_limit(), expanded_mib * MIB);
+            assert_eq!(config.canvas_import_upload_limit() as u64, 2 * GIB);
+            assert_eq!(config.canvas_import_expanded_limit(), 25 * GIB);
         }
     }
 
     #[test]
     fn canvas_import_limits_can_be_set_independently() {
-        let toml = "[database]\nimport_max_bytes = 536870912\n";
-        let config = load_toml(toml).unwrap();
-        assert_eq!(config.canvas_import_upload_limit(), 512 * 1024 * 1024);
-        assert_eq!(config.canvas_import_expanded_limit(), 512 * 1024 * 1024);
-        let config =
-            load_toml("[database]\nimport_max_bytes = 536870912\n[selfhost]\nnative = true")
-                .unwrap();
+        let config = load_toml("[database]\nimport_max_bytes = 536870912").unwrap();
         assert_eq!(config.canvas_import_upload_limit(), 512 * 1024 * 1024);
         assert_eq!(
             config.canvas_import_expanded_limit(),
             25 * 1024 * 1024 * 1024
         );
-        let config = load_toml(
-            "[database]\nimport_max_bytes = 2048\nimport_max_expanded_bytes = 4096\n[selfhost]\nnative = true",
-        )
-        .unwrap();
+        let config =
+            load_toml("[database]\nimport_max_bytes = 2048\nimport_max_expanded_bytes = 4096")
+                .unwrap();
         assert_eq!(config.canvas_import_upload_limit(), 2048);
         assert_eq!(config.canvas_import_expanded_limit(), 4096);
     }
@@ -584,7 +580,7 @@ mod tests {
         assert_eq!(config.api.host, "127.0.0.1");
         assert!(config.workspace.enabled);
         assert!(config.tools.bash.user.is_none() && config.tools.bash.home.is_none());
-        let domain = crate::tools::agent_ns::resolve_exec_domain(&config, false).await;
+        let domain = crate::tools::agent_ns::resolve_exec_domain(&config).await;
         assert!(
             matches!(domain, Ok(crate::tools::agent_ns::ExecDomain::Native)),
             "{domain:?}"
