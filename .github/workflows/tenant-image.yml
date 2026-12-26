@@ -2,9 +2,7 @@
 #
 # This is the self-host supply line: the self-host tooling pulls
 # ghcr.io/zer0dot/saturn-tenant:<tag> instead of requiring a local Docker
-# build from source. The Fly deploy path (fly-deploy.yml → registry.fly.io)
-# is unchanged and unaffected — both invoke the same Dockerfile, only the
-# destination registry + tags differ.
+# build from source.
 #
 # The ghcr image is built open-auth (--no-default-features): no Google
 # login, no signed session cookie — see the Dockerfile build-args below.
@@ -92,8 +90,6 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          # Public image = the edge-free stage; edge ships only via the Fly
-          # registry path (fly-deploy.yml, no --target → full image).
           target: tenant
           platforms: linux/${{ matrix.arch }}
           # Open auth (selfhost): no Google, no signed session cookie.

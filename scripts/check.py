@@ -89,16 +89,11 @@ CONSUMERS = (
     ('selfhost/*', SELFHOST),
     ('dev.sh', SELFHOST),
     ('run.sh', SELFHOST),
-    ('scripts/lib/*', SELFHOST),
-    ('scripts/fly/*', SELFHOST),
-    ('scripts/test_update_machines.py', SELFHOST),
     # Read only by the plan job's own tests or by dispatch/scheduled/self-gated
     # workflows: never by a native job.
     ('LICENSE', PLAN_ONLY),
     ('.gitignore', PLAN_ONLY),
     ('Dockerfile', PLAN_ONLY),
-    ('fly.edge.toml', PLAN_ONLY),
-    ('fly.tenant.toml', PLAN_ONLY),
     ('.github/workflows/*', PLAN_ONLY),
     ('.github/scripts/ci-image-contract.py', PLAN_ONLY),
     ('.github/scripts/ci-image-contract-test.py', PLAN_ONLY),
@@ -117,10 +112,6 @@ CONSUMERS = (
     ('scripts/export-ui-runtime-site.py', PLAN_ONLY),
     ('scripts/seed-ui-configuration-fixtures.py', PLAN_ONLY),
     ('scripts/fixtures/*', PLAN_ONLY),
-    # Fleet operations, run by hand or by fly-deploy.yml.
-    ('scripts/migrate.sh', PLAN_ONLY),
-    ('scripts/provision-tenant.sh', PLAN_ONLY),
-    ('scripts/sync-tenant-env.sh', PLAN_ONLY),
 )
 
 

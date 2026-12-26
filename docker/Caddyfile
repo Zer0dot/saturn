@@ -4,8 +4,7 @@
 
 # Tenant-container Caddyfile.
 #
-# Caddy listens on :8080 (Fly's exposed port for the tenant Machine) and
-# splits paths:
+# Caddy listens on :8080 (the container's exposed port) and splits paths:
 #   /health → Saturn runtime liveness (localhost:3000)
 #   /api/*  → Saturn runtime (localhost:3000)
 #   /ws     → saturn-app-server / viz-server (localhost:3100)
@@ -26,7 +25,7 @@ http://*.localhost:8080 {
 
 :8080 {
 	# Proxied, not self-answered: health must mean the runtime listens, else
-	# selfhost opens the browser (and Fly routes traffic) onto /api 502s.
+	# selfhost opens the browser onto /api 502s.
 	handle /health {
 		reverse_proxy localhost:3000
 	}

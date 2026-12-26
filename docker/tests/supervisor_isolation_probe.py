@@ -20,12 +20,12 @@ drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
             an explicit parent viz path; its sibling and Default stay live
   IMPORT    a valid child export becomes a fresh private canvas with inert
             history and separate positions; malformed inputs publish nothing
-  REPLAY    the hosted child socket asks its own runtime about Fly transit,
-            the signed session, membership and origin before upgrading
   KEYS      a runtime whose credentials key or session secret does not match
             the shared user store refuses to start and leaves the store alone
   RECOVERY  the keeper drains old runtime, viz, and detached sandbox processes
             before replacement restores the active route or quarantines a retired root
+  RESTART   a stopped stack booted again on the same volume restores each canvas's
+            positions and memberships, and a retired canvas stays gone
 """
 import base64
 import hashlib
@@ -197,19 +197,18 @@ class Stream:
         self.connection.close()
 
 
-def socket_request(port, path, key, cookie, replay=None, origin=None):
+def socket_request(port, path, key, cookie, origin=None):
     authority = f'127.0.0.1:{port}'
     return (f'GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\n'
             f'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n'
             f'Origin: {origin or f"http://{authority}"}\r\nSec-Fetch-Site: same-origin\r\n'
-            f'Sec-Fetch-Mode: websocket\r\n' + (f'Cookie: {cookie}\r\n' if cookie else '')
-            + (f'Fly-Replay-Src: {replay}\r\n' if replay else '') + '\r\n').encode()
+            f'Sec-Fetch-Mode: websocket\r\n' + (f'Cookie: {cookie}\r\n' if cookie else '') + '\r\n').encode()
 
 
-def socket_status(port, path, cookie, replay=None, origin=None):
+def socket_status(port, path, cookie, origin=None):
     key = base64.b64encode(os.urandom(16)).decode()
     with socket.create_connection(('127.0.0.1', port), timeout=10) as connection:
-        connection.sendall(socket_request(port, path, key, cookie, replay, origin))
+        connection.sendall(socket_request(port, path, key, cookie, origin))
         with connection.makefile('rb') as stream:
             return int(stream.readline().split()[1])
 
@@ -217,12 +216,12 @@ def socket_status(port, path, cookie, replay=None, origin=None):
 class Socket:
     """A graph socket, as the client holds one: the welcome snapshot, then live frames."""
 
-    def __init__(self, port, path, cookie, replay=None, origin=None):
+    def __init__(self, port, path, cookie):
         key = base64.b64encode(os.urandom(16)).decode()
         self.path, self.frames, self.lock = path, [], threading.Lock()
         self.ended = threading.Event()
         self.connection = socket.create_connection(('127.0.0.1', port), timeout=30)
-        self.connection.sendall(socket_request(port, path, key, cookie, replay, origin))
+        self.connection.sendall(socket_request(port, path, key, cookie))
         self.stream = self.connection.makefile('rb')
         status = int(self.stream.readline().split()[1])
         headers = {}
@@ -559,6 +558,7 @@ def client_at_edge(client, a, b, me):
         assert agent not in json.dumps(elsewhere.json('GET', '/agents')), f'{elsewhere.name} sees the edge agent'
     Socket(EDGE, f'/c/{a.name}/ws', client.session()).close()
     assert socket_status(EDGE, f'/c/{a.name}/ws', None) == 401
+    assert socket_status(EDGE, f'/c/{a.name}/ws', client.session(), 'https://foreign.example') == 403
     assert raw(EDGE, 'GET', '/health')[0].status == 200
 
     stranger = sup.Client()
@@ -1045,61 +1045,30 @@ def keys(a):
     print('SATURN_ISOLATION_KEYS=PASS', flush=True)
 
 
-def prepare_replay_member(a):
+def invite_member(a):
     member = sup.Client()
-    member_id = member.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': 'replay-member'})['id']
-    invited = Canvas(member, a.name)
+    member_id = member.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': 'restart-member'})['id']
     invite = a.json('POST', '/canvas/invites')
-    invited.json('POST', '/canvas/invites/accept', {'token': invite['token']})
+    Canvas(member, a.name).json('POST', '/canvas/invites/accept', {'token': invite['token']})
     return member.session(), member_id
 
 
-def fly_replay_sockets(client, env, owner, a, b, login, member_id):
-    """Real Caddy and child admission; only Fly's delivery of the header is simulated."""
-    proof = secrets.token_hex(32)
-    replay = f'instance=fixture;region=local;t=0;state={proof}'
-    wrong = f'instance=fixture;region=local;t=0;state={secrets.token_hex(32)}'
-    # Keep the fixture's managed sandbox mode; the hosted owner/proof supplies
-    # admission here, not a launcher token or operator cookie.
-    env = dict(env, SATURN_TENANT__OWNER=owner, SATURN_TENANT__EDGE_PROOF=proof,
-               SATURN_EXTERNAL_PROTO='https')
-    env.pop('SATURN_SELFHOST__OPERATOR_TOKEN', None)
-    public_origin = f'https://127.0.0.1:{EDGE}'
-    with running_stack(env, '/tmp/isolation-replay.log') as stack:
-        wait(lambda: stack.poll() is None and client.status(EDGE, '/health') == 200, 'hosted Caddy', 300)
+def restarted_stack(client, env, a, b, retired, login, member_id):
+    """Boot the stopped stack again: its canvases, positions and memberships are as they were."""
+    expected = positions_in_db(a.root / 'state/viz.db')
+    assert expected, 'no position to keep across the restart'
+    with running_stack(env, '/tmp/isolation-restart.log') as stack:
+        wait(lambda: stack.poll() is None and client.status(EDGE, '/health') == 200, 'restarted Caddy', 300)
         wait(lambda: all(sup.status_of(client).get(c.name, {}).get('state') == 'ready' for c in (a, b)),
-             'both hosted children ready', 120)
-        path = f'/c/{a.name}'
-        sibling = f'/c/{b.name}'
-
-        def access(prefix, cookie=None, supplied=None, origin=None):
-            headers = {'Origin': origin or public_origin, 'Sec-Fetch-Site': 'same-origin'}
-            if cookie:
-                headers['Cookie'] = cookie
-            if supplied:
-                headers['Fly-Replay-Src'] = supplied
-            response, body = raw(EDGE, 'GET', f'{prefix}/api/v1/canvas/access', headers=headers)
-            return response.status, body
-
-        for prefix, cookie, supplied, origin, status, code in (
-            (path, login, None, None, 403, b'edge_proof_required'),
-            (path, login, wrong, None, 403, b'edge_proof_required'),
-            (path, None, replay, None, 401, b'unauthorized'),
-            (sibling, login, replay, None, 403, b'not_canvas_member'),
-            (path, login, replay, 'https://foreign.example', 403, b'management_origin_required'),
-        ):
-            observed, body = access(prefix, cookie, supplied, origin)
-            assert observed == status and code in body, (prefix, observed, code, body[:180])
-            assert socket_status(EDGE, f'{prefix}/ws', cookie, supplied, origin or public_origin) == status, \
-                (prefix, code)
-        assert access(path, login, replay)[0] == 204
-        live = Socket(EDGE, f'{path}/ws', login, replay, public_origin)
+             'both canvases ready after the restart', 120)
+        live = Socket(EDGE, f'{a.prefix}/ws', login)
         try:
-            expected = positions_in_db(a.root / 'state/viz.db')
-            assert live.welcome['user_id'] == member_id and expected and live.placed() == expected
+            assert live.welcome['user_id'] == member_id and live.placed() == expected
         finally:
             live.close()
-    print('SATURN_ISOLATION_FLY_REPLAY_WS=PASS', flush=True)
+        assert socket_status(EDGE, f'{b.prefix}/ws', login) == 403
+        assert client.status(EDGE, f'{retired.prefix}/health') == 410
+    print('SATURN_ISOLATION_RESTART=PASS', flush=True)
 
 
 @contextmanager
@@ -1170,16 +1139,12 @@ def main():
             client_at_edge(client, a, b, me)
             positions(client, default, a, b, me)
             keys(a)
-            hosted = '__Host-saturn_session' in client.cookies
-            assert hosted or 'saturn_user' in client.cookies, 'unexpected fixture auth mode'
             retiring = Canvas(client, create_canvas(client, 'retirement-probe'))
             (retiring.root / 'workspace/shared/marker').write_text(retiring.secret)
             retirement(client, retiring, b, me)
             recover_supervisor(client, a, me, stack)
-            if hosted:
-                replay_member = prepare_replay_member(a)
-        if hosted:
-            fly_replay_sockets(client, env, me, a, b, *replay_member)
+            member = invite_member(a)
+        restarted_stack(client, env, a, b, retiring, *member)
     finally:
         upstream.shutdown()
 

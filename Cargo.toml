@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/saturn-app-auth",
     "crates/saturn-app-client",
-    "crates/saturn-app-edge",
     "crates/saturn-app-server",
     "crates/saturn-selfhost",
     "crates/saturn-supervisor",

@@ -10,28 +10,26 @@ spec.loader.exec_module(image)
 
 
 class ImageContract(unittest.TestCase):
-    def test_actual_docker_stage_graph_keeps_tenant_independent_and_edge_complete(self):
+    def test_actual_docker_stage_graph_ships_the_built_binaries_by_default(self):
         image.check_stage_graph((Path(__file__).resolve().parents[2] / 'Dockerfile').read_text())
 
-    def test_reintroduced_shared_build_or_cross_stage_dependency_is_rejected(self):
+    def test_extra_stage_tenant_build_or_lost_binary_is_rejected(self):
         dockerfile = (Path(__file__).resolve().parents[2] / 'Dockerfile').read_text()
-        mutations = [
-            dockerfile.replace('FROM builder AS edge-builder',
-                               'RUN cargo build --release -p saturn-app-edge\nFROM builder AS edge-builder'),
-            dockerfile.replace('COPY --from=builder /app/static', 'COPY --from=edge-builder /app/static'),
-            dockerfile.replace('FROM ubuntu:24.04 AS tenant', 'FROM edge-builder AS tenant'),
-            dockerfile.replace('COPY --from=edge-builder /usr/local/bin/provision',
-                               'COPY --from=builder /usr/local/bin/provision'),
-        ]
-        for changed in mutations:
-            with self.subTest(change=mutations.index(changed)), self.assertRaises(AssertionError):
+        mutations = {
+            'extra default stage': dockerfile + '\nFROM tenant AS extra\n',
+            'tenant independent of the builder': dockerfile.replace('COPY --from=builder', 'COPY'),
+            'tenant built on the toolchain image': dockerfile.replace('FROM ubuntu:24.04 AS tenant',
+                                                                      'FROM builder AS tenant'),
+            'tenant compiling its own binary': dockerfile + '\nRUN cargo build --release\n',
+            'tenant copying from another image': dockerfile + '\nCOPY --from=alpine /etc /etc\n',
+            'lost supervisor': dockerfile.replace('COPY --from=builder /usr/local/bin/saturn-supervisor',
+                                                  'COPY --from=builder /usr/local/bin/other'),
+            'lost web client': dockerfile.replace('COPY --from=builder /app/static /app/static\n', ''),
+        }
+        for name, changed in mutations.items():
+            self.assertNotEqual(changed, dockerfile)
+            with self.subTest(change=name), self.assertRaises(AssertionError):
                 image.check_stage_graph(changed)
-
-    def test_tenant_rejects_edge_dependency_even_when_cached(self):
-        for log in ['#5 [edge-builder 1/1] RUN --mount=type=cache ...\n#5 CACHED',
-                    '#6 RUN cargo build --release -p saturn-app-edge']:
-            self.assertTrue(image.tenant_has_edge_build(log))
-        self.assertFalse(image.tenant_has_edge_build('#4 [builder 8/8] RUN dx build --release\n#4 DONE 10s'))
 
     def test_missing_native_library_is_rejected_even_when_ldd_succeeds(self):
         image.check_native_links('libssl.so.3 => /lib/libssl.so.3 (0x1234)')

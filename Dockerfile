@@ -1,25 +1,13 @@
 # syntax=docker/dockerfile:1.7
 #
-# Saturn-tenant image, two shippable stages:
-#   tenant (default for ghcr) — runtime + visualizer, NO edge binaries. This
-#     is the public image selfhosters pull; edge stays out of the OSS surface.
-#   edge (final stage, default build) — tenant + saturn-app-edge + provision.
-#     Fly-only: one image for both Fly apps (edge-app + tenant Machines).
+# Saturn-tenant image: runtime + visualizer behind Caddy. The final `tenant`
+# stage is the public image selfhosters pull; tenant-image.yml publishes it to
+# ghcr. docker/entrypoint.sh picks the processes to start from $ROLE.
 #
-# Role-dispatch happens at runtime via docker/entrypoint.sh on $ROLE; the
-# tenant stage cannot serve ROLE=edge (binary absent by design).
-#
-# Built by fly-deploy.yml (Fly, full) or tenant-image.yml (ghcr,
-# --target tenant). Manual:
-#   docker buildx build \
-#     --tag registry.example.com/app:<sha> \
-#     --platform linux/amd64 \
-#     --push .
-#
-# ghcr/selfhost builds pass SATURN_CARGO_FLAGS=--no-default-features and
+# Published builds pass SATURN_CARGO_FLAGS=--no-default-features and
 # DX_FLAGS="--no-default-features --features web,ui-production" (open auth,
-# both UIs with legacy default); Fly builds
-# pass neither (hosted auth).
+# both UIs with legacy default). Without them a build gets the `hosted` cargo
+# feature.
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust + dx WASM builder.
@@ -27,8 +15,6 @@
 #   /usr/local/bin/saturn               (from saturn/ in this repo)
 #   /usr/local/bin/saturn-app-server    (this workspace)
 #   /usr/local/bin/saturn-supervisor    (this workspace)
-#   /usr/local/bin/saturn-app-edge      (this workspace; edge stage only)
-#   /usr/local/bin/provision            (edge crate bin; edge stage only)
 #   /app/static/web/public/             (dx WASM bundle for the client)
 #
 # Cache mounts on /usr/local/cargo/registry and per-workspace target dirs
@@ -52,7 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN rustup target add wasm32-unknown-unknown
 
 # Pin dx CLI version — keep in sync with the local dev install so builds are
-# reproducible across `dx serve` (local) and this Dockerfile (CI/Fly).
+# reproducible across `dx serve` (local) and this Dockerfile.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     cargo install --locked --version 0.7.9 dioxus-cli
@@ -93,17 +79,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
 
-FROM builder AS edge-builder
-
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
-    --mount=type=cache,target=/build/visualizer/target,id=viz-target \
-    cargo build --release -p saturn-app-edge \
-    && cp target/release/saturn-app-edge /usr/local/bin/saturn-app-edge \
-    && cp target/release/provision       /usr/local/bin/provision
-
 # -----------------------------------------------------------------------------
-# Stage 2: tenant — Ubuntu 24.04 runtime, edge-free (the public ghcr image).
+# Stage 2: tenant — Ubuntu 24.04 runtime (the public ghcr image).
 # Isolated agent package root, gh + node + python toolchains, plus Caddy
 # for the tenant-role reverse proxy + static serving.
 # -----------------------------------------------------------------------------
@@ -149,10 +126,10 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Caddy — used only in tenant role for /api → Saturn, /ws → viz-server,
-# /* → static WASM. Pinned to 2.8.4 (Aug 2024 release, stable). Saturn-edge
-# role doesn't use it. Arch comes from `dpkg --print-architecture` (amd64|arm64,
-# matching Caddy's release asset naming) rather than the buildx TARGETARCH arg,
-# so the download is arch-correct under both buildx and a plain `docker build`.
+# /* → static WASM. Pinned to 2.8.4 (Aug 2024 release, stable). Arch comes from
+# `dpkg --print-architecture` (amd64|arm64, matching Caddy's release asset
+# naming) rather than the buildx TARGETARCH arg, so the download is
+# arch-correct under both buildx and a plain `docker build`.
 RUN ARCH="$(dpkg --print-architecture)" \
     && curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_${ARCH}.tar.gz" \
       -o /tmp/caddy.tgz \
@@ -162,7 +139,7 @@ RUN ARCH="$(dpkg --print-architecture)" \
 
 WORKDIR /app
 
-# Binaries from the builder stage — edge binaries live in the edge stage only.
+# Binaries from the builder stage.
 COPY --from=builder /usr/local/bin/saturn            /usr/local/bin/saturn
 COPY --from=builder /usr/local/bin/saturn-app-server /usr/local/bin/saturn-app-server
 COPY --from=builder /usr/local/bin/saturn-supervisor /usr/local/bin/saturn-supervisor
@@ -170,9 +147,7 @@ COPY --from=builder /usr/local/bin/saturn-supervisor /usr/local/bin/saturn-super
 # Static WASM bundle (served by Caddy in tenant role).
 COPY --from=builder /app/static /app/static
 
-# Saturn baseline config from the runtime repo's extra-context. Fly-specific
-# overrides (paths, GitHub callback URL, etc.) come from env vars in
-# scripts/lib/tenant-env.sh — see SATURN_DATABASE__PATH etc. there.
+# Saturn baseline config; docker/entrypoint.sh exports the /data path overrides.
 COPY saturn/saturn.docker.toml /app/saturn.toml
 
 # Caddyfile + entrypoint.
@@ -202,8 +177,8 @@ RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 # agent user's $HOME is /data/workspace on the volume, not at build time.
 # entrypoint.sh seeds /data/workspace/.gitconfig on first boot, idempotently.
 
-# `/data` is the single Fly Machine volume mount. Layout, populated by
-# entrypoint.sh on first boot:
+# `/data` is the single volume mount. Layout, populated by entrypoint.sh on
+# first boot:
 #   /data/state/          root:root 0700  (private state dir — agent-unreadable)
 #   /data/state/saturn.db root:root 0644  (Saturn sqlite — sensitive)
 #   /data/state/viz.db    root:root 0644  (viz-server sqlite — positions table)
@@ -215,23 +190,11 @@ RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 #
 # The DBs are protected from agent reads by the 0700 /data/state directory: the
 # unprivileged `agent` user the bash tool drops to cannot traverse it, so the
-# 0644 DB files inside are unreachable. SATURN_DATABASE__PATH / VIZ_DB_PATH
-# point into /data/state (see scripts/lib/tenant-env.sh); uploads +
-# workspace leaves and shared scratch stay agent-owned. One volume per Fly Machine.
+# 0644 DB files inside are unreachable. docker/entrypoint.sh points
+# SATURN_DATABASE__PATH / VIZ_DB_PATH into /data/state; uploads + workspace
+# leaves and shared scratch stay agent-owned.
 VOLUME ["/data"]
 
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-
-# -----------------------------------------------------------------------------
-# Stage 3: edge — tenant + the Fly-only binaries. Last stage, so a bare build
-# (fly-deploy.yml) ships it; ghcr builds pass --target tenant instead.
-# `provision` is the tenant-row INSERT tool; baked in so provision-tenant.sh
-# can `fly ssh console -C` it (the only place with both Fly-network
-# reachability to MPG and the DATABASE_URL secret in its env).
-# -----------------------------------------------------------------------------
-FROM tenant AS edge
-
-COPY --from=edge-builder /usr/local/bin/saturn-app-edge /usr/local/bin/saturn-app-edge
-COPY --from=edge-builder /usr/local/bin/provision       /usr/local/bin/provision

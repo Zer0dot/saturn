@@ -3,7 +3,6 @@ set -euo pipefail
 ROLE="${ROLE:-tenant}"
 IMPORT_RESTART_CODE=75
 case "$ROLE" in
-  edge) exec /usr/local/bin/saturn-app-edge ;;
   tenant|runtime) ;;
   *) echo "unknown ROLE=$ROLE" >&2; exit 2 ;;
 esac
@@ -63,7 +62,7 @@ chmod 0755 "$R/uploads" "$R/workspace/shared" "$R/workspace/agents"
 # before the runtime would have made it.
 mkdir -p "$SKILLS_DIR"
 
-# /data is a Fly volume, empty until boot — can't seed at build time.
+# /data is a volume, empty until first boot — can't seed at build time.
 # The agent's HOME is this root's workspace, whatever its passwd entry says.
 agent_git() { runuser -u agent -- env HOME="$R/workspace" git config --global "$@"; }
 if [ -L "$R/workspace/.gitconfig" ] && [ ! -f "$R/workspace/.gitconfig" ]; then

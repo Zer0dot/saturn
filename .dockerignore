@@ -48,10 +48,7 @@ TODO.md
 DIOXUS.md
 README.md
 
-# Other Fly tomls — only the Dockerfile is needed in the build context.
-# (Caddyfile.prod is the local-run variant; docker/Caddyfile is what we copy.)
-fly.edge.toml
-fly.tenant.toml
+# Local-run configs and launchers; docker/Caddyfile is what the image copies.
 Caddyfile
 Caddyfile.prod
 dev.sh

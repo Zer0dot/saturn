@@ -57,7 +57,7 @@ class Selection(unittest.TestCase):
 
     def test_auth_reaches_actual_transitive_dependents(self):
         plan = checks.affected(['crates/saturn-app-auth/src/lib.rs'])
-        self.assertEqual(set(plan['packages']), {'saturn-app-auth', 'saturn-app-server', 'saturn-app-edge'})
+        self.assertEqual(set(plan['packages']), {'saturn-app-auth', 'saturn-app-server'})
         self.assertEqual(plan['configs'], ['default', 'open'])
 
     def test_spliced_tailnet_source_reaches_native_security_consumers(self):
@@ -101,12 +101,12 @@ class Selection(unittest.TestCase):
                       ['scripts/new-tool.py'], ['.github/scripts/new-step.sh'], ['docs/diagram.svg']):
             with self.subTest(paths=paths):
                 plan = checks.affected(paths)
-                self.assertEqual(len(plan['packages']), 6)
+                self.assertEqual(len(plan['packages']), len(ALL))
                 self.assertTrue(all(plan[key] for key in ('runtime', 'macos', 'isolation', 'harness')))
 
     def test_cargo_lock_changes_reach_the_entire_containing_workspace(self):
         plan = checks.affected(['Cargo.lock'])
-        self.assertEqual(len(plan['packages']), 6)
+        self.assertEqual(len(plan['packages']), len(ALL))
         # The runtime boundary builds the supervisor and app server against it.
         self.assertTrue(plan['runtime'])
         self.assertFalse(plan['harness'])
@@ -208,8 +208,7 @@ class MacosSelection(unittest.TestCase):
                 self.assertTrue(any(checks.fnmatchcase(source, pattern) for pattern in checks.MACOS_INPUTS))
 
 
-ALL = ['saturn-app-auth', 'saturn-app-client', 'saturn-app-edge', 'saturn-app-server',
-       'saturn-selfhost', 'saturn-supervisor']
+ALL = ['saturn-app-auth', 'saturn-app-client', 'saturn-app-server', 'saturn-selfhost', 'saturn-supervisor']
 EVERY = (ALL, True, True, True, True)
 PLAN_ONLY = ([], False, False, False, False)
 SELFHOST = (['saturn-selfhost'], False, False, False, False)
@@ -236,14 +235,9 @@ PATH_MAP = {
     'selfhost/package/homebrew/Formula/saturn.rb': SELFHOST,
     'dev.sh': SELFHOST,
     'run.sh': SELFHOST,
-    'scripts/lib/tenant-env.sh': SELFHOST,
-    'scripts/fly/update-machines.sh': SELFHOST,
-    'scripts/test_update_machines.py': SELFHOST,
     'LICENSE': PLAN_ONLY,
     '.gitignore': PLAN_ONLY,
     'Dockerfile': PLAN_ONLY,
-    'fly.edge.toml': PLAN_ONLY,
-    'fly.tenant.toml': PLAN_ONLY,
     '.github/workflows/nightly.yml': PLAN_ONLY,
     '.github/scripts/ci-image-contract.py': PLAN_ONLY,
     '.github/scripts/ci-image-contract-test.py': PLAN_ONLY,
@@ -261,9 +255,6 @@ PATH_MAP = {
     'scripts/export-ui-runtime-site.py': PLAN_ONLY,
     'scripts/seed-ui-configuration-fixtures.py': PLAN_ONLY,
     'scripts/fixtures/ui-runtime-daily-retry.json': PLAN_ONLY,
-    'scripts/migrate.sh': PLAN_ONLY,
-    'scripts/provision-tenant.sh': PLAN_ONLY,
-    'scripts/sync-tenant-env.sh': PLAN_ONLY,
     'new-top-level/file.txt': EVERY,
     'scripts/new-tool.sh': EVERY,
 }
@@ -368,10 +359,10 @@ class NativeBuilds(unittest.TestCase):
         root, builds, _, unrecognized = self.scan(
             "    steps:\n      - run: bash .github/scripts/outer.sh\n",
             [('.github/scripts/outer.sh', 'bash "$(dirname "$0")/inner.sh"\ncargo test -p saturn-app-auth\n'),
-             ('.github/scripts/inner.sh', "cargo build \\\n    -p 'saturn-app-edge' --no-default-features\n"
+             ('.github/scripts/inner.sh', "cargo build \\\n    -p 'saturn-app-server' --no-default-features\n"
                                           "(\n  cd saturn || exit 1\n  cargo test --lib\n)\n")])
         self.assertEqual(unrecognized, [])
-        self.assertEqual(builds['isolation'], {'saturn-app-edge', 'saturn-app-auth'})
+        self.assertEqual(builds['isolation'], {'saturn-app-server', 'saturn-app-auth'})
         self.assertEqual(builds['runtime'], set())
         self.assertTrue(checks.affected(['crates/saturn-app-auth/src/lib.rs'], root)['isolation'])
         self.assertFalse(checks.affected(['crates/saturn-app-client/src/lib.rs'], root)['isolation'])
@@ -403,15 +394,15 @@ class NativeBuilds(unittest.TestCase):
         # Review round 5: `check.py runtime` runs cargo in saturn/, so it must be read like shell
         # cargo there: the root, every package it reaches by path, and no repo cargo configuration.
         saturn = (ROOT / 'saturn/Cargo.toml').read_text().replace(
-            '[dependencies]\n', '[dependencies]\nsaturn-app-edge = { path = "../crates/saturn-app-edge" }\n', 1)
+            '[dependencies]\n', '[dependencies]\nsaturn-app-server = { path = "../crates/saturn-app-server" }\n', 1)
         check = ('scripts/check.py', (ROOT / 'scripts/check.py').read_text())
         job = "    steps:\n      - run: python3 scripts/check.py runtime lint-unit hosted\n"
         root, builds, roots, unrecognized = self.scan(job, [check, ('saturn/Cargo.toml', saturn)])
         self.assertEqual(unrecognized, [])
         self.assertEqual(roots['isolation'], {'saturn'})
-        self.assertEqual(builds['isolation'], {'saturn-app-edge'} | builds['isolation'])
-        self.assertIn('saturn-app-edge', builds['isolation'])
-        self.assertTrue(checks.affected(['crates/saturn-app-edge/src/lib.rs'], root)['isolation'])
+        self.assertEqual(builds['isolation'], {'saturn-app-server'} | builds['isolation'])
+        self.assertIn('saturn-app-server', builds['isolation'])
+        self.assertTrue(checks.affected(['crates/saturn-app-server/src/lib.rs'], root)['isolation'])
         self.assertTrue(checks.affected(['saturn/src/lib.rs'], root)['isolation'])
         *_, unrecognized = self.scan(job, [check, ('saturn/.cargo/config.toml', '[build]\nrustc-wrapper = "x"\n')])
         self.assertTrue(any(re.match(r'^[\w./-]+:\d+: cargo configuration saturn/.cargo/config.toml', entry)
@@ -443,7 +434,7 @@ class NativeBuilds(unittest.TestCase):
         # (scoped by subshells and substitutions), working-directory, quoted matrix values,
         # literal repo scripts, allowed actions, and the allowed Python entry points.
         script = ("#!/usr/bin/env bash\nset -euo pipefail\nflags=()\nflags+=(--no-default-features)\n"
-                  'cargo build -p saturn-app-edge "${flags[@]}"\n'
+                  'cargo build -p saturn-app-server "${flags[@]}"\n'
                   "x=$(cd harness || exit 1; echo)\n"
                   "(\n  cd saturn || exit 1\n  cargo test --lib\n)\n")
         root, builds, roots, unrecognized = self.scan(
@@ -455,10 +446,10 @@ class NativeBuilds(unittest.TestCase):
             "      - run: |\n          cargo build -p saturn-app-auth\n          echo '${{ matrix.auth }}'\n",
             [('.github/scripts/b.sh', script)])
         self.assertEqual(unrecognized, [])
-        self.assertEqual(builds['isolation'], {'saturn-app-edge', 'saturn-app-auth'} | builds['isolation'])
-        self.assertLessEqual({'saturn-app-edge', 'saturn-app-auth'}, builds['isolation'])
+        self.assertEqual(builds['isolation'], {'saturn-app-server', 'saturn-app-auth'} | builds['isolation'])
+        self.assertLessEqual({'saturn-app-server', 'saturn-app-auth'}, builds['isolation'])
         self.assertEqual(roots['isolation'], {'saturn', 'harness'})
-        self.assertTrue(checks.affected(['crates/saturn-app-edge/src/lib.rs'], root)['isolation'])
+        self.assertTrue(checks.affected(['crates/saturn-app-server/src/lib.rs'], root)['isolation'])
         self.assertTrue(checks.affected(['harness/src/lib.rs'], root)['isolation'])
 
     def test_reviewed_writes_defaults_and_cargo_outputs_are_accepted(self):
@@ -473,14 +464,14 @@ class NativeBuilds(unittest.TestCase):
                   "if value=$(sysctl -n \"$key\" 2>/dev/null); then\n  [[ $value =~ ^[01]$ ]]\n"
                   "  sudo sysctl -w \"$key=0\"\nfi\n[[ 3 -eq 3 ]]\n[ -n \"${X:-}\" ]\n"
                   "if [ -n \"${OPEN:-}\" ]; then\n"
-                  "  UNIT=$(cargo build -p saturn-app-edge --message-format=json | jq -r .executable)\n"
+                  "  UNIT=$(cargo build -p saturn-app-server --message-format=json | jq -r .executable)\n"
                   "  SATURN_DOMAIN_UNIT_BINARY=\"$UNIT\" SATURN_REQUIRE_USERNS_TEST=1 true\nfi\n"
                   "CARGO_HOME=\"${CARGO_HOME:-$HOME/.cargo}\" cargo build -p saturn-app-auth\n")
         _, builds, _, unrecognized = self.scan(
             "    env:\n      SATURN_RTK_TEST_BIN: /usr/local/bin/rtk\n      SATURN_REQUIRE_RTK_TEST: 1\n"
             "    steps:\n      - run: bash .github/scripts/b.sh\n", [('.github/scripts/b.sh', script)])
         self.assertEqual(unrecognized, [])
-        self.assertLessEqual({'saturn-app-edge', 'saturn-app-auth'}, builds['isolation'])
+        self.assertLessEqual({'saturn-app-server', 'saturn-app-auth'}, builds['isolation'])
 
     def test_every_form_outside_the_grammar_is_denied_with_its_line_and_selects_everything(self):
         # Deny by default: each fixture differs from an accepted job by one construct, and must
@@ -495,24 +486,24 @@ class NativeBuilds(unittest.TestCase):
         saturn = "cd saturn || exit 1\n          {}"
         cases = [
             # Cargo calls: literal workspace packages and allow-listed subcommands and options only.
-            ('cargo in the root workspace without -p', steps.format('cargo build --bin saturn-app-edge'), []),
+            ('cargo in the root workspace without -p', steps.format('cargo build --bin saturn-app-server'), []),
             ('cargo argument --workspace not allowed', steps.format('cargo test --workspace'), []),
             ('cargo argument --workspace not allowed', block.format('out="$(cargo build --workspace)"'), []),
             ('cargo argument --workspace not allowed', steps.format("trap 'cargo build --workspace' EXIT"), []),
             ('program ~/.cargo/bin/cargo not in the allow-list', steps.format('~/.cargo/bin/cargo build --workspace'), []),
             ('program /usr/local/cargo/bin/cargo not in the allow-list',
-             steps.format('/usr/local/cargo/bin/cargo build -p saturn-app-edge'), []),
+             steps.format('/usr/local/cargo/bin/cargo build -p saturn-app-server'), []),
             ('non-literal cargo argument', steps.format('cargo build -p "$PACKAGE"'), []),
             ('non-literal cargo argument', steps.format('cargo build --manifest-path "$DIR/Cargo.toml"'), []),
             ('non-literal cargo argument', steps.format('cargo install --path "$DIR"'), []),
             ('non-literal cargo argument', block.format(saturn.format('cargo test $EXTRA')), []),
             ('non-literal cargo argument', block.format('cargo build -p saturn-app-auth $(echo --workspace)'), []),
-            ('non-literal cargo argument', steps.format('bash tools/c.sh -p saturn-app-edge'),
+            ('non-literal cargo argument', steps.format('bash tools/c.sh -p saturn-app-server'),
              [('tools/c.sh', 'cargo build -p saturn-app-auth "$@"\n')]),
-            ('cargo argument -psaturn-app-edge not allowed', steps.format('cargo build -psaturn-app-edge'), []),
+            ('cargo argument -psaturn-app-server not allowed', steps.format('cargo build -psaturn-app-server'), []),
             ('cargo -p of unknown package saturn-app-new', steps.format('cargo build -p saturn-app-new'), []),
-            ('cargo subcommand nextest not allowed', steps.format('cargo nextest run -p saturn-app-edge'), []),
-            ('cargo subcommand -C not allowed', steps.format('cargo -C crates/saturn-app-edge build'), []),
+            ('cargo subcommand nextest not allowed', steps.format('cargo nextest run -p saturn-app-server'), []),
+            ('cargo subcommand -C not allowed', steps.format('cargo -C crates/saturn-app-server build'), []),
             ('cargo subcommand --config not allowed', block.format('cargo --config tools/c.toml build -p saturn-app-auth'), []),
             ('cargo argument --config=build.rustc-wrapper=x not allowed',
              block.format('cargo build -p saturn-app-auth --config=build.rustc-wrapper="x"'), []),
@@ -525,25 +516,25 @@ class NativeBuilds(unittest.TestCase):
                  '[dependencies]\n', '[dependencies]\nx = { path = "../vendor/x" }\n', 1))]),
             # Flag arrays: only value-less cargo flags, assigned literally in this shell.
             ('array element --workspace is not a value-less cargo flag', block.format(options.format('--workspace')), []),
-            ('array element -p is not a value-less cargo flag', block.format(options.format('-p saturn-app-edge')), []),
+            ('array element -p is not a value-less cargo flag', block.format(options.format('-p saturn-app-server')), []),
             ('array element (expansion) is not a value-less cargo flag', block.format(options.format('"$X"')), []),
             ('not an option-only array of this shell', block.format('cargo build -p saturn-app-auth "${flags[@]}"'), []),
             ('heredoc or here-string', block.format(options.format('--no-default-features') + '          read -ra flags <<< "$EXTRA"'), []),
             # Working directories: unconditional `cd DIR || exit N`, and no cargo inside a member without -p.
-            ('cd other than `cd DIR || exit N`', steps.format('cd crates/saturn-app-edge && cargo build'), []),
+            ('cd other than `cd DIR || exit N`', steps.format('cd crates/saturn-app-server && cargo build'), []),
             ('cd other than `cd DIR || exit N`', block.format('cd "$DIR" || exit 1\n          cargo build'), []),
             ('cd other than `cd DIR || exit N`', block.format('case "$X" in a) cd saturn || exit 1 ;; esac\n          cargo build'), []),
             ('cd inside a conditional', block.format('if [ -n "$X" ]; then cd saturn || exit 1; fi\n          cargo build'), []),
-            ('cargo run inside workspace member crates/saturn-app-edge',
-             block.format('cd crates/saturn-app-edge || exit 1\n          cargo build'), []),
-            ('cargo run inside workspace member crates/saturn-app-edge',
-             "    steps:\n      - working-directory: crates/saturn-app-edge\n        run: cargo build\n", []),
-            ('cargo run inside workspace member crates/saturn-app-edge',
-             "    defaults:\n      run:\n        working-directory: crates/saturn-app-edge\n    steps:\n      - run: cargo test\n", []),
+            ('cargo run inside workspace member crates/saturn-app-server',
+             block.format('cd crates/saturn-app-server || exit 1\n          cargo build'), []),
+            ('cargo run inside workspace member crates/saturn-app-server',
+             "    steps:\n      - working-directory: crates/saturn-app-server\n        run: cargo build\n", []),
+            ('cargo run inside workspace member crates/saturn-app-server',
+             "    defaults:\n      run:\n        working-directory: crates/saturn-app-server\n    steps:\n      - run: cargo test\n", []),
             ('cargo in the root workspace without -p', steps.format('(cd saturn || exit 1; cargo test --lib) && cargo build --bin x'), []),
             ('cargo in the root workspace without -p', block.format('x=$(cd saturn || exit 1; echo)\n          cargo build'), []),
-            ('program pushd not in the allow-list', block.format(saturn.format('pushd ../crates/saturn-app-edge\n          cargo build')), []),
-            ('program builtin not in the allow-list', block.format(saturn.format('builtin cd ../crates/saturn-app-edge\n          cargo build')), []),
+            ('program pushd not in the allow-list', block.format(saturn.format('pushd ../crates/saturn-app-server\n          cargo build')), []),
+            ('program builtin not in the allow-list', block.format(saturn.format('builtin cd ../crates/saturn-app-server\n          cargo build')), []),
             ('function definition', block.format('enter() { cd saturn || exit 1; }\n          enter\n          cargo build'), []),
             ('shell syntax `for`', block.format('for d in saturn harness; do cd $d; done\n          cargo build'), []),
             # Programs: the allow-list, by exact path; no wrappers, launchers or other interpreters.
@@ -555,12 +546,12 @@ class NativeBuilds(unittest.TestCase):
                 ('/bin/bash', '/bin/bash tools/b.sh'), ('zsh', 'zsh tools/b.sh'), ('python3.12', 'python3.12 tools/b.py'),
                 ('perl', 'perl tools/b.pl'), ('uv', 'uv run tools/b.py'), ('find', 'find . -name b.sh -exec bash {} ;'),
                 ('make', 'make release'), ('just', 'just build'), ('node', 'node scripts/build.cjs'),
-                ('cargo-nextest', 'cargo-nextest run'), ('docker', 'docker build -t edge .'),
+                ('cargo-nextest', 'cargo-nextest run'), ('docker', 'docker build -t app .'),
                 ('docker', 'docker run --rm img bash tools/b.sh'), ('rtk', 'rtk bash tools/b.sh'),
-                ('command', '$(command -v make) edge'), ('PATH+=:tools', 'PATH+=:tools cat x')]],
+                ('command', '$(command -v make) app'), ('PATH+=:tools', 'PATH+=:tools cat x')]],
             ('program builtin not in the allow-list', block.format('builtin source tools/b.sh'), workspace),
             ('program builtin not in the allow-list', block.format('builtin eval "$BUILD"'), []),
-            ('program from a variable or substitution', block.format('"$CARGO" build -p saturn-app-edge'), []),
+            ('program from a variable or substitution', block.format('"$CARGO" build -p saturn-app-server'), []),
             ('program from a variable or substitution', block.format('"$SHELL" tools/b.sh'), workspace),
             ('program from a variable or substitution', steps.format('$BUILD'), []),
             ('/usr/local/bin/rtk arguments other than `--version`', block.format('/usr/local/bin/rtk proxy cargo build'), []),
@@ -591,7 +582,7 @@ class NativeBuilds(unittest.TestCase):
             ('redirection >>', block.format('echo BASH_ENV=x >> $GITHUB_ENV'), []),
             ('env entry not an allowed NAME: value', "    env:\n      BASH_ENV: tools/b.sh\n    steps:\n      - run: true\n", workspace),
             ('env entry not an allowed NAME: value', "    env:\n      PATH: tools:/usr/bin\n    steps:\n      - run: cat x\n", []),
-            ('env entry not an allowed NAME: value', "    env:\n      BUILD: make edge\n    steps:\n      - run: $BUILD\n", []),
+            ('env entry not an allowed NAME: value', "    env:\n      BUILD: make app\n    steps:\n      - run: $BUILD\n", []),
             ('env entry not an allowed NAME: value', "    env:\n      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash tools/b.sh\n"
                                                      "    steps:\n      - run: cargo test -p saturn-app-auth\n", workspace),
             ('workflow-level key outside name/on/permissions/concurrency', steps.format('true'), workspace, 'env:\n  BASH_ENV: tools/b.sh\n'),
@@ -636,11 +627,11 @@ class NativeBuilds(unittest.TestCase):
             ('assignment to CARGO_HOME', block.format('CARGO_HOME="${CARGO_HOME:-tools}" cargo build -p saturn-app-auth'), []),
             # Gap 2: unquoted brace and glob characters expand.
             ('non-literal cargo argument', block.format('cargo test -p saturn-app-auth {--workspace,}'), []),
-            ('non-literal cargo argument', block.format('cargo test -p saturn-app-auth {-p,saturn-app-edge}'), []),
+            ('non-literal cargo argument', block.format('cargo test -p saturn-app-auth {-p,saturn-app-server}'), []),
             ('non-literal cargo argument', block.format('mkdir -p ./--workspace\n          cargo test -p saturn-app-auth ?-workspace'), []),
             ('tar argument that may expand to an option',
              block.format('TMP=$(mktemp -d)\n          tar -xzf "$TMP/a.tar.gz" -C "$TMP" {-I,zstd}'), []),
-            ('program from a variable or substitution', steps.format('carg? build -p saturn-app-edge'), []),
+            ('program from a variable or substitution', steps.format('carg? build -p saturn-app-server'), []),
             # Gap 3: operators that evaluate a subscript or arithmetic.
             ('test -v/-R (evaluates a subscript)', block.format("test -v 'x[$(bash tools/b.sh)]'"), workspace),
             ('[ -v/-R (evaluates a subscript)', block.format("[ -v 'x[$(bash tools/b.sh)]' ]"), workspace),
@@ -675,14 +666,14 @@ class NativeBuilds(unittest.TestCase):
             ('RTK_X names a path inside the checkout', block.format('RTK_X=tools/b.sh true'), workspace),
             # YAML: only the job and step shapes the reader implements.
             ('action not in the allow-list', "    steps:\n      - uses: actions-rs/cargo@v1\n        with:\n"
-                                             "          command: build\n          args: -p saturn-app-edge\n", []),
+                                             "          command: build\n          args: -p saturn-app-server\n", []),
             ('job key not in the allow-list', "    uses: ./.github/workflows/build.yml\n", []),
             ('job key not in the allow-list', "    uses: Zer0dot/ci/.github/workflows/rust.yml@v1\n", []),
             ('job key not in the allow-list', "    container: rust:1\n    steps:\n      - run: cargo build -p saturn-app-auth\n", []),
-            ('job key not in the allow-list', "    steps:\n    - run: cargo build -p saturn-app-edge\n", []),
-            ('run: other than `|` or a one-line plain scalar', "    steps:\n      - run: >\n          cargo build\n          -p saturn-app-edge\n", []),
+            ('job key not in the allow-list', "    steps:\n    - run: cargo build -p saturn-app-server\n", []),
+            ('run: other than `|` or a one-line plain scalar', "    steps:\n      - run: >\n          cargo build\n          -p saturn-app-server\n", []),
             ('run: other than `|` or a one-line plain scalar',
-             "    steps:\n      - run: cargo build -p saturn-app-auth\n          -p saturn-app-edge\n", []),
+             "    steps:\n      - run: cargo build -p saturn-app-auth\n          -p saturn-app-server\n", []),
             ('run: other than `|` or a one-line plain scalar', steps.format('"cargo build --workspace"'), []),
             ('run: other than `|` or a one-line plain scalar', "    steps:\n      - run: |2\n            cargo build\n", []),
             ('step key not in the allow-list (or repeated)', "    steps:\n      - {run: bash tools/b.sh}\n", workspace),
@@ -715,7 +706,7 @@ class NativeBuilds(unittest.TestCase):
                 self.assertTrue(all(located.match(entry) for entry in unrecognized), unrecognized)
                 with patch('sys.stderr', new_callable=io.StringIO):
                     plan = checks.affected(['README.md'], root)
-                self.assertEqual(len(plan['packages']), 6)
+                self.assertEqual(len(plan['packages']), len(ALL))
                 self.assertTrue(all(plan[key] for key in ('runtime', 'macos', 'harness', 'isolation')))
 
     def test_packaging_smoke_starts_only_allow_listed_docker_commands(self):

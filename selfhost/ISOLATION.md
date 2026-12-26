@@ -31,7 +31,7 @@ Caddy, the runtime, the visualizer and privileged launch helpers are trusted. Ag
 
 ## Native mode
 
-`selfhost.native = true` (with a launcher-issued operator token and no `tools.bash` namespace, user or home keys) runs agents as the host user, the way Claude Code does. It conflicts with `selfhost.managed_vm` and Fly tenants, which stay managed. **Native mode is not a sandbox.**
+`selfhost.native = true` (with a launcher-issued operator token and no `tools.bash` namespace, user or home keys) runs agents as the host user, the way Claude Code does. It conflicts with `selfhost.managed_vm` and hosted tenants, which stay managed. **Native mode is not a sandbox.**
 
 On Linux a launch check independent of Auto Mode rejects recognized unsafe `Xvfb` and `xvfb-run` commands. Prefer true headless; if necessary use a known `xvfb-run -a` wrapper (default 99, or `-n HIGH -a` for a higher canvas base) with `AUTO_DISPLAY` unset. Require a private, preseeded `-auth` file, TCP off and verified server readiness before running clients; abort if the child exits. Not all wrappers do this: avoid the Nixpkgs `1+g87f6705` wrapper. This is an accident guard, not shell enforcement: scripts, indirect execution and descendants can still affect the desktop. A high display number does not guarantee vacancy.
 
@@ -88,6 +88,5 @@ On a loopback browser, self-host previews of the default canvas open on their ow
 
 ## External browser origin through the trusted proxy
 
-- Caddy overwrites `X-Saturn-External-Proto` from server-controlled `SATURN_EXTERNAL_PROTO` (default `http` for selfhost/local HTTP). Hosted Fly tenants set it to `https` in the provisioning environment because the edge enforces HTTPS.
+- Caddy overwrites `X-Saturn-External-Proto` from server-controlled `SATURN_EXTERNAL_PROTO` (default `http`). `https` is only for a trusted TLS-terminating proxy that supplies the edge proof.
 - The API uses that value only after validating the configured edge proof, never a client `Forwarded` or `X-Forwarded-Proto`. This keeps same-origin mutation checks working across the TLS-to-HTTP internal hop; opaque and foreign origins still fail, and client headers cannot select a different scheme.
-- Provisioning source changes do not update live stacks.

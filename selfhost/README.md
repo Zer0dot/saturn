@@ -3,7 +3,7 @@
 Run Saturn locally with one command (launcher: `crates/saturn-selfhost`).
 
 - `saturn up` runs **natively** (default): the runtime, `saturn-app-server` and Caddy start as host processes under your user.
-- `saturn --vm up` (or `SATURN_MODE=vm`) boots the **local libkrun microVM**: the same OCI image deployed to Fly, with persistent host state and the agent-unreadable `/data/state` DB layout.
+- `saturn --vm up` (or `SATURN_MODE=vm`) boots the **local libkrun microVM**: the published OCI image, with persistent host state and the agent-unreadable `/data/state` DB layout.
 - Read [ISOLATION.md](ISOLATION.md) before choosing.
 
 ## Install
@@ -89,7 +89,7 @@ Merging source does not change a published or cached image. Fetch a release with
 
 - The recovery command refuses an image open for writing. It copies the stopped `data.img` to a separate sparse `data-locked.img`; the original is unchanged. Keep `data.img` as an offline backup, but never boot it with an old launcher after adoption: the copies no longer share updates.
 - Keep the new image's xattrs in offline backups. Use ext4, XFS or Btrfs on a disk owned by one host; shared storage, remote block devices (e.g. iSCSI LUNs) and parallel writable mounts are unsupported.
-- Later Linux boots reuse the locked image and recover child canvases after a whole-VM stop or crash, including host power loss with intact storage. Recovery does not cover unknown supervisor records, hosted volumes or macOS.
+- Later Linux boots reuse the locked image and recover child canvases after a whole-VM stop or crash, including host power loss with intact storage. Recovery does not cover unknown supervisor records or macOS.
 
 ## VM networking and access
 

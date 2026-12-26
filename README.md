@@ -33,7 +33,7 @@ root; see [testing standards](TESTING.md) for coverage requirements.
 
 | Root | Contents |
 | --- | --- |
-| `.` | Web client, app server, hosted auth and edge, launcher and supervisor |
+| `.` | Web client, app server, hosted auth, launcher and supervisor |
 | [`saturn/`](saturn/) | Agent runtime, tools, storage and API |
 | [`harness/`](harness/) | Scripted provider, HTTP/SSE client tests, load benchmark |
 
