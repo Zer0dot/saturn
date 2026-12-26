@@ -1,35 +1,12 @@
 'use strict';
-// Durable compiled-UI acceptance for the next16 management/Loadout batch.
+// Compiled-UI acceptance for the management and Loadout surfaces, on the real
+// client, router and dispatcher; only the model provider is scripted.
 //
-// Issues covered on the real compiled client, real router and real dispatcher,
-// with only the model provider scripted:
-//   #410 local intentional name/prompt saves, Enter near Confirm, multiline body,
-//        existing #389 dirty guard (blocked close/switch, Keep editing, explicit
-//        Discard and continue) -- no page.goto/reload draft-retention claim.
-//   #396/#426 same-place confirmation: one label fade on arming, stable through
-//        the 1000 ms admission gate, one action, Escape/blur cancel, reduced motion.
-//   #425 termination uses shared auto-dismiss toasts, including overlapping notices.
-//   #409 two open windows on one runtime: committed configuration sync (name,
-//        prompt, model, effort, skill membership/edits, integration membership),
-//        local draft preserved and not propagated, reload consistency.
-//   #407 mixed failed/healthy/running eligibility, one activation, exactly one
-//        retry POST per eligible agent, partial failure continues the batch.
-//   #314 full human edit/save/readback/use of the canonical Scout-owned fixture.
-// Supplemental: #303 revival numbering, #335 case-insensitive admission.
-//   #308 discovery is covered by the durable runtime tool-dispatch suites; this
-//   module deliberately adds no UI or provider search fixture.
-//
-// Boundary: this is product behaviour evidence for a real local router +
-// dispatcher host. It does not launch the selfhost launcher, does not exercise
-// the agent tool namespace, and is not managed-VM isolation evidence.
-//
-// Wiring (root core-8 only):
-//   runNext16Management({page, context, api, check, until, agent, output, awaitProcessed})
+// Wiring: runNext16Management({page, context, api, check, until, agent, output, awaitProcessed})
 // Optional: apiOk, providerRequestLog (absolute JSONL path) | providerRequests,
 // skillFixture {name}, sendToAgent. Everything else falls back internally.
-// Provider-input proof is MANDATORY: without a readable request log the
-// check fails closed with code HARNESS_UNAVAILABLE (fork history alone is
-// supplementary and never makes the final check green).
+// Without a readable provider request log the skill check fails closed with
+// code HARNESS_UNAVAILABLE; fork history alone never makes it pass.
 // Cleanup: await cleanupNext16Management({page, context}, created) in finally;
 // ctx.created is also attached to thrown setup errors as error.created.
 const assert = require('node:assert/strict');
@@ -39,18 +16,16 @@ const path = require('node:path');
 const CONFIRM_ARM_MS = 1000;
 const CONFIRM_READY_FLOOR_MS = 990;
 const SKILL_FIXTURE_DEFAULT = 'ui-next16-generated';
-// Provider 044387a recognises the canonical System seed
-// `[SKILL EXECUTION: ui-next16-generated]` plus `UI314-REWRITTEN-BODY.`; the
+// The scripted provider recognises the System seed
+// `[SKILL EXECUTION: ui-next16-generated]` plus `UI-REWRITTEN-BODY.`; the
 // edited body must not inject unrelated marker lines.
-const REWRITTEN_BODY = 'UI314-REWRITTEN-BODY. Human rewrite of the full skill body.\nSecond line survives.';
+const REWRITTEN_BODY = 'UI-REWRITTEN-BODY. Human rewrite of the full skill body.\nSecond line survives.';
 
 const MARKERS = Object.freeze({
-  // Provider-canonical strings delivered by scripts/ui-runtime-provider (6f).
+  // Provider-canonical strings delivered by scripts/ui-runtime-provider.py.
   failed: 'next16 management failed.',
-  failedA: 'next16 management failed:ui407a.',
-  failedB: 'next16 management failed:ui407b.',
-  failedC: 'next16 management failed:ui407c.',
-  failedD: 'next16 management failed:ui407d.',
+  failedA: 'next16 management failed:retry-a.',
+  failedB: 'next16 management failed:retry-b.',
   healthy: 'next16 management healthy',
   running: 'next16 management running',
   reconnecting: 'next16 management reconnecting',
@@ -351,10 +326,8 @@ async function runNext16Management(input = {}) {
     .filter(entry => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(entry.method) && entry.path === path);
 
   // ---- management status overlay -----------------------------------------
-  // The shared stack replaced the dismiss-only `.production-management-feedback` panel (it was
-  // a fixed bottom-right overlay that intercepted clicks). Every
-  // management result is now an expiring notice in the shared top-right stack, so
-  // this guard only proves the old panel never comes back.
+  // Management results are expiring notices in the shared top-right stack; no
+  // permanent panel may intercept clicks.
   const managementStatus = target => target.locator('.production-management-feedback');
   async function clearManagementStatus(target, label) {
     assert.equal(await managementStatus(target).count(), 0,
@@ -454,39 +427,38 @@ async function runNext16Management(input = {}) {
   let result = null;
   let primaryError = null;
   try {
-    // ---------------------------------------------------------------- #410
-    await runCase('management #410 local name commit is explicit, Enter-efficient and never autosaves', async () => {
-      const id = await newAgent('UI410 local commits');
+    await runCase('management local name commit is explicit, Enter-efficient and never autosaves', async () => {
+      const id = await newAgent('UI-edit local commits');
       await surface();
       await openAgent(page, id);
       await openLoadout(page, id);
       const name = field(page, '-name', id);
       const recorder = recordRequests();
       try {
-        await name.fill('UI410 typed name');
+        await name.fill('UI-edit typed name');
         await sleep(400);
         assert.equal(writesMatching(recorder, new RegExp(`/agents/${id}$`)).length, 0,
           'typing a name must not PUT the agent');
-        await shot('410-name-typed-not-saved');
+        await shot('edit-name-typed-not-saved');
         await drawer(page).getByRole('button', {name: 'Save name', exact: true}).click();
         await until(() => writesMatching(recorder, new RegExp(`/agents/${id}$`)),
           list => list.length === 1, 'one PUT for the pointer Save name');
-        await until(() => api('GET', `agents/${id}`), row => row.title === 'UI410 typed name',
+        await until(() => api('GET', `agents/${id}`), row => row.title === 'UI-edit typed name',
           'committed name readable from the API after the write');
-        assert.equal(await name.inputValue(), 'UI410 typed name');
-        await name.fill('UI410 enter name');
+        assert.equal(await name.inputValue(), 'UI-edit typed name');
+        await name.fill('UI-edit enter name');
         await name.press('Enter');
         await until(() => writesMatching(recorder, new RegExp(`/agents/${id}$`)),
           list => list.length === 2, 'one PUT for the Enter commit');
-        await until(() => api('GET', `agents/${id}`), row => row.title === 'UI410 enter name',
+        await until(() => api('GET', `agents/${id}`), row => row.title === 'UI-edit enter name',
           'Enter commit readable from the API');
-        await shot('410-name-saved');
+        await shot('edit-name-saved');
       } finally { recorder.stop(); }
       await terminate(id);
     });
 
-    await runCase('management #410 instruction body keeps newlines and commits only on the local Apply', async () => {
-      const id = await newAgent('UI410 instructions');
+    await runCase('management instruction body keeps newlines and commits only on the local Apply', async () => {
+      const id = await newAgent('UI-edit instructions');
       await openAgent(page, id);
       await openLoadout(page, id);
       const area = field(page, '-instructions', id);
@@ -495,16 +467,16 @@ async function runNext16Management(input = {}) {
       try {
         await area.click();
         await area.press('Control+a');
-        await page.keyboard.type('UI410 first line');
+        await page.keyboard.type('UI-edit first line');
         await pressKey('Enter');
-        await page.keyboard.type('UI410 second line');
+        await page.keyboard.type('UI-edit second line');
         const typed = await area.inputValue();
         assert(typed.includes('\n'), `Enter must insert a newline, saw ${JSON.stringify(typed)}`);
-        assert(typed.includes('UI410 second line'));
+        assert(typed.includes('UI-edit second line'));
         await sleep(300);
         assert.equal(writesMatching(recorder, new RegExp(`/agents/${id}$`)).length, 0,
           'editing the body must not autosave');
-        await shot('410-instructions-multiline-draft');
+        await shot('edit-instructions-multiline-draft');
         await editor.getByRole('button', {name: 'Apply', exact: true}).click();
         await until(() => writesMatching(recorder, new RegExp(`/agents/${id}$`)),
           list => list.length === 1, 'one PUT for the instruction Apply');
@@ -517,21 +489,21 @@ async function runNext16Management(input = {}) {
         // Keyboard path: the focused Apply must commit too (same local action).
         await area.click();
         await area.press('Control+a');
-        await page.keyboard.type('UI410 keyboard apply body');
+        await page.keyboard.type('UI-edit keyboard apply body');
         const applyButton = editor.getByRole('button', {name: 'Apply', exact: true});
         await applyButton.focus();
         await pressKey('Enter');
         await until(() => writesMatching(recorder, new RegExp(`/agents/${id}$`)),
           list => list.length === 2, 'Enter on the focused Apply commits once');
-        await until(() => api('GET', `agents/${id}`), row => row.system_prompt === 'UI410 keyboard apply body',
+        await until(() => api('GET', `agents/${id}`), row => row.system_prompt === 'UI-edit keyboard apply body',
           'keyboard Apply persisted the body');
-        await shot('410-keyboard-apply');
+        await shot('edit-keyboard-apply');
       } finally { recorder.stop(); }
       await terminate(id);
     });
 
-    await runCase('management #410 failed commit retains the draft and reports it without a modal', async () => {
-      const id = await newAgent('UI410 failed commit');
+    await runCase('management failed commit retains the draft and reports it without a modal', async () => {
+      const id = await newAgent('UI-edit failed commit');
       await openAgent(page, id);
       await openLoadout(page, id);
       const area = field(page, '-instructions', id);
@@ -539,28 +511,28 @@ async function runNext16Management(input = {}) {
       const handler = route => route.fulfill({
         status: 500,
         contentType: 'application/json',
-        body: JSON.stringify({error: 'injected_failure', message: 'injected UI410 commit failure'}),
+        body: JSON.stringify({error: 'injected_failure', message: 'injected UI-edit commit failure'}),
       });
       await page.route(`**/api/v1/agents/${id}`, handler);
       try {
         await area.click();
         await area.press('Control+a');
-        await page.keyboard.type('UI410 failed body');
+        await page.keyboard.type('UI-edit failed body');
         await editor.getByRole('button', {name: 'Apply', exact: true}).click();
         await until(() => editor.innerText(), text => /fail|error|retry|could not/i.test(text),
           'failed commit surfaced inline');
-        assert.equal(await area.inputValue(), 'UI410 failed body', 'draft retained after failure');
+        assert.equal(await area.inputValue(), 'UI-edit failed body', 'draft retained after failure');
         assert.equal(await page.locator('#production-management-results').count(), 0);
-        await shot('410-failed-commit-retains-draft');
+        await shot('edit-failed-commit-retains-draft');
       } finally {
         await page.unroute(`**/api/v1/agents/${id}`, handler);
       }
       await terminate(id);
     });
 
-    await runCase('management #410 existing dirty guard blocks close and switch, Keep editing retains, Discard continues', async () => {
-      const id = await newAgent('UI410 guard');
-      const other = await newAgent('UI410 guard other');
+    await runCase('management existing dirty guard blocks close and switch, Keep editing retains, Discard continues', async () => {
+      const id = await newAgent('UI-edit guard');
+      const other = await newAgent('UI-edit guard other');
       await openAgent(page, id);
       await openLoadout(page, id);
       const area = field(page, '-instructions', id);
@@ -570,25 +542,25 @@ async function runNext16Management(input = {}) {
       try {
         await area.click();
         await area.press('Control+a');
-        await page.keyboard.type('UI410 dirty draft');
+        await page.keyboard.type('UI-edit dirty draft');
         await closeLoadout(page);
         await keep().waitFor({state: 'visible'});
         assert.equal(await drawer(page).getAttribute('data-open'), 'true', 'dirty close is blocked');
-        await shot('410-dirty-close-blocked');
+        await shot('edit-dirty-close-blocked');
         await keep().click();
         await keep().waitFor({state: 'detached'});
         assert.equal(await drawer(page).getAttribute('data-open'), 'true', 'Keep editing keeps Loadout open');
-        assert.equal(await area.inputValue(), 'UI410 dirty draft', 'Keep editing retains the draft');
+        assert.equal(await area.inputValue(), 'UI-edit dirty draft', 'Keep editing retains the draft');
 
         await page.locator(`.ui-shell-agent-row[data-agent-id="${other}"]`).first().click();
         await keep().waitFor({state: 'visible'});
         assert.equal(await drawer(page).getAttribute('data-open'), 'true', 'dirty switch is blocked');
-        await shot('410-dirty-switch-blocked');
+        await shot('edit-dirty-switch-blocked');
         await keep().click();
         await keep().waitFor({state: 'detached'});
         assert.equal(await page.locator('.cv-transcript').getAttribute('id'), `production-history-${id}`,
           'Keep editing cancels the switch');
-        assert.equal(await area.inputValue(), 'UI410 dirty draft');
+        assert.equal(await area.inputValue(), 'UI-edit dirty draft');
 
         assert.equal(writesMatching(recorder, new RegExp(`/agents/${id}$`)).length, 0,
           'guarded navigation performs no write');
@@ -598,7 +570,7 @@ async function runNext16Management(input = {}) {
         await discard().click();
         await until(() => page.locator('.cv-transcript').getAttribute('id'),
           value => value === `production-history-${other}`, 'consented discard allows navigation');
-        await shot('410-discarded-navigation');
+        await shot('edit-discarded-navigation');
         await openAgent(page, id);
         await openLoadout(page, id);
         // A never-set prompt serialises as null while the editor renders "", so
@@ -611,10 +583,9 @@ async function runNext16Management(input = {}) {
       await terminate(other);
     });
 
-    // ---------------------------------------------------------------- #396
-    await runCase('management #396/#426 confirm fades once and stays visible through the 1000 ms safety gate', async () => {
-      const id = await newAgent('UI396 delayed confirm');
-      const cancel = await newAgent('UI396 escape cancel');
+    await runCase('management confirm fades once and stays visible through the 1000 ms safety gate', async () => {
+      const id = await newAgent('UI-confirm delayed');
+      const cancel = await newAgent('UI-confirm escape cancel');
       await openManagement();
       const row = await managementRow(page, id);
       const button = row.locator('button.ui-inline-confirm').first();
@@ -655,7 +626,7 @@ async function runNext16Management(input = {}) {
         await until(() => readConfirmTrace(button), trace => trace.readyAtMs !== null
           && trace.samples.at(-1).atMs - trace.readyAtMs >= 180, 'frames before and after availability');
         const trace = await readConfirmTrace(button, true);
-        fs.writeFileSync(path.join(outputDir, 'next16-management-426-confirm-frames.json'), JSON.stringify(trace, null, 2));
+        fs.writeFileSync(path.join(outputDir, 'next16-management-confirm-frames.json'), JSON.stringify(trace, null, 2));
         assert(trace.readyAtMs - trace.clickedAtMs >= CONFIRM_READY_FLOOR_MS,
           `admission follows the 1000 ms delay: ${JSON.stringify(trace)}`);
         const armed = trace.samples.filter(frame => frame.armed);
@@ -678,7 +649,7 @@ async function runNext16Management(input = {}) {
             assert(Math.abs(frame.rect[key] - box[key]) <= 2, `no animated ${key} shift`);
           }
         }
-        observations.push({issue: 426, motion: 'no-preference', trace});
+        observations.push({case: 'confirm', motion: 'no-preference', trace});
         const after = await button.boundingBox();
         for (const key of ['x', 'y', 'width', 'height']) {
           assert(Math.abs(after[key] - box[key]) <= 2,
@@ -686,7 +657,7 @@ async function runNext16Management(input = {}) {
         }
         assert.equal(await page.locator('#production-management-confirm').count(), 0, 'no confirm dialog');
         assert.equal(await page.locator('#production-management-results').count(), 0, 'no results dialog');
-        await shot('396-ready-faded');
+        await shot('confirm-ready-faded');
 
         // Same-position proof: act with the original pointer coordinates.
         await page.mouse.click(cx, cy);
@@ -695,7 +666,7 @@ async function runNext16Management(input = {}) {
         assert.equal(terminatePosts().length, 1, 'no duplicate action request');
         assert.equal(writesMatching(recorder, /\/agents\/.*\/delete$/).length, 0, 'management never DELETEs agents');
         assert.equal(await page.locator('#production-management-results').count(), 0, 'no results dialog after acting');
-        await shot('396-confirmed-once');
+        await shot('confirm-once');
 
         await page.emulateMedia({reducedMotion: 'reduce'});
         await openCategory(page, 'Manage agents');
@@ -710,7 +681,7 @@ async function runNext16Management(input = {}) {
           'reduced-motion control arms');
         await sleep(250);
         const reduced = await readConfirmTrace(cancelControl, true);
-        fs.writeFileSync(path.join(outputDir, 'next16-management-426-reduced-frames.json'), JSON.stringify(reduced, null, 2));
+        fs.writeFileSync(path.join(outputDir, 'next16-management-reduced-frames.json'), JSON.stringify(reduced, null, 2));
         const reducedFrames = reduced.samples.filter(frame => frame.armed);
         assert(reducedFrames.length >= 2, 'capture reduced-motion frames');
         for (const frame of reducedFrames) {
@@ -720,7 +691,7 @@ async function runNext16Management(input = {}) {
         }
         assert.equal(await cancelControl.getAttribute('data-confirm-ready'), 'false',
           'reduced motion does not shorten admission');
-        observations.push({issue: 426, motion: 'reduce', trace: reduced});
+        observations.push({case: 'confirm', motion: 'reduce', trace: reduced});
         await cancelControl.focus();
         await pressKey('Escape');
         await until(() => cancelControl.getAttribute('data-confirm-armed'), value => value === 'false',
@@ -729,7 +700,7 @@ async function runNext16Management(input = {}) {
         assert.equal(await cancelControl.getAttribute('data-confirm-ready'), 'false', 'cancelled timer cannot make ready');
         assert.equal(writesMatching(recorder, new RegExp(`/agents/${cancel}/(terminate|delete)$`)).length, 0,
           'cancelled arming performs no action');
-        await shot('396-escape-cancelled');
+        await shot('confirm-escape-cancelled');
         await cancelControl.click();
         await until(() => cancelControl.getAttribute('data-confirm-armed'), value => value === 'true', 're-arm before blur');
         await page.getByRole('button', {name: 'Refresh agents', exact: true}).focus();
@@ -737,7 +708,7 @@ async function runNext16Management(input = {}) {
         await page.emulateMedia({reducedMotion: 'no-preference'});
 
         // Keyboard-only path: focused Enter arms, wait for ready, Enter acts once.
-        const keyboardAgent = await newAgent('UI396 keyboard confirm');
+        const keyboardAgent = await newAgent('UI-confirm keyboard');
         await openCategory(page, 'Manage agents');
         const keyRow = await managementRow(page, keyboardAgent);
         const keyControl = keyRow.locator('button.ui-inline-confirm').first();
@@ -752,7 +723,7 @@ async function runNext16Management(input = {}) {
         await pressKey('Enter');
         await until(() => writesMatching(recorder, new RegExp(`/agents/${keyboardAgent}/(terminate|delete)$`)),
           list => list.length === 1, 'keyboard Enter performs exactly one action');
-        await shot('396-keyboard-confirm');
+        await shot('confirm-keyboard');
       } finally {
         recorder.stop();
         await page.emulateMedia({reducedMotion: reducedMotion ? 'reduce' : 'no-preference'});
@@ -762,15 +733,15 @@ async function runNext16Management(input = {}) {
       if (await settingsDialog(page).count()) await closeSettings(page).catch(() => {});
     });
 
-    await runCase('management #425 termination notices auto-dismiss independently with the shared toast policy', async () => {
-      const first = await newAgent('UI425 first notice');
-      const second = await newAgent('UI425 second notice');
-      const manual = await newAgent('UI425 manual dismiss');
-      const failed = await newAgent('UI425 failed termination');
+    await runCase('management termination notices auto-dismiss independently with the shared toast policy', async () => {
+      const first = await newAgent('UI-toast first notice');
+      const second = await newAgent('UI-toast second notice');
+      const manual = await newAgent('UI-toast manual dismiss');
+      const failed = await newAgent('UI-toast failed termination');
       const viewport = page.viewportSize();
       const reduced = await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
       const evidence = {times: {}, probes: []};
-      const save = () => fs.writeFileSync(path.join(outputDir, 'next16-management-425-host-and-deadlines.json'), JSON.stringify(evidence, null, 2));
+      const save = () => fs.writeFileSync(path.join(outputDir, 'next16-management-toast-host-and-deadlines.json'), JSON.stringify(evidence, null, 2));
       const terminateInUi = async id => {
         const control = (await managementRow(page, id)).locator('button.ui-inline-confirm').first();
         assert.equal(await control.getAttribute('aria-label'), 'Terminate', 'live row offers termination');
@@ -780,7 +751,7 @@ async function runNext16Management(input = {}) {
       };
       const notice = id => page.getByText(`${id}: Terminated; history retained, workspace removed`, {exact: true});
       // Text ranges expose every rendered line, including a wrapped UUID. A centre-only
-      // locator check would miss the native-modal occlusion that originally passed #425.
+      // locator check would miss the native-modal occlusion.
       const frontmost = async (message, label, dialogId) => {
         await message.waitFor({state: 'visible', timeout: 4000});
         await until(() => message.evaluate(node => node.closest('dialog')?.id || null),
@@ -842,7 +813,7 @@ async function runNext16Management(input = {}) {
         const nested = page.locator('#production-shared-editor-dialog');
         await nested.waitFor({state: 'visible'});
         assert.equal(await frontmost(notice(first), 'success in nested editor', 'production-shared-editor-dialog'), firstId);
-        await shot('425-nested-host');
+        await shot('toast-nested-host');
         await nested.getByRole('button', {name: /^Close /}).first().click();
         await nested.waitFor({state: 'detached'});
         assert.equal(await frontmost(notice(first), 'nested closes to Settings', 'settings-lane-dialog'), firstId);
@@ -858,13 +829,13 @@ async function runNext16Management(input = {}) {
         evidence.times.secondVisible = Date.now();
         await frontmost(notice(first), 'older overlapping success', 'settings-lane-dialog');
         await frontmost(notice(second), 'newer overlapping success', 'settings-lane-dialog');
-        await shot('425-overlapping-notices');
+        await shot('toast-overlapping-notices');
         await notice(first).waitFor({state: 'detached', timeout: 7500});
         evidence.times.firstRemoved = Date.now();
         save();
         lifetime(evidence.times.firstVisible, evidence.times.firstRemoved, 'notice moved across hosts');
         await frontmost(notice(second), 'older expired, newer remains', 'settings-lane-dialog');
-        await shot('425-older-expired-newer-retained');
+        await shot('toast-older-expired-newer-retained');
         await notice(second).waitFor({state: 'detached', timeout: 7500});
         evidence.times.secondRemoved = Date.now();
         save();
@@ -885,7 +856,7 @@ async function runNext16Management(input = {}) {
         assert.notEqual(manualId, errorId, 'success and error have distinct shared notice IDs');
         await frontmost(notice(manual), 'older success remains beside error', 'settings-lane-dialog');
         assert.equal(await managementStatus(page).count(), 0, 'failed completion leaves no permanent result');
-        await shot('425-narrow-success-and-error');
+        await shot('toast-narrow-success-and-error');
         await notice(manual).locator('..').getByRole('button', {name: 'Dismiss notification', exact: true}).click({timeout: 4000});
         await notice(manual).waitFor({state: 'detached', timeout: 2000});
         evidence.times.manualRemoved = Date.now();
@@ -894,15 +865,15 @@ async function runNext16Management(input = {}) {
           'a real, non-forced × click dismissed its own notice before automatic expiry');
         assert(await settingsDialog(page).isVisible(), 'toast pointer events never close Settings as an outside click');
         assert.equal(await frontmost(errorNotice, 'manual success dismissal leaves newer error', 'settings-lane-dialog'), errorId);
-        await shot('425-real-dismiss-settings-remains');
+        await shot('toast-real-dismiss-settings-remains');
         await errorNotice.waitFor({state: 'detached', timeout: 7500});
         evidence.times.errorRemoved = Date.now();
         save();
         lifetime(evidence.times.errorVisible, evidence.times.errorRemoved, 'injected error notice');
         assert.notEqual(await agentStatus(failed), 'terminated', 'synthetic 500 never terminates the fixture');
         assert.equal(await managementStatus(page).count(), 0, 'no permanent status remains after expiry');
-        observations.push({issue: 425, ...evidence});
-        await shot('425-auto-dismissed');
+        observations.push({case: 'toast', ...evidence});
+        await shot('toast-auto-dismissed');
       } catch (error) { failure = error; throw error; }
       finally {
         const problems = [];
@@ -916,8 +887,7 @@ async function runNext16Management(input = {}) {
       }
     });
 
-    // ---------------------------------------------------------------- #407
-    await runCase('management #407 mixed states retry only the eligible agents exactly once, partial failure continues', async () => {
+    await runCase('management mixed states retry only the eligible agents exactly once, partial failure continues', async () => {
       const send = input.sendToAgent || (async (id, text) => {
         const result = await apiStatus('POST', `agents/${id}/inbox`, {payload: text});
         assert(result.status < 300, `message send failed: ${result.status} ${result.body}`);
@@ -939,7 +909,7 @@ async function runNext16Management(input = {}) {
       };
       for (const [key, marker] of [['a', MARKERS.failedA], ['b', MARKERS.failedB],
         ['healthy', MARKERS.healthy], ['running', MARKERS.running]]) {
-        ids[key] = await newAgent(`UI407 ${key}`);
+        ids[key] = await newAgent(`UI-retry ${key}`);
         await send(ids[key], marker);
         if (key === 'healthy') {
           await until(healthyCompleted, completed => completed === true,
@@ -989,7 +959,7 @@ async function runNext16Management(input = {}) {
       assert(!eligible.includes(ids.running), 'running agent is not eligible before activation');
       const foreignEligible = eligible.filter(candidate => ![ids.a, ids.b].includes(candidate));
       if (foreignEligible.length) {
-        observations.push(`#407 foreign eligible agents outside this case: ${foreignEligible.join(', ')}`);
+        observations.push(`retry: foreign eligible agents outside this case: ${foreignEligible.join(', ')}`);
       }
 
       const recorder = recordRequests();
@@ -1034,7 +1004,7 @@ async function runNext16Management(input = {}) {
           await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
           await sleep(400);
           assert.deepEqual(snapshot(), whilePending, 'no extra retry request while a batch is pending');
-          await shot('407-pending-activation-ignored');
+          await shot('retry-pending-activation-ignored');
         } finally {
           releaseHeld();
           await page.unroute(failedPattern, handler);
@@ -1069,7 +1039,7 @@ async function runNext16Management(input = {}) {
             'per-id failure feedback names the exact failed agent id');
           assert(!outcome(feedback, ids.b), 'the recovered agent is not reported as failed');
           assert.equal(await page.locator('#production-management-results').count(), 0, 'no results modal');
-          await shot('407-partial-failure');
+          await shot('retry-partial-failure');
           await until(() => agentStatus(ids.b), status => status === 'idle', 'the non-injected retry recovers to idle');
         }
         const before = writesMatching(recorder, /\/agents\/[^/]+\/retry$/).length;
@@ -1080,19 +1050,18 @@ async function runNext16Management(input = {}) {
         assert.equal(writesTo(recorder, retryPath(ids.b)).length, 1, 'recovered agent is not retried again');
         assert(writesMatching(recorder, /\/agents\/[^/]+\/retry$/).length > before,
           'retry still targets the remaining eligible agent');
-        await shot('407-retry-second-activation');
+        await shot('retry-second-activation');
       } finally { recorder.stop(); }
       for (const id of Object.values(ids)) await terminate(id);
       if (await settingsDialog(page).count()) await closeSettings(page).catch(() => {});
       // The andon this case runs leaves result rows behind; once Settings closes the
       // same region renders as a fixed overlay, so clear it before the next case runs.
-      await clearManagementStatus(page, '#407 teardown');
+      await clearManagementStatus(page, 'retry teardown');
     });
 
-    // ---------------------------------------------------------------- #409
-    await runCase('management #409 committed configuration syncs across two windows while a local draft stays local', async () => {
-      const id = await newAgent('UI409 window sync');
-      const other = await newAgent('UI409 integration owner');
+    await runCase('management committed configuration syncs across two windows while a local draft stays local', async () => {
+      const id = await newAgent('UI-sync window');
+      const other = await newAgent('UI-sync integration owner');
       const second = await context.newPage();
       try {
         await second.goto(appUrl().href);
@@ -1102,16 +1071,16 @@ async function runNext16Management(input = {}) {
         await openAgent(second, id);
         await openLoadout(second, id);
         // No inherited status region may sit in front of the editor's primary action.
-        await clearManagementStatus(page, '#409 setup');
-        await clearManagementStatus(second, '#409 setup, second window');
+        await clearManagementStatus(page, 'sync setup');
+        await clearManagementStatus(second, 'sync setup, second window');
 
         // Committed name propagates without a reload.
         const nameA = field(page, '-name', id);
-        await nameA.fill('UI409 renamed');
+        await nameA.fill('UI-sync renamed');
         await drawer(page).getByRole('button', {name: 'Save name', exact: true}).click();
-        await until(() => field(second, '-name', id).inputValue(), value => value === 'UI409 renamed',
+        await until(() => field(second, '-name', id).inputValue(), value => value === 'UI-sync renamed',
           'committed name appears in the second window without reload');
-        await shot('409-name-cross-window');
+        await shot('sync-name-cross-window');
 
         // Committed model + effort propagate through the canonical configuration write.
         // `{prefix}-configuration` exists only while model selection is `direct`
@@ -1148,26 +1117,26 @@ async function runNext16Management(input = {}) {
           'committed model reaches the second window');
         await until(() => field(second, '-model-effort', id).inputValue(), value => value === effortNext,
           'committed effort reaches the second window');
-        await shot('409-model-cross-window');
+        await shot('sync-model-cross-window');
 
         // Skill membership and skill edits propagate.
-        const skill = `ui409-skill-${Date.now().toString(36)}`;
+        const skill = `ui-sync-skill-${Date.now().toString(36)}`;
         ownedFixtures.skills.push(skill);
         const skillCreated = await apiStatus('POST', 'skills',
-          {name: skill, description: 'UI409 membership', body: 'UI409 skill body'});
+          {name: skill, description: 'UI-sync membership', body: 'UI-sync skill body'});
         assert(skillCreated.status < 300, `skill fixture created, saw ${skillCreated.status} ${skillCreated.body}`);
         const skillAttached = await apiStatus('POST', `agents/${id}/skills/${skill}`);
         assert(skillAttached.status < 300, `skill attach succeeded, saw ${skillAttached.status}`);
         await until(() => drawer(second).innerText(), text => text.includes(skill),
           'attached skill appears in the second window');
         const skillEdited = await apiStatus('PUT', `skills/${skill}`,
-          {description: 'UI409 skill edit detail', body: 'UI409 skill body'});
+          {description: 'UI-sync skill edit detail', body: 'UI-sync skill body'});
         assert(skillEdited.status < 300, `skill edit succeeded, saw ${skillEdited.status}`);
         const detail = drawer(second).locator('.loadout-item-name p.ui-secondary')
-          .filter({hasText: 'UI409 skill edit detail'});
+          .filter({hasText: 'UI-sync skill edit detail'});
         await until(() => detail.count(), count => count === 1,
           'skill edit detail refreshes in the second window Loadout item');
-        await shot('409-skill-edit-cross-window');
+        await shot('sync-skill-edit-cross-window');
         const skillDetached = await apiStatus('DELETE', `agents/${id}/skills/${skill}`);
         assert(skillDetached.status < 300, `skill detach succeeded, saw ${skillDetached.status}`);
         await until(() => drawer(second).innerText(), text => !text.includes(skill),
@@ -1176,27 +1145,27 @@ async function runNext16Management(input = {}) {
         // Integration membership propagates; the disposable definition is created
         // on a different agent and only attached to the window's agent.
         const integration = await api('POST', `agents/${other}/integrations`, {
-          kind: 'http', name: 'UI409 integration', url: 'https://example.com/next16-ui409',
+          kind: 'http', name: 'UI-sync integration', url: 'https://example.com/next16-sync',
           method: 'GET', headers: {}, body_schema: {type: 'object'}, auth_kind: 'none',
-          tool_name: `ui409_tool_${Date.now().toString(36)}`, tool_description: 'UI409 membership only',
+          tool_name: `ui_sync_tool_${Date.now().toString(36)}`, tool_description: 'UI-sync membership only',
         });
         const integrationId = integration && (integration.id || integration.integration_id || integration.int_id);
         if (integrationId) ownedFixtures.integrations.push({owner: other, id: integrationId});
         assert(integrationId, `integration creation returned an id, saw ${JSON.stringify(integration)}`);
         const attached = await apiStatus('POST', `agents/${id}/integrations/${integrationId}/attach`);
         assert(attached.status < 300, `integration attach succeeded, saw ${attached.status}`);
-        await until(() => drawer(second).innerText(), text => text.includes('UI409 integration'),
+        await until(() => drawer(second).innerText(), text => text.includes('UI-sync integration'),
           'attached integration appears in the second window');
         const detached = await apiStatus('DELETE', `agents/${id}/integrations/${integrationId}/attachment`);
         assert(detached.status < 300, `integration detach succeeded, saw ${detached.status}`);
-        await until(() => drawer(second).innerText(), text => !text.includes('UI409 integration'),
+        await until(() => drawer(second).innerText(), text => !text.includes('UI-sync integration'),
           'detached integration disappears in the second window');
-        await shot('409-integration-cross-window');
+        await shot('sync-integration-cross-window');
 
         // Clean commit propagates live: no draft in B, A commits the body and B's
         // field must follow without any goto/reload.
         const editorA = instructionsEditor(page, id);
-        const cleanBody = 'UI409 clean committed from A';
+        const cleanBody = 'UI-sync clean committed from A';
         await field(page, '-instructions', id).click();
         await field(page, '-instructions', id).press('Control+a');
         await page.keyboard.type(cleanBody);
@@ -1205,33 +1174,33 @@ async function runNext16Management(input = {}) {
           'clean body commit persisted');
         await until(() => field(second, '-instructions', id).inputValue(), value => value === cleanBody,
           'clean committed body syncs live into the second window without reload');
-        await shot('409-clean-prompt-live-sync');
+        await shot('sync-clean-prompt-live-sync');
 
         // A local draft in the second window is neither saved nor overwritten by a remote commit.
         const draftB = field(second, '-instructions', id);
         await draftB.click();
         await draftB.press('Control+a');
-        await second.keyboard.type('UI409 local draft only');
+        await second.keyboard.type('UI-sync local draft only');
         await field(page, '-instructions', id).click();
         await field(page, '-instructions', id).press('Control+a');
-        await page.keyboard.type('UI409 committed from A');
+        await page.keyboard.type('UI-sync committed from A');
         await editorA.getByRole('button', {name: 'Apply', exact: true}).click();
-        await until(() => api('GET', `agents/${id}`), saved => saved.system_prompt === 'UI409 committed from A',
+        await until(() => api('GET', `agents/${id}`), saved => saved.system_prompt === 'UI-sync committed from A',
           'commit from window A persisted');
-        assert.equal(await draftB.inputValue(), 'UI409 local draft only',
+        assert.equal(await draftB.inputValue(), 'UI-sync local draft only',
           'remote commit does not overwrite the local draft');
-        assert.equal(await api('GET', `agents/${id}`).then(saved => saved.system_prompt), 'UI409 committed from A');
-        await shot('409-draft-preserved');
+        assert.equal(await api('GET', `agents/${id}`).then(saved => saved.system_prompt), 'UI-sync committed from A');
+        await shot('sync-draft-preserved');
 
         // Reload consistency: the persisted value, not the abandoned draft, is shown.
         await second.reload();
         await surface(second);
         await openAgent(second, id);
         await openLoadout(second, id);
-        assert.equal(await field(second, '-instructions', id).inputValue(), 'UI409 committed from A',
+        assert.equal(await field(second, '-instructions', id).inputValue(), 'UI-sync committed from A',
           'reload shows the committed body');
-        assert.equal(await field(second, '-name', id).inputValue(), 'UI409 renamed');
-        await shot('409-reload-consistent');
+        assert.equal(await field(second, '-name', id).inputValue(), 'UI-sync renamed');
+        await shot('sync-reload-consistent');
       } finally {
         await second.close().catch(() => {});
       }
@@ -1239,8 +1208,7 @@ async function runNext16Management(input = {}) {
       await terminate(other);
     });
 
-    // ---------------------------------------------------------------- #314
-    await runCase('management #314 human full-body skill edit saves, reads back and reaches real use', async () => {
+    await runCase('management human full-body skill edit saves, reads back and reaches real use', async () => {
       const owner = skillFixture.owner || 'ui-next16-scout';
       const host = skillFixture.host || 'ui-fixture-active';
       const skills = await api('GET', 'skills');
@@ -1258,7 +1226,7 @@ async function runNext16Management(input = {}) {
       const hostSkills = await api('GET', `agents/${host}/skills`);
       const hostList = Array.isArray(hostSkills) ? hostSkills : (hostSkills && hostSkills.skills) || null;
       if (!Array.isArray(hostList)) {
-        throw Object.assign(new Error('HARNESS_UNAVAILABLE: #314 cannot read the host skill association'), {code: 'HARNESS_UNAVAILABLE'});
+        throw Object.assign(new Error('HARNESS_UNAVAILABLE: skill edit cannot read the host skill association'), {code: 'HARNESS_UNAVAILABLE'});
       }
       const association = hostList.find(item => item && item.name === skillFixture.name);
       assert(association, `fixture is associated with the seeded host ${host}`);
@@ -1283,45 +1251,45 @@ async function runNext16Management(input = {}) {
       await body.press('Control+a');
       await page.keyboard.type(REWRITTEN_BODY);
       await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
-      await until(() => api('GET', `skills/${skillFixture.name}`), saved => saved.body.includes('UI314-REWRITTEN-BODY'),
+      await until(() => api('GET', `skills/${skillFixture.name}`), saved => saved.body.includes('UI-REWRITTEN-BODY'),
         'rewritten body persisted');
       const after = await api('GET', `skills/${skillFixture.name}`);
       assert.equal(after.created_by_agent_id, owner, 'readback keeps the seeded Scout owner');
-      await shot('314-skill-editor-saved');
+      await shot('skill-editor-saved');
 
-      const target = await newAgent('UI314 use rewritten skill');
+      const target = await newAgent('UI-skill use rewritten');
       const use = await api('POST', `agents/${target}/use_skill`,
         {name: skillFixture.name, inputs: {}, mode: 'isolated'});
       assert(use && use.fork_id, 'use_skill returned a fork');
       const forkId = use.fork_id;
       created.push(forkId);
       await until(() => api('GET', `agents/${forkId}/history?limit=100&order=asc`),
-        rows => Array.isArray(rows) && rows.some(row => textOf(row).includes('UI314-REWRITTEN-BODY')),
+        rows => Array.isArray(rows) && rows.some(row => textOf(row).includes('UI-REWRITTEN-BODY')),
         'the actual fork history carries the rewritten body');
       if (!providerRequests) {
-        throw Object.assign(new Error('HARNESS_UNAVAILABLE: #314 requires a readable provider '
+        throw Object.assign(new Error('HARNESS_UNAVAILABLE: skill edit requires a readable provider '
           + 'request log (providerRequestLog path or providerRequests()); fork-history evidence '
           + 'alone is supplementary and cannot complete the final check'), {code: 'HARNESS_UNAVAILABLE'});
       }
       const logText = await until(providerRequests,
-        text => text.includes('UI314-REWRITTEN-BODY') || text.includes('UI lifecycle next16 rewritten skill'),
+        text => text.includes('UI-REWRITTEN-BODY') || text.includes('UI lifecycle next16 rewritten skill'),
         'scripted provider received the rewritten body (fresh request receipt)');
       // Publish a focused receipt so the artifact carries the evidence the label
       // points at, instead of requiring a reader to scan the whole runner log.
       try {
         const matched = String(logText).split('\n')
-          .filter(line => line.includes('UI314-REWRITTEN-BODY') || line.includes('UI lifecycle next16 rewritten skill'));
-        fs.writeFileSync(path.join(outputDir, 'next16-management-314-provider-requests.jsonl'),
+          .filter(line => line.includes('UI-REWRITTEN-BODY') || line.includes('UI lifecycle next16 rewritten skill'));
+        fs.writeFileSync(path.join(outputDir, 'next16-management-skill-provider-requests.jsonl'),
           matched.slice(-5).join('\n') + '\n');
-        fs.writeFileSync(path.join(outputDir, 'next16-management-314-evidence.json'), JSON.stringify({
-          marker: 'UI314-REWRITTEN-BODY',
+        fs.writeFileSync(path.join(outputDir, 'next16-management-skill-evidence.json'), JSON.stringify({
+          marker: 'UI-REWRITTEN-BODY',
           skill: skillFixture.name,
           fork_id: forkId,
           provider_request_lines: matched.length,
           log_bytes: String(logText).length,
         }, null, 2) + '\n');
       } catch (error) {
-        ownedFixtures.problems.push(`#314 receipt write failed: ${error.message}`);
+        ownedFixtures.problems.push(`skill edit receipt write failed: ${error.message}`);
       }
       await terminate(target);
       // The shared editor is a modal <dialog>; leaving it open intercepts the
@@ -1334,25 +1302,25 @@ async function runNext16Management(input = {}) {
     });
 
     // ------------------------------------------------------ supplemental API
-    await check('management supplemental #303 revival numbering keeps ids and histories separate', async () => {
-      const original = await newAgent('UI303 carl');
+    await check('management supplemental revival numbering keeps ids and histories separate', async () => {
+      const original = await newAgent('UI-revival carl');
       await api('POST', `agents/${original}/terminate`, {});
-      const replacement = await newAgent('UI303 carl');
+      const replacement = await newAgent('UI-revival carl');
       const revived = await api('POST', `agents/${original}/restore`, {});
       assert.equal(revived && revived.restored, true, 'restore reports restored:true');
       const restored = await api('GET', `agents/${original}`);
       assert(/\(1\)$/.test(restored.title), `revived identity gets a numbered title, saw ${restored.title}`);
-      assert.equal((await api('GET', `agents/${replacement}`)).title, 'UI303 carl');
+      assert.equal((await api('GET', `agents/${replacement}`)).title, 'UI-revival carl');
       assert.notEqual(original, replacement);
       await terminate(original);
       await terminate(replacement);
     });
 
-    await check('management supplemental #335 display names admit case-insensitively without merging', async () => {
-      const id = await newAgent('UI335 Alice');
-      const collision = await apiStatus('POST', 'agents', {title: 'ui335 alice'});
+    await check('management supplemental display names admit case-insensitively without merging', async () => {
+      const id = await newAgent('UI-naming Alice');
+      const collision = await apiStatus('POST', 'agents', {title: 'ui-naming alice'});
       assert.equal(collision.status, 409, `case-insensitive collision must be 409, saw ${collision.status}`);
-      assert.equal((await api('GET', `agents/${id}`)).title, 'UI335 Alice', 'spelling preserved');
+      assert.equal((await api('GET', `agents/${id}`)).title, 'UI-naming Alice', 'spelling preserved');
       await terminate(id);
     });
 
@@ -1431,7 +1399,4 @@ module.exports = {
   CONFIRM_ARM_MS,
   CONFIRM_READY_FLOOR_MS,
   confirmArmedAt,
-  // Backwards-compatible names used by earlier wiring notes.
-  runManagement: runNext16Management,
-  cleanupManagement: cleanupNext16Management,
 };

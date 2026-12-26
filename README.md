@@ -38,4 +38,16 @@ root; see [testing standards](TESTING.md) for coverage requirements.
 | [`harness/`](harness/) | Scripted provider, HTTP/SSE client tests, load benchmark |
 
 Use `python3 scripts/check.py plan --base origin/main` to see which checks
-apply to your changes.
+apply to your changes. [CONTRIBUTING.md](CONTRIBUTING.md) has the full checks and
+the pull request flow.
+
+## Feedback
+
+- Bugs and ideas: open an issue.
+- Anything else: z@zer0dot.xyz or [@zer0dots on Twitter](https://x.com/zer0dots).
+- Vulnerabilities: [report them privately](SECURITY.md).
+
+## License
+
+[MIT](LICENSE). Release packages also bundle third-party components under their
+own licenses, listed in each release's notes.

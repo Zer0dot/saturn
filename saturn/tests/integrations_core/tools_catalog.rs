@@ -417,10 +417,7 @@ async fn bubbles_requires_a_public_connector_and_shows_it_before_authorization()
         .unwrap()
         .is_empty());
     for (site, args) in [
-        (
-            "https://test-app.trybubbles.ai/mcp",
-            json!({"slug":"bubbles"}),
-        ),
+        ("https://app.trybubbles.ai/mcp", json!({"slug":"bubbles"})),
         (
             "https://pages.example.org/mcp",
             json!({"slug":"bubbles","bubbles_url":"https://pages.example.org/mcp"}),

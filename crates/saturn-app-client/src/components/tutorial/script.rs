@@ -163,9 +163,14 @@ pub const STEPS: &[Step] = &[
         dismiss: DismissMode::EscOnly,
         advance: Advance::Manual(&[
             act(
-                "Email z@ with feedback",
+                "Email feedback",
                 ActionStyle::Secondary,
                 ActionKind::Url("mailto:z@zer0dot.xyz?subject=Saturn%20feedback"),
+            ),
+            act(
+                "Twitter @zer0dots",
+                ActionStyle::Secondary,
+                ActionKind::Url("https://x.com/zer0dots"),
             ),
             act("Done \u{2192}", ActionStyle::Primary, ActionKind::Complete),
         ]),
@@ -195,5 +200,18 @@ mod tests {
         assert!(auto.auto_due(*min_nodes));
         assert!(auto.auto_due(min_nodes + 1));
         assert!(!Advance::Spawn.auto_due(usize::MAX));
+    }
+
+    #[test]
+    fn the_last_step_offers_both_feedback_contacts_and_an_exit() {
+        let Some(Advance::Manual(actions)) = STEPS.last().map(|s| &s.advance) else {
+            panic!("the last step is manual");
+        };
+        let offers = |kind: ActionKind| actions.iter().any(|a| a.kind == kind);
+        assert!(offers(ActionKind::Url(
+            "mailto:z@zer0dot.xyz?subject=Saturn%20feedback"
+        )));
+        assert!(offers(ActionKind::Url("https://x.com/zer0dots")));
+        assert!(offers(ActionKind::Complete));
     }
 }

@@ -2,10 +2,10 @@
 name = "saturn-harness"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 
-# Third cargo root, deliberately outside both OSS units (the `saturn/` runtime
-# and the root `crates/` workspace) so it drops from either subtree split.
+# Third cargo root, independent of the `saturn/` runtime and the root workspace.
 # It must never depend on `saturn` — talk to the runtime over HTTP only.
 [workspace]
 

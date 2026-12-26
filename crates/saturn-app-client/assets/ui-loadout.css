@@ -50,7 +50,7 @@
 .saturn-ui .loadout-name-field > .loadout-field { flex: 1; min-width: 0; }
 .saturn-ui .loadout-name-field > .ui-button { flex: none; align-self: flex-end; margin-bottom: 14px; }
 
-/* Collapsible Loadout sections (#466). Body motion reuses .ui-shell-branch-body. */
+/* Collapsible Loadout sections. Body motion reuses .ui-shell-branch-body. */
 .saturn-ui .loadout-disclosure { border-bottom: 1px solid var(--ui-divider); }
 .saturn-ui .loadout-panel h3.loadout-disclosure-heading { margin: 0; font: inherit; }
 .saturn-ui .loadout-disclosure-toggle { width: 100%; min-height: 45px; display: flex; align-items: center; gap: 8px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text); font: 600 13px var(--ui-font); text-align: left; cursor: pointer; }

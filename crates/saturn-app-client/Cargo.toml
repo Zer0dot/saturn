@@ -3,6 +3,7 @@ name = "saturn-app-client"
 version = "0.1.0"
 authors = ["zer0dot <zer0dot.dev@gmail.com>"]
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 dioxus = { version = "0.7.9", default-features = false, features = ["launch", "logger", "lib"] }

@@ -15,12 +15,7 @@
 # `saturn update` pulls, so only selfhost-promote.yml moves it, to the
 # published self-host release's image.
 #
-# Caveats:
-#   - The ghcr package is PUBLIC (self-host installs pull it anonymously) even
-#     though this repo is private — don't flip it back without breaking them.
-#   - ubuntu-24.04-arm (the arm64 build leg) is a paid-plan runner on private
-#     repos; without that entitlement the leg never starts and every dependent
-#     job (merge, and the self-host release calling this workflow) stalls.
+# The ghcr package must stay PUBLIC: self-host installs pull it anonymously.
 
 name: tenant-image
 

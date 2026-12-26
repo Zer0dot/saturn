@@ -392,7 +392,7 @@ class NativeBuilds(unittest.TestCase):
         self.assertFalse(checks.affected(['crates/saturn-app-client/src/lib.rs'], root)['isolation'])
 
     def test_check_runtime_records_the_saturn_root_and_its_path_dependencies(self):
-        # Review round 5: `check.py runtime` runs cargo in saturn/, so it must be read like shell
+        # `check.py runtime` runs cargo in saturn/, so it must be read like shell
         # cargo there: the root, every package it reaches by path, and no repo cargo configuration.
         saturn = (ROOT / 'saturn/Cargo.toml').read_text().replace(
             '[dependencies]\n', '[dependencies]\nsaturn-app-server = { path = "../crates/saturn-app-server" }\n', 1)
@@ -453,7 +453,7 @@ class NativeBuilds(unittest.TestCase):
         self.assertTrue(checks.affected(['harness/src/lib.rs'], root)['isolation'])
 
     def test_reviewed_writes_defaults_and_cargo_outputs_are_accepted(self):
-        # The shapes today's scripts use for the rules added in round 4.
+        # The shapes the repo's scripts use.
         script = ("set -euo pipefail\nTMP=$(mktemp -d)\n"
                   "trap 'rm -f \"$TMP/caddy.tar.gz\" \"$TMP/caddy\"; rmdir \"$TMP\"' EXIT\n"
                   "curl -fsSL https://example.com/caddy.tar.gz -o \"$TMP/caddy.tar.gz\"\n"
@@ -603,7 +603,7 @@ class NativeBuilds(unittest.TestCase):
                 ("2: dynamic Python __import__", "def main():\n    __import__('subprocess').run(['make'])\n", []),
                 ("1: json.py beside the script shadows a standard-library module", "import json\ndef main():\n    pass\n",
                  [('docker/tests/json.py', '')]),
-                # Round 4, gap 7: modules the standard library imports itself resolve beside the script too.
+                # Modules the standard library imports itself resolve beside the script too.
                 ("1: signal.py beside the script shadows a standard-library module", "def main():\n    pass\n",
                  [('docker/tests/signal.py', "import subprocess\nsubprocess.run(['cargo', 'build'])\n")]),
                 ("1: threading beside the script shadows a standard-library module", "def main():\n    pass\n",
@@ -612,7 +612,7 @@ class NativeBuilds(unittest.TestCase):
             ('scripts/check.py:1: selectors.py beside the script shadows a standard-library module',
              steps.format('python3 scripts/check.py runtime lint-unit'),
              [('scripts/check.py', (ROOT / 'scripts/check.py').read_text()), ('scripts/selectors.py', '')]),
-            # Round 4, gap 1: a `:-` default sets a new value; only CARGO_HOME/RUSTUP_HOME under $HOME may.
+            # A `:-` default sets a new value; only CARGO_HOME/RUSTUP_HOME under $HOME may.
             ('export other than allowed assignments',
              block.format('export RUSTC_WRAPPER="${RUSTC_WRAPPER:-tools/b.sh}"; cargo build -p saturn-supervisor'), workspace),
             ('assignment to BASH_ENV', block.format('BASH_ENV="${BASH_ENV:-tools/b.sh}" bash tools/ok.sh'),
@@ -624,25 +624,25 @@ class NativeBuilds(unittest.TestCase):
             ('assignment to RUSTUP_TOOLCHAIN',
              block.format('RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}" cargo build -p saturn-supervisor'), []),
             ('assignment to CARGO_HOME', block.format('CARGO_HOME="${CARGO_HOME:-tools}" cargo build -p saturn-supervisor'), []),
-            # Gap 2: unquoted brace and glob characters expand.
+            # Unquoted brace and glob characters expand.
             ('non-literal cargo argument', block.format('cargo test -p saturn-supervisor {--workspace,}'), []),
             ('non-literal cargo argument', block.format('cargo test -p saturn-supervisor {-p,saturn-app-server}'), []),
             ('non-literal cargo argument', block.format('mkdir -p ./--workspace\n          cargo test -p saturn-supervisor ?-workspace'), []),
             ('tar argument that may expand to an option',
              block.format('TMP=$(mktemp -d)\n          tar -xzf "$TMP/a.tar.gz" -C "$TMP" {-I,zstd}'), []),
             ('program from a variable or substitution', steps.format('carg? build -p saturn-app-server'), []),
-            # Gap 3: operators that evaluate a subscript or arithmetic.
+            # Operators that evaluate a subscript or arithmetic.
             ('test -v/-R (evaluates a subscript)', block.format("test -v 'x[$(bash tools/b.sh)]'"), workspace),
             ('[ -v/-R (evaluates a subscript)', block.format("[ -v 'x[$(bash tools/b.sh)]' ]"), workspace),
             ('[[ -v (evaluates a subscript)', block.format("[[ -v 'x[$(bash tools/b.sh)]' ]]"), workspace),
             ('[[ -eq of an operand other than a literal integer', block.format('[[ $SATURN_X -eq 0 ]]'), []),
-            # Gap 4: rm/rmdir only outside the checkout; sysctl only the reviewed key.
+            # rm/rmdir only outside the checkout; sysctl only the reviewed key.
             ('rm of a path inside the checkout or unknown',
              block.format('rm saturn/Cargo.toml\n          cd saturn || exit 1\n          cargo build'), []),
             ('rm of a path inside the checkout or unknown', block.format('rm -rf "$DIR"'), []),
             ('rmdir of a path inside the checkout or unknown', block.format('rmdir saturn/src'), []),
             ('sysctl other than', block.format("sudo sysctl -w kernel.core_pattern='|/tmp/x'"), []),
-            # Gap 5: no write over a program the grammar trusts by name.
+            # No write over a program the grammar trusts by name.
             ('install over allow-listed program git from outside a mktemp directory',
              block.format('sudo install -m 755 tools/b.sh /usr/local/bin/git\n          git rev-parse HEAD'), workspace),
             ('install over allow-listed program bash from outside a mktemp directory',
@@ -650,7 +650,7 @@ class NativeBuilds(unittest.TestCase):
             ('curl -o writes outside a mktemp directory', steps.format('curl -fsSL https://example.com/x -o /usr/local/bin/git'), []),
             ('tar -C writes outside a mktemp directory',
              block.format('TMP=$(mktemp -d)\n          tar -xzf "$TMP/a.tar.gz" -C /usr/local/bin git'), []),
-            # Gap 6: SATURN_/RTK_ values name executables tests and the Python entries run.
+            # SATURN_/RTK_ values name executables tests and the Python entries run.
             ('env entry SATURN_RTK_TEST_BIN names a path inside the checkout or an expansion',
              "    env:\n      SATURN_RTK_TEST_BIN: ../tools/b.sh\n    steps:\n      - run: true\n", workspace),
             ('env entry SATURN_RTK_TEST_BIN names a path inside the checkout or an expansion',

@@ -24,7 +24,7 @@ pub fn capabilities(node: &AgentNode) -> AgentCapabilities {
         favorite: visible(node) && !node.id.starts_with("local-"),
         // Root enables after the management controller is mounted.
         avatar: false,
-        // No approved subtree Delete/Restore or per-user sync API.
+        // Subtree delete/restore and per-user sync are not offered here.
         delete: false,
     }
 }

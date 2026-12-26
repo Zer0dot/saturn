@@ -12,7 +12,7 @@ Shared pages, apps and approved comments through Bubbles' remote MCP server. On 
 ## Connect
 
 1. Sign in to Bubbles. Arrived via a one-time sign-in link → add a passkey or connect GitHub before authorizing an app.
-2. Ask your agent to install `bubbles`. Default: the **invite-only preview** `https://test-app.trybubbles.ai/mcp`. Another trusted site: pass `bubbles_url` from **Connect your AI**, an exact public `https://host.domain/mcp` with no port.
+2. Ask your agent to install `bubbles`. Default: `https://app.trybubbles.ai/mcp`. Another trusted site: pass `bubbles_url` from **Connect your AI**, an exact public `https://host.domain/mcp` with no port.
 3. Compare the displayed host with your trusted site. **Authorize** → check the Bubbles site, account and return address → **Allow**.
 4. Ask the agent to call `list_bubbles` (no changes; empty is valid). For a named Bubble, `list_comments` with `status: "work"` lists approved and in-progress requests. Viewers cannot read comments; only owners and editors change work status.
 

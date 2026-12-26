@@ -285,13 +285,13 @@ mod ask_user_state_tests {
         };
         let mut state = AskUserState::default();
         assert!(!state.upsert_for_user(approval(None), Some("alice")));
-        assert!(!state.upsert_for_user(approval(Some("alice")), Some("alice")));
+        assert!(!state.upsert_for_user(approval(Some("bob")), Some("alice")));
         assert!(state.upsert_for_user(approval(Some("alice")), Some("alice")));
         let refresh = state.begin_refresh(Some("alice"));
         state.reconcile_refresh(refresh, vec![approval(Some("alice"))], Some("alice"));
         assert_eq!(state.questions_for_user(Some("alice")).len(), 1);
         assert!(!state.claim_submit("approval"));
-        assert!(state.claim_tool_approval("approval", "alice").is_none());
+        assert!(state.claim_tool_approval("approval", "bob").is_none());
         let (agent, revision) = state.claim_tool_approval("approval", "alice").unwrap();
         assert_eq!(agent, "agent-1");
         assert!(state.claim_tool_approval("approval", "alice").is_none());
@@ -307,7 +307,7 @@ mod ask_user_state_tests {
     #[test]
     fn live_asks_route_only_to_the_target_user_and_deduplicate() {
         let mut state = AskUserState::default();
-        assert!(!state.upsert_for_user(question("foreign", Some("alice")), Some("alice")));
+        assert!(!state.upsert_for_user(question("foreign", Some("bob")), Some("alice")));
         assert!(state.pending.is_empty());
 
         assert!(state.upsert_for_user(question("mine", Some("alice")), Some("alice")));
@@ -335,7 +335,7 @@ mod ask_user_state_tests {
             vec![
                 question("existing", None),
                 question("from-rest", Some("alice")),
-                question("foreign-rest", Some("alice")),
+                question("foreign-rest", Some("bob")),
             ],
             Some("alice"),
         );
@@ -385,7 +385,7 @@ mod ask_user_state_tests {
 
         assert!(state.sync_user(None));
         assert!(state.pending.is_empty());
-        assert!(state.sync_user(Some("alice")));
+        assert!(state.sync_user(Some("bob")));
         state.reconcile_refresh(
             alice_refresh,
             vec![question("alice-from-rest", Some("alice"))],
@@ -393,13 +393,13 @@ mod ask_user_state_tests {
         );
         assert!(state.pending.is_empty());
 
-        let alice_refresh = state.begin_refresh(Some("alice"));
+        let bob_refresh = state.begin_refresh(Some("bob"));
         state.reconcile_refresh(
-            alice_refresh,
-            vec![question("alice-from-rest", Some("alice"))],
-            Some("alice"),
+            bob_refresh,
+            vec![question("bob-from-rest", Some("bob"))],
+            Some("bob"),
         );
-        assert_eq!(state.pending[0].callback_id, "alice-from-rest");
+        assert_eq!(state.pending[0].callback_id, "bob-from-rest");
     }
 
     #[test]

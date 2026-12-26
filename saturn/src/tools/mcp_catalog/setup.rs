@@ -52,7 +52,7 @@ pub(crate) fn guide(entry: &CatalogEntry) -> Option<Value> {
                 "self_hosted_only":true,
                 "server":remote.url,
                 "before_install": if slug == "bubbles" {
-                    "Confirm the invite-only preview or a trusted Connect your AI public /mcp URL. Never use a private link. Account-wide access includes permitted edits. One-time link users must add a passkey or connect GitHub first."
+                    "Confirm app.trybubbles.ai or a trusted Connect your AI public /mcp URL. Never use a private link. Account-wide access includes permitted edits. One-time link users must add a passkey or connect GitHub first."
                 } else {
                     "Use the account you intend to connect. Explain the suggested read access. No existing Cloud client needed: install first so Saturn can show the exact redirect URI."
                 },

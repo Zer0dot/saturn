@@ -3,16 +3,10 @@
 @source not "./assets/tailwind.css";
 
 /*
- * Saturn theme overrides. Phase 1 (token pass) of the Saturn redesign —
- * remaps the gray scale to Saturn surfaces, warms the blue scale toward
- * sky-tones for chat accents, swaps the radius scale to 2px-flat, and
- * loads Inter Tight + JetBrains Mono.
- *
- * Deliberately conservative: existing `bg-blue-500 text-white` buttons
- * stay legible (blue → deeper sky, not gold), so we don't have to retouch
- * every button in one go. Explicit Saturn gold/amber accents land in
- * later phases via the new `bg-gold` / `text-cream` / `border-amber`
- * utilities introduced below.
+ * Saturn theme overrides: remaps the gray scale to Saturn surfaces, warms the
+ * blue scale toward sky tones for chat accents (still legible under white
+ * text) and flattens the radius scale. `bg-gold`, `text-cream` and
+ * `border-amber` are the explicit Saturn accents.
  *
  * Source vars (--bg, --gold, etc.) live in assets/main.css :root for use
  * in inline `style:` attrs and the SVG canvas; this file only exposes
@@ -97,7 +91,7 @@
      * "danger" affordance — Saturn voice for *errors* is amber-hot, but
      * Saturn has no "destructive action" token of its own, and folding red
      * into the warm palette makes Delete/Disconnect/Stop indistinguishable
-     * from primary actions. See /parallel-audit pass 1 for the rationale.
+     * from primary actions.
      */
     --color-red-200: #ffc89a;
     --color-red-300: #ffb070;
@@ -138,13 +132,9 @@
     --color-yellow-500: #cf8830;
 
     /*
-     * Purple scale → sky (cool/info). Originally remapped to amber so the
-     * questions UI's purple "ask" character would carry through, but
-     * /parallel-audit caught the downstream collision: schedule badges
-     * (one-shot/recurring) and files-panel "Jump to message" chips also
-     * use purple as neutral metadata — turning them amber made them visually
-     * compete with the questions CTA. Purple is now the cool/info voice;
-     * the questions panel opts into amber explicitly via Saturn tokens.
+     * Purple scale → sky (cool/info): schedule badges and "Jump to message"
+     * chips use purple as neutral metadata and must not compete with the amber
+     * questions CTA, which opts into amber through Saturn tokens.
      */
     --color-purple-200: #b8c5d6;
     --color-purple-300: #a0b4cc;

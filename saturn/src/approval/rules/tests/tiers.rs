@@ -439,10 +439,7 @@ fn bubbles_install_judges_the_public_host_and_withholds_private_links() {
         other => panic!("{other:?}"),
     };
     let public = subject(&json!({"slug":"bubbles"}));
-    assert!(
-        public.contains("https://test-app.trybubbles.ai/mcp"),
-        "{public}"
-    );
+    assert!(public.contains("https://app.trybubbles.ai/mcp"), "{public}");
     let mut args = json!({"slug":"bubbles","bubbles_url":"https://bubbles.example.org/mcp"});
     assert!(subject(&args).contains("https://bubbles.example.org/mcp"));
     args["bubbles_url"] = json!("https://bubbles.example.org/mcp/bub_sensitive");

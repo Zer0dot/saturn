@@ -2,11 +2,11 @@ use super::{CatalogEntry, RemoteCatalogPart};
 use crate::mcp::remote::net;
 use serde_json::json;
 
-const PREVIEW: &str = "https://test-app.trybubbles.ai/mcp";
+const DEFAULT_URL: &str = "https://app.trybubbles.ai/mcp";
 
 pub(crate) fn install_url(args: &serde_json::Value) -> Result<String, String> {
     match args.get("bubbles_url") {
-        None => Ok(PREVIEW.into()),
+        None => Ok(DEFAULT_URL.into()),
         Some(value) => validated_url(value.as_str().unwrap_or_default()),
     }
 }
@@ -15,13 +15,13 @@ pub(super) fn entry() -> CatalogEntry {
     CatalogEntry {
         slug: "bubbles".into(),
         name: "Bubbles".into(),
-        description: "Self-hosted Saturn only. Work on shared pages, apps and approved comments on demand. Defaults to the invite-only test-app.trybubbles.ai preview. Only override bubbles_url for another trusted site. OAuth grants account-wide access within existing roles.".into(),
+        description: "Self-hosted Saturn only. Work on shared pages, apps and approved comments on demand. Defaults to app.trybubbles.ai. Only override bubbles_url for another trusted site. OAuth grants account-wide access within existing roles.".into(),
         tags: vec!["collaboration".into(), "pages".into(), "mcp".into()],
         verified_at: String::new(),
         watcher: None,
         http_integration: None,
         remote_mcp: Some(RemoteCatalogPart {
-            url: PREVIEW.into(),
+            url: DEFAULT_URL.into(),
             oauth_guide: json!({
                 "steps": [
                     "Check the host against Connect your AI on your trusted Bubbles site. Do not proceed if it differs.",

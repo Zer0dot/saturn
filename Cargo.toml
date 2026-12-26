@@ -15,6 +15,7 @@ exclude = ["saturn"]
 version = "0.2.1"
 authors = ["zer0dot <zer0dot.dev@gmail.com>"]
 edition = "2021"
+license = "MIT"
 
 [profile.release]
 opt-level = "z"       # Optimize for binary size

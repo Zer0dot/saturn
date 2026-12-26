@@ -12,7 +12,6 @@ use saturn::skills::index::reindex_skills;
 use saturn::skills::models::SaturnSidecar;
 use saturn::skills::run::{spawn_skill_fork, SkillForkParams};
 use saturn::skills::{ownership, storage};
-use saturn::tools::{execute_tool, ToolContext};
 use serde_json::json;
 use std::path::Path;
 use tempfile::TempDir;
@@ -525,43 +524,37 @@ fn authoring_tool_schemas_publish_file_body_options() {
 }
 
 #[tokio::test]
-async fn canonical_parallel_audit_body_file_sync_is_byte_exact() {
-    if std::env::var_os("SATURN_VALIDATE_CANONICAL_PARALLEL_AUDIT").is_none() {
-        eprintln!("SKIP: set SATURN_VALIDATE_CANONICAL_PARALLEL_AUDIT=1");
-        return;
-    }
-    let shared = Path::new("/data/workspace/shared");
-    let source = shared.join("canvas-skills/skills/parallel-audit/SKILL.md");
-    assert!(
-        source.is_file(),
-        "canonical parallel-audit source is absent"
-    );
-    let source_bytes = std::fs::read(&source).unwrap();
-    let expected = fixture_body(&source_bytes);
-
+async fn shared_body_file_sync_is_byte_exact() {
     let (rig, author) = authoring().await;
+    let source = rig
+        .shared
+        .path()
+        .join("canvas-skills/skills/upstream/SKILL.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let source_bytes =
+        "---\nname: upstream\ndescription: d\n---\n\n# Caf\u{e9} \u{2192}\n\n---\n  trailing  \n\n"
+            .as_bytes();
+    std::fs::write(&source, source_bytes).unwrap();
+    let expected = fixture_body(source_bytes);
+
     let create = json!({
-        "name": "parallel-audit",
-        "description": "Canonical synchronization test target.",
+        "name": "synced",
+        "description": "Shared synchronization test target.",
         "body": "stale",
         "force": true
     });
     rig.run(&author, "create_skill", create).await.ok();
-    let ctx = ToolContext {
-        shared_dir: Some(shared),
-        ..rig.ctx(&author)
-    };
     let update = json!({
-        "name": "parallel-audit",
+        "name": "synced",
         "body_file": source,
         "strip_yaml_frontmatter": true
     });
-    let updated = execute_tool(&ctx, "update_skill", &update).await.ok();
+    let updated = rig.run(&author, "update_skill", update).await.ok();
     assert_eq!(updated["status"], "updated");
 
-    assert_eq!(rig.body("parallel-audit").as_bytes(), expected);
+    assert_eq!(rig.body("synced").as_bytes(), expected);
     let read = rig
-        .run(&author, "read_skill", json!({"name": "parallel-audit"}))
+        .run(&author, "read_skill", json!({"name": "synced"}))
         .await
         .ok();
     assert_eq!(read["body"].as_str().unwrap().as_bytes(), expected);

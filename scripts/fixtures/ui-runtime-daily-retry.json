@@ -1,12 +1,4 @@
 {
-  "source_head": "4bd385d10c6a2453b734c019edbc4f03c2d990f2",
-  "run_id": 40623116848,
-  "artifact_id": 12788812350,
-  "history_seqs": [
-    466,
-    467
-  ],
-  "continuation_source": "saturn/src/executor/utilities.rs::ensure_trailing_user",
   "messages": [
     {
       "role": "user",

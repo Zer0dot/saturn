@@ -1,7 +1,7 @@
 # Probe fixtures
 
 `pre-user-store/` is a canvas database (as a text dump) and its skills directory,
-written by the runtime at fa1772e7, before the user store existed. It holds one
+written by a runtime that predates the user store. It holds one
 user, one provider key, one GitHub token and one skill; the secrets are fake and
 sealed under the public test key in `two_runtime_probe.py`.
 

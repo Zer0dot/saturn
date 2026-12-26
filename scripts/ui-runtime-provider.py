@@ -456,7 +456,7 @@ class Provider(BaseHTTPRequestHandler):
                         CONTROLS_MARKER] if marker in prior), '')
         if not body and any(message.get('role') == 'system'
                             and '[SKILL EXECUTION: ui-next16-generated]' in str(message.get('content', ''))
-                            and 'UI314-REWRITTEN-BODY.' in str(message.get('content', ''))
+                            and 'UI-REWRITTEN-BODY.' in str(message.get('content', ''))
                             for message in messages):
             body = 'UI lifecycle next16 rewritten skill.'
         if compaction:

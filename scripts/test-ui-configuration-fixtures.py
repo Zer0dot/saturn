@@ -55,7 +55,7 @@ class ConfigurationFixtureTests(unittest.TestCase):
             with sqlite3.connect(self.store) as store:
                 row = store.execute('SELECT name,description,source_dir,created_by_agent_id,created_at,updated_at,'
                                     'created_by_canvas FROM skills').fetchone()
-            self.assertEqual(row[:4], (SEED.SCOUT_SKILL, 'UI314 generated rewrite fixture', SEED.SCOUT_SKILL, SEED.SCOUT_OWNER))
+            self.assertEqual(row[:4], (SEED.SCOUT_SKILL, 'Generated rewrite fixture', SEED.SCOUT_SKILL, SEED.SCOUT_OWNER))
             self.assertEqual(row[6], 'default')
             attachment = db.execute('SELECT agent_id,skill_name,attached_by,use_count FROM agent_skills').fetchone()
             self.assertEqual(attachment, (SEED.SCOUT_PARENT, SEED.SCOUT_SKILL, 'scout', 0))

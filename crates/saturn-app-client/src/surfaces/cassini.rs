@@ -98,7 +98,7 @@ pub(super) fn CassiniOrbit(
                     stop { offset: "100%", stop_color: "#f4c977", stop_opacity: "0" }
                 }
             }
-            // Retain the avatar's existing viewport/layout; map the approved 51px rings into it.
+            // Retain the avatar's existing viewport/layout; map the 51px rings into it.
             g { transform: if planet { "" } else { "translate(36 30) scale(0.7058823529411765)" },
                 if front != Some(true) { {ring(&id, false, planet)} }
                 if planet {

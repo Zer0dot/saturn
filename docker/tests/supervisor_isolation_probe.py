@@ -512,7 +512,7 @@ def channels(a, b):
 
 
 def sandbox(a, b, client):
-    """IPC (#498) and loopback: one canvas's sandbox reaches nothing of another's."""
+    """IPC and loopback: one canvas's sandbox reaches nothing of another's."""
     two.make_core_ipc()
     two.ipc_isolation(a, b)
     status = sup.status_of(client)

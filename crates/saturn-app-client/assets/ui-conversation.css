@@ -280,7 +280,6 @@
 .saturn-ui .ui-conversation .cv-older-asks { margin:0 0 12px; }
 
 .saturn-ui .cv-composer { position: relative; }
-/* Principal Dave demo index.html@7ac10c28: reversed shelf + inline amber token. */
 .saturn-ui .cv-command-menu { position:absolute; bottom:calc(100% + 10px); left:0; right:0; z-index:12; display:flex; flex-direction:column; max-height:min(252px,calc(100dvh - 175px)); padding:7px; overflow:hidden; border:1px solid #3b3832; border-radius:11px; background:#151617; box-shadow:none; }
 .saturn-ui .cv-command-heading { flex:none; background:#151617; padding:7px 10px; color:#888278; font-size:10px; }
 .saturn-ui .cv-command-options { min-height:0; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#49453d transparent; }

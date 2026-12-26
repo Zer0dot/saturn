@@ -245,7 +245,7 @@ def main():
               'guest_cpus': 2, 'guest_mem_mib': 4096, 'data_size_gib': 8,
               'host_free_before_bytes': shutil.disk_usage('/tmp').free,
               'status': 'started', 'phases': [],
-              'limitations': ['Controlled disposable fixture; zer0dot affected boot remains unmeasured.',
+              'limitations': ['Controlled disposable fixture; the affected host itself remains unmeasured.',
                               'Source overlay/reseal is restricted to this new disposable cache.',
                               'Guest resources differ from the reported 8 CPU/16000 MiB/60 GiB host.']}
     def run(*command, timeout=240, extra=None):

@@ -329,8 +329,7 @@
 .saturn-ui .ui-shell-scroll-boundary[data-open=false]::before, .saturn-ui .ui-shell-scroll-boundary[data-open=false]::after { opacity: 0; }
 .saturn-ui .ui-shell-tree-node[data-scroll=true] > .ui-shell-branch-body > .ui-shell-branch-inner { max-height: clamp(105px,calc(100cqh - 455px),340px); overflow-y: auto; overscroll-behavior-y: auto; scrollbar-width: none; }
 
-/* Settings is an approved product entry absent from the static demo, not a
-   hidden shortcut: username+gear expanded, explicit gear target in the rail. */
+/* Username plus gear when expanded; the rail keeps only the gear target. */
 .saturn-ui .ui-shell-user { padding: 4px 5px; gap: 9px; cursor: default; }
 .saturn-ui .ui-shell-user-gear { display: grid; place-items: center; margin-left: auto; flex: 0 0 28px; width: 28px; height: 28px; padding: 0; border-radius: 5px; font-size: 16px; color: #918c84; }
 .saturn-ui .ui-shell-rail .ui-shell-user :is(.ui-shell-user-avatar,.ui-shell-label) { display: none; }
@@ -354,7 +353,7 @@
 .saturn-ui .ui-inline-confirm-label{display:inline-grid;text-align:center}
 .saturn-ui .ui-inline-confirm-label>span{grid-area:1/1;transition:opacity .16s ease}
 @media(prefers-reduced-motion:reduce){.saturn-ui .ui-inline-confirm-label>span{transition:none}}
-/* Loadout drawer sections (#466): scroll end fades and the unapplied footer pinned
+/* Loadout drawer sections: scroll end fades and the unapplied footer pinned
    to the drawer bottom (absolute to the scroll frame, so it neither scrolls nor
    shifts the sections; the content reserves room while it is shown). */
 .saturn-ui .ui-shell-loadout-edges { flex: 1; min-height: 0; display: flex; flex-direction: column; --ui-panel: #111213; }
@@ -362,10 +361,10 @@
 .saturn-ui .ui-shell-loadout .loadout-apply-footer { position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 15px; background: #111213; }
 .saturn-ui .ui-shell-loadout-scroll:has(.loadout-apply-footer[data-open=true]) .ui-shell-scroll-content { padding-bottom: 64px; }
 .saturn-ui .ui-shell-loadout-edges:has(.loadout-apply-footer[data-open=true])::after { bottom: 57px; }
-/* Agent switch glass (PR5). Level/filters are inline; nothing slides. */
+/* Agent switch glass. Level/filters are inline; nothing slides. */
 .saturn-ui .ui-switch-glass { position: absolute; z-index: 10; top: 0; right: 0; bottom: 0; left: var(--ui-shell-content-start); pointer-events: none; overflow: hidden; visibility: hidden; background: rgba(236,230,220,calc(.035 * var(--ui-switch-level,0))); box-shadow: inset 1px 0 0 rgba(255,255,255,calc(var(--ui-switch-level,0) * .09)), inset 0 1px 0 rgba(255,255,255,calc(var(--ui-switch-level,0) * .06)); }
 .saturn-ui .ui-switch-glass[data-active=true] { visibility: visible; }
-/* The rail sits above the glass while it covers, so a narrow overlay rail closes crisp over a static glass (#464 rail-edge deviation). Not while the drawer is open: its scrim must keep covering the rail. */
+/* The rail sits above the glass while it covers, so a narrow overlay rail closes crisp over a static glass. Not while the drawer is open: its scrim must keep covering the rail. */
 .saturn-ui .ui-shell:not(.ui-shell-loadout-open):has(.ui-switch-glass[data-active=true]) .ui-shell-sidebar { z-index: 11; }
 .saturn-ui .ui-switch-glass[data-hole=true] { -webkit-mask: linear-gradient(#000 0 0), var(--ui-switch-hole); -webkit-mask-composite: source-out; mask: linear-gradient(#000 0 0), var(--ui-switch-hole); mask-composite: subtract; }
 .saturn-ui .ui-switch-sheen { position: absolute; inset: 0; opacity: var(--ui-switch-level,0); background: radial-gradient(140% 70% at 50% 0%, rgba(255,255,255,.07), rgba(255,255,255,.02) 45%, transparent 70%); }

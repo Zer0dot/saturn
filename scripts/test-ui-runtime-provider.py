@@ -852,7 +852,7 @@ class ToolWireTest(unittest.TestCase):
             try:
                 with provider.DAILY_RETRY_LOCK:
                     provider.MANAGEMENT_RETRY_ATTEMPTS.clear()
-                def request(marker, system='UI314-REWRITTEN-BODY'):
+                def request(marker, system='UI-REWRITTEN-BODY'):
                     connection = http.client.HTTPConnection(*server.server_address, timeout=5)
                     try:
                         connection.request('POST', '/v1/chat/completions', json.dumps({'model':'mock', 'stream':False,
@@ -879,12 +879,12 @@ class ToolWireTest(unittest.TestCase):
                     self.assertEqual(request('UI lifecycle next16 management running.')[0], 200)
                     self.assertEqual([call.args for call in delay.call_args_list], [(25,), (25,)])
                 seed = ('[SKILL EXECUTION: ui-next16-generated]\n--- PROCEDURE ---\n'
-                        'UI314-REWRITTEN-BODY. Human rewrite of the full skill body.\nSecond line survives.')
+                        'UI-REWRITTEN-BODY. Human rewrite of the full skill body.\nSecond line survives.')
                 self.assertEqual(request('Execute the skill now.', system=seed)[0], 200)
                 self.assertEqual(request('Ordinary non-fixture request.')[0], 400)
                 rows = [json.loads(line) for line in Path(server.request_log).read_text().splitlines()]
                 self.assertEqual(len(rows), 20)
-                self.assertTrue(all(row['request']['messages'][0]['content'] == 'UI314-REWRITTEN-BODY' for row in rows[:-1]))
+                self.assertTrue(all(row['request']['messages'][0]['content'] == 'UI-REWRITTEN-BODY' for row in rows[:-1]))
                 for start in [0, 5, 11]:
                     self.assertTrue(all(row['request'] == rows[start]['request']
                                         for row in rows[start:start + 4]))

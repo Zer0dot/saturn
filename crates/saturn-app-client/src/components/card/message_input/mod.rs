@@ -1142,7 +1142,7 @@ mod tests {
         let mut other_agent = q("other-agent");
         other_agent.agent_id = "b".into();
         let mut other_user = q("other-user");
-        other_user.target_user = Some("alice".into());
+        other_user.target_user = Some("bob".into());
 
         let pending = vec![mine, other_agent, other_user];
         let routed = questions_for_chat(&pending, "a", Some("alice"));
@@ -1151,7 +1151,7 @@ mod tests {
         assert!(questions_for_chat(&pending, "b", Some("alice"))
             .iter()
             .any(|question| question.callback_id == "other-agent"));
-        assert!(questions_for_chat(&pending, "a", Some("alice"))
+        assert!(questions_for_chat(&pending, "a", Some("bob"))
             .iter()
             .any(|question| question.callback_id == "other-user"));
     }

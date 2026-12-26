@@ -6,13 +6,13 @@
 # One dispatch = the whole release: image (fresh saturn-tenant build, release
 # tag only) → test → build (in the pinned glibc-floor container) → smoke (boots
 # the real artifact against the NEW image on a KVM-capable runner) + changelog
-# (git-cliff over commits since the last selfhost-v* monorepo tag) → publish.
-# Publishing creates a DRAFT GitHub Release on the SEPARATE public repo
+# (git-cliff over commits since the last selfhost-v* tag) → publish.
+# Publishing creates a DRAFT GitHub Release on the separate release repo
 # (Zer0dot/saturn-selfhost) via the SELFHOST_RELEASE_PAT secret — review the
 # generated notes (edit them in the UI, but don't publish there), then publish
-# with selfhost/publish-release.py. This monorepo stays
-# private; the release repo carries install.sh + assets. The monorepo gets
-# tag selfhost-v<version> at publish — the next changelog's anchor.
+# with selfhost/publish-release.py. The release repo carries install.sh +
+# assets; this repo gets tag selfhost-v<version> at publish — the next
+# changelog's anchor.
 #
 # This workflow never moves :latest (what `saturn update` pulls). One command
 # publishes the draft and moves :latest to the release image (the publish job
@@ -90,7 +90,7 @@ jobs:
             exit 1
           fi
           if git ls-remote --exit-code origin "refs/tags/selfhost-v${VERSION}" >/dev/null 2>&1; then
-            echo "::error::monorepo tag selfhost-v${VERSION} already exists"
+            echo "::error::source tag selfhost-v${VERSION} already exists"
             exit 1
           fi
 
@@ -417,7 +417,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Log in to ghcr.io
         # Writes ~/.docker/config.json, which the binary reads (docker_credential)
-        # — that's how the still-private tenant image pull authenticates.
+        # to authenticate the image pull.
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -474,7 +474,7 @@ jobs:
         run: cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/saturn-selfhost/vm.log" || true
 
   # Raw material for the release notes: commits since the last selfhost-v*
-  # monorepo tag, path-split into Saturn / Self-host CLI sections. Runs on PR
+  # tag, path-split into Saturn / Self-host CLI sections. Runs on PR
   # and dry runs too — the artifact is the pre-release preview.
   changelog:
     needs: gate
@@ -512,7 +512,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     # contents:write on THIS repo: publish pushes the selfhost-v<version>
-    # anchor tag here. Releases on the public repo go through the PAT.
+    # anchor tag here. Releases on the release repo go through the PAT.
     permissions:
       contents: write
     env:
@@ -599,7 +599,7 @@ jobs:
             --notes-file notes.md \
             dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz \
             dist-mac/saturn-aarch64-apple.tar.gz dist-native/*.tar.gz SHA256SUMS
-      - name: Tag monorepo
+      - name: Tag the source commit
         # The anchor the next release's changelog counts from. GITHUB_TOKEN
         # pushes don't trigger other workflows.
         run: |

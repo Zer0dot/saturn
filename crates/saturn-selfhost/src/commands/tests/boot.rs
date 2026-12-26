@@ -64,13 +64,13 @@ fn no_mounts_omits_the_mounts_note_key() {
 fn mounts_note_lists_guest_paths_with_rw_ro_wording() {
     let spec = linux_spec(&Config {
         mounts: vec![
-            workspace_mount("/data/workspace/pr80-share", true),
+            workspace_mount("/data/workspace/team-share", true),
             workspace_mount("/data/workspace/docs", false),
         ],
         ..test_cfg()
     });
     let note = &env_of(&spec)["SATURN_WORKSPACE__MOUNTS_NOTE"];
-    assert!(note.contains("/data/workspace/pr80-share (read-write)"));
+    assert!(note.contains("/data/workspace/team-share (read-write)"));
     assert!(note.contains("/data/workspace/docs (read-only)"));
     assert!(note.contains("absolute paths"));
     // Every spec env value, the composed note included, must survive the

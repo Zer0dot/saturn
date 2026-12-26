@@ -45,7 +45,7 @@ def seed_scout_skill(db, skills_dir, now):
     assert not skills_dir.is_symlink(), 'fixture skills root must not be a symlink'
     directory = skills_dir / SCOUT_SKILL
     assert not directory.is_symlink(), 'fixture skill must not be a symlink'
-    document = ('---\nname: ' + SCOUT_SKILL + '\ndescription: UI314 generated rewrite fixture\n---\n\n' + SCOUT_BODY)
+    document = ('---\nname: ' + SCOUT_SKILL + '\ndescription: Generated rewrite fixture\n---\n\n' + SCOUT_BODY)
     sidecar = f'created_by_agent_id: {SCOUT_OWNER}\ncreated_at: {created}\nupdated_at: {updated}\n'
     files = {'SKILL.md': document, '_saturn.yaml': sidecar}
     # Validate every existing path before publishing either file. Never overwrite
@@ -61,7 +61,7 @@ def seed_scout_skill(db, skills_dir, now):
             with target.open('x') as stream:
                 stream.write(text)
     db.execute('INSERT OR IGNORE INTO us.skills(name,description,source_dir,created_by_agent_id,created_at,updated_at,created_by_canvas) VALUES(?,?,?,?,?,?,?)',
-               (SCOUT_SKILL, 'UI314 generated rewrite fixture', SCOUT_SKILL, SCOUT_OWNER, created, updated, CANVAS))
+               (SCOUT_SKILL, 'Generated rewrite fixture', SCOUT_SKILL, SCOUT_OWNER, created, updated, CANVAS))
     db.execute('INSERT OR IGNORE INTO agent_skills(agent_id,skill_name,attached_at,attached_by,use_count) VALUES(?,?,?,?,0)',
                (SCOUT_PARENT, SCOUT_SKILL, created, 'scout'))
     return {'name': SCOUT_SKILL, 'created_by_agent_id': SCOUT_OWNER, 'attached_by': 'scout',

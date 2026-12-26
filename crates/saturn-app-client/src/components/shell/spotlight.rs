@@ -206,7 +206,7 @@ fn SpotlightCard(actions: Vec<SpotlightAction>, children: Element) -> Element {
             }
             if !actions.is_empty() {
                 div {
-                    class: "flex items-center justify-end gap-2 px-5 pb-4",
+                    class: "flex flex-wrap items-center justify-end gap-2 px-5 pb-4",
                     for action in actions.iter() {
                         SpotlightActionButton { action: action.clone() }
                     }

@@ -112,7 +112,7 @@ class LauncherProgressTest(unittest.TestCase):
             launcher.required_check_names(root, read=sources.__getitem__)
 
     def test_zero_exit_requires_current_complete_actual_outcomes_and_fault_free_browser(self):
-        child = 'management #410 local name commit is explicit, Enter-efficient and never autosaves'
+        child = 'management local name commit is explicit, Enter-efficient and never autosaves'
         wrapper = 'next16 management restores owned fixtures and the host route'
         manifest = launcher.profile_policy.make_manifest(launcher.ROOT, 'management', 'a'*40, 'b'*32)
         self.assertEqual(len(manifest['expected_names']), 41)

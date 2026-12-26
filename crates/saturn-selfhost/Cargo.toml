@@ -3,6 +3,7 @@ name = "saturn-selfhost"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Run Saturn locally as a single command — boots the tenant OCI image in a libkrun microVM."
 
 [[bin]]

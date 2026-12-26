@@ -13,7 +13,7 @@ assert(poll, 'instruction commit poll must use the tested predicate');
 const sandbox = {module: {exports: {}}, require, setTimeout};
 vm.runInNewContext(`${source}\nmodule.exports.poll = defaultUntil;`, sandbox, {filename});
 const until = sandbox.module.exports.poll;
-const typed = 'UI410 first line\nUI410 second line';
+const typed = 'UI-edit first line\nUI-edit second line';
 const committed = vm.runInNewContext(`(${poll[1]})`, {typed});
 
 test('instruction commit polls through nullable and previous canonical bodies', async () => {

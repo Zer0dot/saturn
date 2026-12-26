@@ -155,12 +155,12 @@ cargo build -p saturn-selfhost --features libkrun
 
 First run: log in by display name, paste a provider key (tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`; secrets in `~/.config/saturn-selfhost/secrets.env`.
 
-## Building and releasing
+## Building and releasing (maintainers)
 
 - `package/build-in-docker.sh`: clean-room build inside pinned `ubuntu:22.04` (the artifact's glibc floor), output in `dist/`. `package/build-appdir.sh` is the underlying builder (CI runs it in `ubuntu:22.04`). Version pins live in `package/versions.env`.
-- Prereqs (once): public repo `Zer0dot/saturn-selfhost`; monorepo secret `SELFHOST_RELEASE_PAT` (fine-grained PAT, Contents rw on that repo only). Keep the ghcr package public.
+- Prereqs (once): release repo `Zer0dot/saturn-selfhost`; repository secret `SELFHOST_RELEASE_PAT` (fine-grained PAT, Contents rw on the release repo only). Keep the ghcr package public.
 
-1. Dispatch `selfhost-release.yml` with `version=X.Y.Z` (`dry_run=true` runs test→build→smoke without pushing or publishing). It builds and smoke-boots image `:selfhost-vX.Y.Z`, creates a DRAFT release `selfhost-vX.Y.Z` on the public repo (AppImage, tarballs, SHA256SUMS, GPL corresponding-source notes) and syncs `install.sh` there.
+1. Dispatch `selfhost-release.yml` with `version=X.Y.Z` (`dry_run=true` runs test→build→smoke without pushing or publishing). It builds and smoke-boots image `:selfhost-vX.Y.Z`, creates a DRAFT release `selfhost-vX.Y.Z` on the release repo (AppImage, tarballs, SHA256SUMS, GPL corresponding-source notes) and syncs `install.sh` there.
 2. Review the notes (edit in the UI, but don't publish there).
 3. From a checkout of main with `gh` logged in, run `selfhost/publish-release.py X.Y.Z` (`--release-id N` pins the draft). It publishes that draft by ID as Latest (refusing anything but the step-1 draft), dispatches `selfhost-promote.yml` with `version=X.Y.Z` to move `:latest` (what `saturn update` pulls), waits, and checks that ghcr `:latest` has the digest of `:selfhost-vX.Y.Z`. Failures exit non-zero with the current state and the retry command; rerunning is safe and skips an already-published release.
 

@@ -321,10 +321,10 @@ mod tests {
     fn session_switch_panel_hides_old_users_ask_and_renders_new_users_ask() {
         let html = render(|| {
             provide(
-                "alice",
+                "bob",
                 vec![
                     ask("alice", "Alice secret question", "Alice only"),
-                    ask("alice", "Alice question", "Alice option"),
+                    ask("bob", "Bob question", "Bob option"),
                 ],
             );
             rsx! { QuestionsContent { font_scale: 1.0 } }
@@ -332,8 +332,8 @@ mod tests {
         assert!(!html.contains("Alice secret question"), "{html}");
         assert!(!html.contains("Alice only"), "{html}");
         assert!(html.contains("PENDING · 1"), "{html}");
-        assert_eq!(html.matches("Alice question").count(), 1, "{html}");
-        assert_eq!(html.matches("Alice option").count(), 1, "{html}");
+        assert_eq!(html.matches("Bob question").count(), 1, "{html}");
+        assert_eq!(html.matches("Bob option").count(), 1, "{html}");
     }
 
     #[test]

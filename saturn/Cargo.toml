@@ -2,6 +2,7 @@
 name = "saturn"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 # Own cargo root: never join the repo-root (or an enclosing) workspace.
 [workspace]
