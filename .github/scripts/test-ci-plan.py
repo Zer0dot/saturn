@@ -213,7 +213,8 @@ EVERY = (ALL, True, True, True, True)
 PLAN_ONLY = ([], False, False, False, False)
 SELFHOST = (['saturn-selfhost'], False, False, False, False)
 # path -> (packages, runtime, macos, harness, isolation). One row per CONSUMERS
-# entry (checked below), plus unknown paths, which select everything.
+# entry (checked below), plus docs inside a Cargo root, which select its jobs,
+# and unknown paths, which select everything.
 PATH_MAP = {
     'scripts/check.py': EVERY,
     '.github/workflows/ci.yml': EVERY,
@@ -229,6 +230,7 @@ PATH_MAP = {
     'docs/production-ui/navigation.md': PLAN_ONLY,
     'README.md': PLAN_ONLY,
     'AGENTS.md': PLAN_ONLY,
+    'saturn/AGENTS.md': ([], True, False, False, True),
     'selfhost/README.md': PLAN_ONLY,
     'docs/runtime/bash-rtk.md': PLAN_ONLY,
     'selfhost/package/verify-stack.py': SELFHOST,
