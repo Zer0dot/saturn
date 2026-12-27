@@ -151,6 +151,14 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    if let Err(error) = &result {
+        browser::report_to_app(error);
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.launcher_version {

@@ -8,19 +8,55 @@ Run Saturn locally with one command (launcher: `crates/saturn-selfhost`).
 
 ## Install
 
-| Platform | Install | Notes |
-|---|---|---|
-| Linux x86_64 | `curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh \| bash` | No nix, Docker or root. `--vm` needs `/dev/kvm` |
-| macOS Apple Silicon (14+) | `brew tap zer0dot/saturn && brew trust zer0dot/saturn && brew install saturn` | `brew trust` is needed on newer brew. Intel Macs unsupported |
-
 ```sh
-saturn up          # native: fetches the matching native bundle on first run
-saturn --vm up     # microVM: pulls the tenant image
+curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
+~/.local/bin/saturn up
 ```
 
+The first start downloads the matching native bundle, or with `saturn --vm up` the tenant image. The short `saturn` needs `~/.local/bin` on your `PATH`; it isn't on a new Mac's, so run the line the installer prints.
+
+| Platform | Notes |
+|---|---|
+| Linux x86_64 | No nix, Docker or root. `--vm` needs `/dev/kvm` |
+| macOS 14+ on Apple Silicon | No root. Installs to `~/.local/share/saturn-selfhost` and adds `~/Applications/Saturn.app`. Intel Macs unsupported |
+
+- `saturn update` replaces the launcher in place, after checking it against the release's `SHA256SUMS`.
 - The Linux AppImage/tarball bundles `libkrun.so` (BLK=1 NET=1), `libkrunfw.so.5`, `passt` and `mkfs.ext4`/`e2fsck`/`resize2fs`. `saturn --vm up` preflights `/dev/kvm` and user namespaces and prints the exact fix for anything missing.
-- Escape hatches: `SATURN_MKFS_EXT4` / `SATURN_E2FSCK` / `SATURN_RESIZE2FS` / `SATURN_PASST` (explicit binaries); installer `SATURN_FORCE_TARBALL=1` (skip the AppImage), `SATURN_VERSION`, `SATURN_INSTALL_DIR`.
-- macOS requires the `com.apple.security.hypervisor` entitlement path libkrun uses. The tap's `Formula/saturn.rb` is CI-synced from `selfhost/package/homebrew/` ([details](package/homebrew/README.md)).
+- Escape hatches: `SATURN_MKFS_EXT4` / `SATURN_E2FSCK` / `SATURN_RESIZE2FS` / `SATURN_PASST` (explicit binaries); installer `SATURN_FORCE_TARBALL=1` (Linux: skip the AppImage), `SATURN_VERSION`, `SATURN_INSTALL_DIR`.
+- macOS: `--vm` needs the `com.apple.security.hypervisor` entitlement in the launcher's ad-hoc signature. Do not re-sign, strip or edit the installed files. The release is not notarized, so Gatekeeper blocks an archive downloaded with a browser; use the command above.
+- Moving from the old Homebrew package: run the command above, then `brew uninstall saturn`. Canvases and keys stay. Re-add Saturn to the Dock from `~/Applications`.
+
+### Uninstall
+
+Close every Saturn window, then stop Saturn:
+
+```sh
+~/.local/bin/saturn down
+```
+
+To also delete every canvas and saved key, run this before removing the files:
+
+```sh
+~/.local/bin/saturn nuke
+```
+
+Then remove the program and the desktop window's profile (its login cookies, cache and diagnostics).
+
+macOS:
+
+```sh
+rm -rf ~/.local/bin/saturn ~/.local/share/saturn-selfhost ~/Applications/Saturn.app ~/Library/Caches/saturn-selfhost
+rm -rf ~/Library/Application\ Support/com.zer0dot.saturn ~/Library/{WebKit,Caches,HTTPStorages}/com.zer0dot.saturn
+rm -rf ~/Library/HTTPStorages/com.zer0dot.saturn.binarycookies ~/Library/Preferences/com.zer0dot.saturn.plist
+```
+
+Linux:
+
+```sh
+rm -rf ~/.local/bin/saturn ~/.local/share/saturn-selfhost ~/.cache/saturn-selfhost
+rm -rf ~/.local/share/saturn ~/.local/share/saturn-window ~/.cache/saturn-window
+rm -f ~/.local/share/applications/saturn.desktop ~/.local/share/icons/hicolor/scalable/apps/saturn.svg
+```
 
 ## Desktop windows
 
@@ -28,7 +64,7 @@ saturn --vm up     # microVM: pulls the tenant image
 - **Ctrl+T** new window, **Ctrl+W** close it (also ⌘ on macOS). **Ctrl +** / **Ctrl −** / **Ctrl 0** zoom (also ⌘). Ctrl+scroll zooms the app; Alt+scroll (Option) zooms the Work map. Page zoom persists across windows and launches.
 - Rebind keys in **Settings → Keyboard Shortcuts**; changes apply to all open Saturn windows immediately, not your browser.
 - Linux: the installer adds a desktop-menu entry (including drun). The AppImage/tarball include WebKitGTK (its sandbox needs unprivileged user namespaces). For graphics issues, close the windows and run `LIBGL_ALWAYS_SOFTWARE=1 saturn`.
-- macOS: `open "$(brew --prefix saturn)/libexec/libexec/Saturn.app"` and keep it in the Dock; leave the app inside the Homebrew package.
+- macOS: open Saturn from Spotlight or `~/Applications`. That app only starts the installed launcher, so it needs no update of its own. The first start shows nothing until its download ends; run `saturn up` in a terminal to watch it. Agents get the `PATH` of whatever started Saturn; from Spotlight or Finder that is the system's plus Homebrew, `~/.local/bin` and `~/.cargo/bin`.
 - `saturn --browser` uses your system browser, as does the launcher on WSL and whenever the desktop client cannot start (including unpackaged builds). `--no-open` or `SATURN_NO_OPEN=1` suppresses both. Linux without a display stays headless except on WSL.
 
 ### Switching UIs
@@ -65,14 +101,14 @@ Native agents run as your UID with no VM boundary and **no confidentiality bound
 
 ## Options
 
-```sh
-saturn up --size 32           # data image GiB, grow-only (env: SATURN_DATA_SIZE_GIB)
-saturn up --cap 20            # max agents on the canvas; 0 = uncapped (env: SATURN_CAP)
-saturn up --tool-rounds 250   # max tool-call rounds per agent turn (env: SATURN_TOOL_ROUNDS)
-saturn up --max-concurrent 10 # max agents executing at once (env: SATURN_MAX_CONCURRENT)
-saturn up --bind 0.0.0.0      # extra non-loopback forward (env: SATURN_BIND)
-saturn up --mount ~/code      # share a host dir (env: SATURN_MOUNTS; see below)
-```
+| Command | Effect | Env |
+|---|---|---|
+| `saturn up --size 32` | Data image GiB, grow-only | `SATURN_DATA_SIZE_GIB` |
+| `saturn up --cap 20` | Max agents on the canvas; 0 = uncapped | `SATURN_CAP` |
+| `saturn up --tool-rounds 250` | Max tool-call rounds per agent turn | `SATURN_TOOL_ROUNDS` |
+| `saturn up --max-concurrent 10` | Max agents executing at once | `SATURN_MAX_CONCURRENT` |
+| `saturn up --bind 0.0.0.0` | Extra non-loopback forward | `SATURN_BIND` |
+| `saturn up --mount ~/code` | Share a host dir (see below) | `SATURN_MOUNTS` |
 
 - Unset limits keep the image defaults (50 agents, 100 rounds per turn, 50 concurrent). `--max-concurrent` sets the config default; a cap saved in app settings wins until cleared there.
 - **Data image:** agent state lives on a sparse ext4 image (`~/.saturn/data-locked.img` on Linux, `data.img` on macOS; 8 GiB by default, apparent size only). Growth runs offline before boot (`e2fsck -f -p` + `resize2fs`) and is **grow-only**: a smaller value is refused. Sizing beyond the host's free space is on you; ext4 will promise space the host can't back.
@@ -153,7 +189,7 @@ cargo build -p saturn-selfhost --features libkrun
 ./target/debug/saturn-selfhost nuke    # delete VM + image + ~/.saturn
 ```
 
-First run: log in by display name, paste a provider key (tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`; secrets in `~/.config/saturn-selfhost/secrets.env`.
+First run: log in by display name, paste a provider key (tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`; secrets in `~/.config/saturn-selfhost/secrets.env` (macOS: `~/Library/Application Support/saturn-selfhost/secrets.env`).
 
 ## Building and releasing (maintainers)
 

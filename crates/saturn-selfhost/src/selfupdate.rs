@@ -22,15 +22,57 @@ pub enum InstallKind {
     /// Single-file AppImage; the path is the running mount's backing file.
     AppImage(PathBuf),
     /// `$APPIMAGE` present but `$APPDIR` is a plain dir (extract-and-run, or
-    /// an env mix we can't verify) — a release install, but never replaced:
-    /// the env alone can't prove the file is ours.
+    /// an env mix we can't verify), or a macOS archive unpacked by hand — a
+    /// release install, but never replaced: nothing proves the files are ours.
     ExtractAndRun,
-    /// Extracted-tarball app root (holds `AppRun` + `usr/bin/saturn-selfhost`).
+    /// Extracted-tarball app root: `AppRun` plus a launcher from [`LAYOUTS`].
     TarballApp(PathBuf),
-    /// Homebrew-managed: `brew upgrade saturn` owns these files, not us.
+    /// A Homebrew keg: brew owns these files, so they are never replaced.
     Brew,
     /// cargo/dev build or unrecognized layout — nothing safe to replace.
     Unmanaged,
+}
+
+/// A release tarball: which platform it runs on and where its launcher sits.
+struct Layout {
+    os: &'static str,
+    arch: &'static str,
+    asset: &'static str,
+    launcher: &'static str,
+    magic: [u8; 4],
+}
+
+const LAYOUTS: [Layout; 2] = [
+    Layout {
+        os: "linux",
+        arch: "x86_64",
+        asset: "saturn-x86_64.tar.gz",
+        launcher: "usr/bin/saturn-selfhost",
+        magic: *b"\x7fELF",
+    },
+    Layout {
+        os: "macos",
+        arch: "aarch64",
+        asset: "saturn-aarch64-apple.tar.gz",
+        launcher: "bin/saturn",
+        // Thin 64-bit little-endian Mach-O.
+        magic: [0xcf, 0xfa, 0xed, 0xfe],
+    },
+];
+
+/// Where install.sh unpacks a tarball, under the user's data directory.
+const APP_DIR: &str = "saturn-selfhost/app";
+
+fn layout_for(os: &str, arch: &str) -> Option<&'static Layout> {
+    LAYOUTS.iter().find(|l| l.os == os && l.arch == arch)
+}
+
+/// The directory `exe` would be installed in under this layout.
+fn app_root<'a>(layout: &Layout, exe: &'a Path) -> Option<&'a Path> {
+    let depth = Path::new(layout.launcher).components().count();
+    exe.ancestors()
+        .nth(depth)
+        .filter(|_| exe.ends_with(layout.launcher))
 }
 
 /// A FUSE AppImage mount is always its own filesystem; an extracted app dir,
@@ -72,27 +114,32 @@ pub fn detect_install(
             return InstallKind::ExtractAndRun;
         }
     }
-    // Brew before the layout probe: a formula tree must never be swapped out
-    // from under brew even if it happens to look like our tarball layout.
+    // Brew before the layout probe: a keg holds the tarball layout but must
+    // never be swapped out from under brew.
     if exe.components().any(|c| {
         let s = c.as_os_str();
         s == "Cellar" || s == "homebrew" || s == "Homebrew"
     }) {
         return InstallKind::Brew;
     }
-    if exe.ends_with("usr/bin/saturn-selfhost") {
-        if let Some(app) = exe.ancestors().nth(3) {
-            // A FUSE-mounted AppImage tree shape-matches this layout (env can
-            // be scrubbed); a real extracted install is never its own mount.
-            if app.join("AppRun").is_file() && !mount_root(app) {
-                return InstallKind::TarballApp(app.to_path_buf());
-            }
+    // A FUSE-mounted AppImage tree shape-matches this layout (env can be
+    // scrubbed); a real extracted install is never its own mount.
+    let install = LAYOUTS
+        .iter()
+        .filter_map(|layout| Some((layout, app_root(layout, exe)?)))
+        .find(|(_, app)| app.join("AppRun").is_file() && !mount_root(app));
+    match install {
+        // The macOS tree is a plain prefix (`bin`, `lib`, `share`): unpacked
+        // over ~/.local it looks installed, and a swap would delete the rest.
+        Some((layout, app)) if layout.os == "macos" && !app.ends_with(APP_DIR) => {
+            InstallKind::ExtractAndRun
         }
+        Some((_, app)) => InstallKind::TarballApp(app.to_path_buf()),
+        None => InstallKind::Unmanaged,
     }
-    InstallKind::Unmanaged
 }
 
-/// True when this binary came from a release install (AppImage/tarball/brew);
+/// True when this binary came from a release install (AppImage/tarball/keg);
 /// dev builds are excluded so they never see skew warnings for stale versions.
 pub fn is_release_install() -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -125,13 +172,11 @@ fn parse_tag(tag: &str) -> Option<(u64, u64, u64)> {
     parse_version(tag.strip_prefix(TAG_PREFIX)?)
 }
 
-/// The release asset that matches this install's layout and platform. macOS
-/// has no row: its bundle ships no AppRun, so TarballApp never detects there
-/// and brew owns the binary.
+/// The release asset that matches this install's layout and platform.
 fn asset_for(kind: &InstallKind, os: &str, arch: &str) -> Option<&'static str> {
     match (kind, os, arch) {
         (InstallKind::AppImage(_), "linux", "x86_64") => Some("saturn-x86_64.AppImage"),
-        (InstallKind::TarballApp(_), "linux", "x86_64") => Some("saturn-x86_64.tar.gz"),
+        (InstallKind::TarballApp(_), os, arch) => layout_for(os, arch).map(|l| l.asset),
         _ => None,
     }
 }
@@ -213,7 +258,7 @@ fn replace_appimage(target: &Path, bytes: &[u8]) -> Result<()> {
 /// Extract the release tarball over the app root via sibling-dir swap; the
 /// running binary's inode stays valid until process exit. Staging names are
 /// fixed so a crashed run's leftovers are swept by the next run, not leaked.
-fn replace_tarball_app(app_dir: &Path, tgz: &[u8]) -> Result<()> {
+fn replace_tarball_app(app_dir: &Path, tgz: &[u8], layout: &Layout) -> Result<()> {
     let parent = app_dir.parent().context("app dir has no parent")?;
     let base = app_dir
         .file_name()
@@ -229,15 +274,11 @@ fn replace_tarball_app(app_dir: &Path, tgz: &[u8]) -> Result<()> {
     }
     // Checked sweeps: a partial removal must not merge stale leftovers into
     // the freshly unpacked tree.
-    if new_dir.exists() {
-        fs::remove_dir_all(&new_dir).context("sweeping stale staging dir")?;
-    }
-    if old_dir.exists() {
-        fs::remove_dir_all(&old_dir).context("sweeping stale old dir")?;
-    }
-    fs::create_dir_all(&new_dir)?;
+    sweep(parent, &format!("{base}.new")).context("sweeping stale staging dir")?;
+    sweep(parent, &format!("{base}.old")).context("sweeping stale old dir")?;
+    fs::create_dir_all(&new_dir).with_context(|| format!("creating {}", new_dir.display()))?;
     let result = unpack_stripped(tgz, &new_dir).and_then(|()| {
-        check_app_payload(&new_dir)?;
+        check_app_payload(&new_dir, layout)?;
         install_new_app_dir(exchange_paths, app_dir, &new_dir, &old_dir)
     });
     if result.is_err() {
@@ -246,26 +287,49 @@ fn replace_tarball_app(app_dir: &Path, tgz: &[u8]) -> Result<()> {
     result
 }
 
+/// Clears the staging dir `name`. One that cannot be deleted is moved aside
+/// for a later run to retry, so it never blocks an update.
+fn sweep(parent: &Path, name: &str) -> std::io::Result<()> {
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let aside = file
+            .to_str()
+            .and_then(|file| file.strip_prefix(name)?.strip_prefix('.'));
+        if aside.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let dir = parent.join(name);
+    if !dir.exists() || fs::remove_dir_all(&dir).is_ok() {
+        return Ok(());
+    }
+    fs::rename(&dir, parent.join(format!("{name}.{}", std::process::id())))
+}
+
 /// The unpacked tree must actually be a launcher bundle before it replaces
-/// one: AppRun plus an executable ELF at the binary path.
-fn check_app_payload(new_dir: &Path) -> Result<()> {
+/// one: AppRun plus this platform's executable at the binary path.
+fn check_app_payload(new_dir: &Path, layout: &Layout) -> Result<()> {
     if !new_dir.join("AppRun").is_file() {
         bail!("downloaded tarball lacks AppRun — refusing to install it");
     }
-    let launcher = new_dir.join("usr/bin/saturn-selfhost");
+    let launcher = new_dir.join(layout.launcher);
     let mut magic = [0u8; 4];
-    let is_elf = fs::File::open(&launcher)
+    let runs_here = fs::File::open(&launcher)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
-        .is_ok_and(|()| looks_like_elf(&magic));
-    if !is_elf {
-        bail!("downloaded tarball's launcher is missing or not ELF — refusing to install it");
+        .is_ok_and(|()| magic == layout.magic);
+    if !runs_here {
+        bail!(
+            "downloaded tarball's launcher is missing or not a {} executable — refusing to \
+             install it",
+            layout.os
+        );
     }
     // A mode-stripped launcher would install fine and then be unlaunchable —
     // with no working binary left to self-update out of it.
     #[cfg(unix)]
-    {
+    for path in [new_dir.join("AppRun"), launcher] {
         use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(&launcher)?.permissions().mode() & 0o111 == 0 {
+        if fs::metadata(&path)?.permissions().mode() & 0o111 == 0 {
             bail!("downloaded tarball's launcher is not executable — refusing to install it");
         }
     }
@@ -405,8 +469,11 @@ fn async_rt() -> Result<tokio::runtime::Runtime> {
         .context("starting async runtime")
 }
 
-fn user_agent() -> String {
-    format!("saturn-selfhost/{}", env!("SATURN_VERSION"))
+/// TLS on every redirect hop: SHA256SUMS travels the same way as the asset.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(format!("saturn-selfhost/{}", env!("SATURN_VERSION")))
 }
 
 /// Retry transient network failures (transport errors and 5xx); 4xx and
@@ -458,10 +525,9 @@ fn tag_from_location(loc: &str) -> Option<&str> {
 /// no API quota, no JSON, same endpoint family install.sh already relies on.
 fn fetch_latest() -> Result<Release> {
     async_rt()?.block_on(async {
-        let client = reqwest::Client::builder()
+        let client = http_client()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
-            .user_agent(user_agent())
             .build()?;
         let url = format!("https://github.com/{REPO}/releases/latest");
         let resp = client.get(&url).send().await?;
@@ -489,13 +555,12 @@ fn fetch_latest() -> Result<Release> {
 
 pub(crate) fn download(tag: &str, name: &str) -> Result<Vec<u8>> {
     async_rt()?.block_on(async {
-        let client = reqwest::Client::builder()
+        let client = http_client()
             .connect_timeout(Duration::from_secs(15))
             // Stall detection over a big total: a dead peer dies in 30s
             // instead of pinning a retry attempt to the full 600s ceiling.
             .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(600))
-            .user_agent(user_agent())
             .build()?;
         let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
         let mut resp = client.get(&url).send().await?.error_for_status()?;
@@ -571,7 +636,11 @@ pub fn self_update(current: &str) -> Result<Outcome> {
     verify_sha256(&bytes, &want)?;
     match kind {
         InstallKind::AppImage(p) => replace_appimage(&p, &bytes)?,
-        InstallKind::TarballApp(app) => replace_tarball_app(&app, &bytes)?,
+        InstallKind::TarballApp(app) => {
+            let layout = layout_for(std::env::consts::OS, std::env::consts::ARCH)
+                .context("no tarball layout for this platform")?;
+            replace_tarball_app(&app, &bytes, layout)?
+        }
         InstallKind::Brew | InstallKind::ExtractAndRun | InstallKind::Unmanaged => unreachable!(),
     }
     Ok(Outcome::Updated {
@@ -688,10 +757,12 @@ mod tests {
             asset_for(&tar, "linux", "x86_64"),
             Some("saturn-x86_64.tar.gz")
         );
-        // macOS has no self-updatable layout (no AppRun in the mac bundle;
-        // brew owns the binary), and other arches have no asset.
-        assert_eq!(asset_for(&tar, "macos", "aarch64"), None);
+        assert_eq!(
+            asset_for(&tar, "macos", "aarch64"),
+            Some("saturn-aarch64-apple.tar.gz")
+        );
         assert_eq!(asset_for(&app, "macos", "aarch64"), None);
+        assert_eq!(asset_for(&tar, "macos", "x86_64"), None);
         assert_eq!(asset_for(&tar, "linux", "aarch64"), None);
         assert_eq!(asset_for(&InstallKind::Brew, "macos", "aarch64"), None);
     }
@@ -716,6 +787,10 @@ mod tests {
         ));
         assert!(matches!(
             preflight(&InstallKind::TarballApp("/x".into()), "macos", "aarch64"),
+            Ok("saturn-aarch64-apple.tar.gz")
+        ));
+        assert!(matches!(
+            preflight(&InstallKind::TarballApp("/x".into()), "macos", "x86_64"),
             Err(Outcome::UnsupportedPlatform)
         ));
         assert!(matches!(
@@ -881,27 +956,48 @@ mod tests {
 
     #[test]
     fn detect_tarball_layout_requires_apprun_and_no_mount() {
-        let dir = tmp_scratch();
-        let app = dir.join("app");
-        fs::create_dir_all(app.join("usr/bin")).unwrap();
-        let exe = app.join("usr/bin/saturn-selfhost");
-        fs::write(&exe, b"x").unwrap();
-        assert_eq!(
-            detect_install(None, None, &exe, mount_no),
-            InstallKind::Unmanaged
-        );
-        fs::write(app.join("AppRun"), b"#!/bin/sh\n").unwrap();
-        assert_eq!(
-            detect_install(None, None, &exe, mount_no),
-            InstallKind::TarballApp(app.clone())
-        );
-        // A FUSE-mounted AppImage with its env scrubbed (sudo, env -i) is
-        // layout-identical; swapping the read-only mount would fail after a
-        // wasted download — it must not classify as a tarball install.
-        assert_eq!(
-            detect_install(None, None, &exe, mount_yes),
-            InstallKind::Unmanaged
-        );
+        for layout in &LAYOUTS {
+            let app = tmp_scratch().join("saturn-selfhost/app");
+            let exe = app.join(layout.launcher);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"x").unwrap();
+            // A development or native bundle tree has the launcher path only.
+            assert_eq!(
+                detect_install(None, None, &exe, mount_no),
+                InstallKind::Unmanaged
+            );
+            fs::write(app.join("AppRun"), b"#!/bin/sh\n").unwrap();
+            assert_eq!(
+                detect_install(None, None, &exe, mount_no),
+                InstallKind::TarballApp(app.clone())
+            );
+            // A FUSE-mounted AppImage with its env scrubbed (sudo, env -i) is
+            // layout-identical; swapping the read-only mount would fail after a
+            // wasted download — it must not classify as a tarball install.
+            assert_eq!(
+                detect_install(None, None, &exe, mount_yes),
+                InstallKind::Unmanaged
+            );
+        }
+    }
+
+    #[test]
+    fn a_mac_archive_unpacked_over_a_prefix_is_never_replaced() {
+        let tgz = make_tgz(&[
+            ("saturn/AppRun", b"run", 0o755),
+            ("saturn/bin/saturn", MACH_O, 0o755),
+            ("saturn/share/mke2fs.conf", b"conf", 0o644),
+        ]);
+        for prefix in [".local", "opt/app"] {
+            let prefix = tmp_scratch().join(prefix);
+            unpack_stripped(&tgz, &prefix).unwrap();
+            let kind = detect_install(None, None, &prefix.join("bin/saturn"), mount_no);
+            assert_eq!(kind, InstallKind::ExtractAndRun);
+            assert!(matches!(
+                preflight(&kind, "macos", "aarch64"),
+                Err(Outcome::ExtractAndRun)
+            ));
+        }
     }
 
     #[test]
@@ -930,14 +1026,21 @@ mod tests {
 
     #[test]
     fn detect_brew_wins_over_layout_probe() {
-        let exe = Path::new("/opt/homebrew/Cellar/saturn/0.2.18/usr/bin/saturn-selfhost");
+        let keg = tmp_scratch().join("Cellar/saturn/0.4.0/libexec");
+        let exe = keg.join("bin/saturn");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"x").unwrap();
+        fs::write(keg.join("AppRun"), b"#!/bin/sh\n").unwrap();
         assert_eq!(
-            detect_install(None, None, exe, mount_yes),
+            detect_install(None, None, &exe, mount_no),
             InstallKind::Brew
         );
     }
 
     const ELF: &[u8] = b"\x7fELF-new-binary";
+    const MACH_O: &[u8] = b"\xcf\xfa\xed\xfe-new-binary";
+    const LINUX: &Layout = &LAYOUTS[0];
+    const MACOS: &Layout = &LAYOUTS[1];
 
     #[test]
     fn replace_appimage_swaps_content_and_sets_exec_bit() {
@@ -1037,7 +1140,7 @@ mod tests {
             ("saturn/usr/bin/saturn-selfhost", ELF, 0o755),
             ("saturn/usr/lib/data", b"lib", 0o644),
         ]);
-        replace_tarball_app(&app, &tgz).unwrap();
+        replace_tarball_app(&app, &tgz, LINUX).unwrap();
         assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"new-run");
         assert_eq!(fs::read(app.join("usr/bin/saturn-selfhost")).unwrap(), ELF);
         use std::os::unix::fs::PermissionsExt;
@@ -1061,7 +1164,7 @@ mod tests {
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("AppRun"), b"old-run").unwrap();
         let tgz = make_tgz(&[("saturn/usr/bin/other", b"x", 0o755)]);
-        assert!(replace_tarball_app(&app, &tgz).is_err());
+        assert!(replace_tarball_app(&app, &tgz, LINUX).is_err());
         assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"old-run");
         assert!(!dir.join("app.new").exists(), "failed unpack must be swept");
     }
@@ -1074,22 +1177,118 @@ mod tests {
         fs::write(app.join("AppRun"), b"old-run").unwrap();
         // AppRun present but no launcher binary at all.
         let tgz = make_tgz(&[("saturn/AppRun", b"run", 0o755)]);
-        assert!(replace_tarball_app(&app, &tgz).is_err());
+        assert!(replace_tarball_app(&app, &tgz, LINUX).is_err());
         // Launcher present but not ELF (e.g. an HTML error page in the tar).
         let tgz = make_tgz(&[
             ("saturn/AppRun", b"run", 0o755),
             ("saturn/usr/bin/saturn-selfhost", b"<html>", 0o755),
         ]);
-        assert!(replace_tarball_app(&app, &tgz).is_err());
+        assert!(replace_tarball_app(&app, &tgz, LINUX).is_err());
         // Valid ELF launcher but no AppRun — pins the AppRun guard itself.
         let tgz = make_tgz(&[("saturn/usr/bin/saturn-selfhost", ELF, 0o755)]);
-        assert!(replace_tarball_app(&app, &tgz).is_err());
+        assert!(replace_tarball_app(&app, &tgz, LINUX).is_err());
         // Mode-stripped launcher would be unlaunchable after the swap.
         let tgz = make_tgz(&[
             ("saturn/AppRun", b"run", 0o755),
             ("saturn/usr/bin/saturn-selfhost", ELF, 0o644),
         ]);
-        assert!(replace_tarball_app(&app, &tgz).is_err());
+        assert!(replace_tarball_app(&app, &tgz, LINUX).is_err());
+        assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"old-run");
+    }
+
+    #[test]
+    fn mac_payload_is_a_mach_o_launcher_and_replaces_the_app() {
+        let app = tmp_scratch().join("saturn-selfhost/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("AppRun"), b"old-run").unwrap();
+        let run: (&str, &[u8], u32) = ("saturn/AppRun", b"new-run", 0o755);
+        for entries in [
+            vec![run, ("saturn/bin/saturn", ELF, 0o755)],
+            vec![run, ("saturn/bin/saturn", MACH_O, 0o644)],
+            vec![run, ("saturn/usr/bin/saturn-selfhost", MACH_O, 0o755)],
+            vec![("saturn/bin/saturn", MACH_O, 0o755)],
+            vec![
+                ("saturn/AppRun", b"new-run", 0o644),
+                ("saturn/bin/saturn", MACH_O, 0o755),
+            ],
+        ] {
+            assert!(replace_tarball_app(&app, &make_tgz(&entries), MACOS).is_err());
+            assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"old-run");
+        }
+        let tgz = make_tgz(&[run, ("saturn/bin/saturn", MACH_O, 0o755)]);
+        replace_tarball_app(&app, &tgz, MACOS).unwrap();
+        assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"new-run");
+        // The replaced tree must still classify, or the next update is refused.
+        assert_eq!(
+            detect_install(None, None, &app.join("bin/saturn"), mount_no),
+            InstallKind::TarballApp(app.clone())
+        );
+        let foreign = make_tgz(&[run, ("saturn/usr/bin/saturn-selfhost", MACH_O, 0o755)]);
+        assert!(replace_tarball_app(&app, &foreign, LINUX).is_err());
+    }
+
+    #[test]
+    fn leftovers_that_cannot_be_deleted_do_not_block_an_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let chmod = |dir: &Path, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = tmp_scratch();
+        let app = dir.join("app");
+        fs::create_dir_all(&app).unwrap();
+        for leftover in ["app.new", "app.old"] {
+            let locked = dir.join(leftover).join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(locked.join("file"), b"x").unwrap();
+            chmod(&locked, 0o555);
+        }
+        let unrelated = dir.join("app.old.notes");
+        fs::create_dir(&unrelated).unwrap();
+        let update = |run: &[u8]| {
+            let launcher = ("saturn/usr/bin/saturn-selfhost", ELF, 0o755);
+            let tgz = make_tgz(&[("saturn/AppRun", run, 0o755), launcher]);
+            replace_tarball_app(&app, &tgz, LINUX).unwrap();
+            assert_eq!(fs::read(app.join("AppRun")).unwrap(), run);
+            assert!(!app.join("locked").exists());
+        };
+        update(b"second");
+        update(b"third");
+
+        for entry in fs::read_dir(&dir).unwrap() {
+            let locked = entry.unwrap().path().join("locked");
+            if locked.exists() {
+                chmod(&locked, 0o755);
+            }
+        }
+        update(b"fourth");
+        assert!(unrelated.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn downloads_never_leave_tls() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let sent = async_rt().unwrap().block_on(async {
+            let client = http_client().timeout(Duration::from_secs(5)).build();
+            client.unwrap().get(url).send().await
+        });
+        assert!(sent.unwrap_err().is_builder());
+        assert!(server.accept().is_err(), "plain http must not be dialled");
+    }
+
+    #[test]
+    fn a_failed_staging_names_the_directory_and_keeps_the_app() {
+        let dir = tmp_scratch();
+        let app = dir.join("app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("AppRun"), b"old-run").unwrap();
+        // A dangling link is invisible to exists() and refuses create_dir_all.
+        std::os::unix::fs::symlink(dir.join("gone/x"), dir.join("app.new")).unwrap();
+        let tgz = make_tgz(&[("saturn/AppRun", b"new-run", 0o755)]);
+        let err = replace_tarball_app(&app, &tgz, LINUX).unwrap_err();
+        assert!(format!("{err:#}").contains("app.new"), "{err:#}");
         assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"old-run");
     }
 
@@ -1133,7 +1332,7 @@ mod tests {
             ("saturn/AppRun", b"new-run", 0o755),
             ("saturn/usr/bin/saturn-selfhost", ELF, 0o755),
         ]);
-        replace_tarball_app(&app, &tgz).unwrap();
+        replace_tarball_app(&app, &tgz, LINUX).unwrap();
         assert_eq!(fs::read(app.join("AppRun")).unwrap(), b"new-run");
         assert!(!old.exists());
         assert!(!dir.join("app.new").exists());

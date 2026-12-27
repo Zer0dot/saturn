@@ -290,11 +290,31 @@ final class Saturn: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigat
 }
 
 let dist = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-let launcherURL = dist.appendingPathComponent("bin/saturn")
+let launcherURL: URL = {
+    let parent = Bundle.main.bundleURL.deletingLastPathComponent()
+    let adjacent = dist.appendingPathComponent("bin/saturn")
+    if parent.lastPathComponent == "libexec", FileManager.default.isExecutableFile(atPath: adjacent.path) {
+        return adjacent
+    }
+    // The installer's copy in ~/Applications has no launcher beside it.
+    return URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent(".local/share/saturn-selfhost/app/bin/saturn")
+}()
+// No terminal shows the launcher's errors: it raises an alert instead.
+setenv("SATURN_FROM_APP", "1", 1)
 if !CommandLine.arguments.dropFirst().contains("--window") {
     launcherURL.path.withCString { path in
         var args: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), nil]
         _ = execv(path, &args)
+    }
+    let reason = String(cString: strerror(errno))
+    MainActor.assumeIsolated {
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "Saturn could not start"
+        alert.informativeText = "\(launcherURL.path): \(reason). Install Saturn again."
+        alert.runModal()
     }
     exit(1)
 }

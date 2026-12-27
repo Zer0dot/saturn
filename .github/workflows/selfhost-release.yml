@@ -232,6 +232,35 @@ jobs:
             selfhost/package/build-macdir.sh --libkrun-stamp > selfhost/package/.build-mac/libkrun.stamp
           fi
       - run: selfhost/package/build-macdir.sh
+      - name: Install, reinstall and update the archive as a user would
+        # /bin/bash is the 3.2 that `curl … | bash` runs on a Mac.
+        run: |
+          export HOME="$RUNNER_TEMP/home" PATH="$RUNNER_TEMP/shim:$PATH"
+          mkdir -p "$HOME" "$RUNNER_TEMP/shim"
+          # Serves a download from dist: the URL is last, the path follows -o.
+          printf '#!/bin/sh\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\nexec cp "%s/dist/${1##*/}" "$out"\n' \
+            "$PWD" > "$RUNNER_TEMP/shim/curl"
+          chmod +x "$RUNNER_TEMP/shim/curl"
+          app="$HOME/.local/share/saturn-selfhost/app"
+          saturn="$HOME/.local/bin/saturn"
+          verify() {
+            codesign --verify --strict "$app/bin/saturn"
+            codesign --verify --strict "$app/libexec/Saturn.app"
+            codesign -d --entitlements :- "$app/bin/saturn" 2>&1 | grep com.apple.security.hypervisor
+            "$saturn" --launcher-version
+            test "$(ls "$app/..")" = app
+          }
+          /bin/bash < selfhost/package/install.sh
+          verify
+          /bin/bash < selfhost/package/install.sh
+          verify
+          codesign --verify --strict "$HOME/Applications/Saturn.app"
+          # A release build is newer than Latest. A PR build is older: it swaps
+          # Latest in, or refuses it while Latest predates AppRun. The exit code
+          # is ignored: an unpublished version has no native bundle to fetch.
+          "$saturn" update 2>&1 | tee "$RUNNER_TEMP/update.log" || true
+          grep -E "launcher .* is current|launcher updated|lacks AppRun" "$RUNNER_TEMP/update.log"
+          verify
       - uses: actions/upload-artifact@v4
         with:
           name: selfhost-dist-mac
@@ -389,7 +418,7 @@ jobs:
         run: cat "$HOME/.saturn/native/logs/native.log" || true
 
   # smoke is Linux-only: GitHub's macOS-arm runners cannot access HVF, so the
-  # mac tarball ships unsmoked (no runner exists to boot it).
+  # mac tarball is installed and updated in build-mac but never VM-booted.
   smoke:
     needs: [build, image]
     # Runs when build succeeded and image either succeeded or was skipped
@@ -547,6 +576,13 @@ jobs:
           done
           cat dist/SHA256SUMS dist-mac/SHA256SUMS dist-native/*.tar.gz.sha256 > SHA256SUMS
           cat SHA256SUMS
+          # The same exact-line match install.sh makes, for every uploaded asset.
+          for asset in dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz \
+            dist-mac/saturn-aarch64-apple.tar.gz dist-native/*.tar.gz; do
+            digest="$(sha256sum < "${asset}")"
+            grep -qxF "${digest%% *}  ${asset##*/}" SHA256SUMS ||
+              { echo "::error::SHA256SUMS has no matching line for ${asset}"; exit 1; }
+          done
       - name: Release must not already exist
         # A draft leaves no tag behind, so `gh release create` alone would
         # happily stack duplicate drafts — check first (view finds drafts too).
@@ -620,42 +656,6 @@ jobs:
           gh api -X PUT "/repos/${RELEASE_REPO}/contents/install.sh" \
             -f message="sync install.sh from selfhost-v${VERSION}" \
             -f content="${new}" "${sha_arg[@]}"
-      - name: Bump Homebrew tap
-        # Rewrites ONLY the three sentinel lines (url/version/sha256) of the
-        # checked-in formula (selfhost/package/homebrew/Formula/saturn.rb — the
-        # source of truth) and pushes it to the tap repo. Gated soft: the tap
-        # repo / PAT scope is provisioned out of band, so a missing grant warns
-        # instead of failing an otherwise-good release.
-        env:
-          TAP_REPO: Zer0dot/homebrew-saturn
-        run: |
-          mac_sha="$(awk '$2=="saturn-aarch64-apple.tar.gz"{print $1}' SHA256SUMS)"
-          if [ -z "${mac_sha}" ]; then
-            echo "::warning::tap bump skipped: missing mac tarball sha256 in SHA256SUMS"
-            exit 0
-          fi
-          if ! gh api "/repos/${TAP_REPO}" >/dev/null 2>&1; then
-            echo "::warning::tap bump skipped: no access to ${TAP_REPO} (PAT scope not yet provisioned)"
-            exit 0
-          fi
-          sed -e "s/0\.0\.0-dev/${VERSION}/g" \
-              -e "s/0\{64\}/${mac_sha}/" \
-              selfhost/package/homebrew/Formula/saturn.rb > saturn.rb
-          # Never push a formula whose sentinels didn't rewrite (drifted source
-          # would ship a dead 0.0.0-dev url to the tap).
-          if ! grep -q "version \"${VERSION}\"" saturn.rb || ! grep -q "${mac_sha}" saturn.rb; then
-            echo "::warning::tap bump skipped: sentinel rewrite did not apply (formula drifted?)"
-            exit 0
-          fi
-          content="$(base64 -w0 saturn.rb)"
-          cur_sha="$(gh api "/repos/${TAP_REPO}/contents/Formula/saturn.rb" --jq '.sha' 2>/dev/null || true)"
-          sha_arg=()
-          [ -n "${cur_sha}" ] && sha_arg=(-f sha="${cur_sha}")
-          if ! gh api -X PUT "/repos/${TAP_REPO}/contents/Formula/saturn.rb" \
-              -f message="saturn ${VERSION}" \
-              -f content="${content}" "${sha_arg[@]}"; then
-            echo "::warning::tap bump failed: could not write Formula/saturn.rb to ${TAP_REPO}"
-          fi
       - name: Next steps
         run: |
           {

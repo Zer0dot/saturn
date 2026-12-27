@@ -136,9 +136,12 @@ fn selfupdate_summary_covers_every_outcome_and_stays_nonfatal() {
         version: "0.2.18".into(),
     }));
     assert_eq!(s, "launcher 0.2.18 is current");
-    assert!(selfupdate_summary(&Ok(Outcome::Brew)).contains("brew upgrade saturn"));
+    let s = selfupdate_summary(&Ok(Outcome::Brew));
+    assert!(s.contains("install.sh | bash"), "{s}");
+    assert!(s.contains("brew uninstall saturn"), "{s}");
+    assert!(!s.contains("brew upgrade"), "{s}");
     let s = selfupdate_summary(&Ok(Outcome::ExtractAndRun));
-    assert!(s.contains("extracted AppImage"));
+    assert!(s.contains("extracted AppImage or archive"));
     assert!(s.contains("install.sh"), "remedy must match the Err arm's");
     assert!(selfupdate_summary(&Ok(Outcome::Unmanaged)).contains("not a release install"));
     assert!(selfupdate_summary(&Ok(Outcome::UnsupportedPlatform)).contains("no launcher"));

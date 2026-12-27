@@ -1,0 +1,4 @@
+#!/bin/sh
+# current_exe() keeps symlinks on macOS: start the launcher by its real path.
+self="$(readlink -f "$0")" || exit 1
+exec "${self%/*}/bin/saturn" "$@"

@@ -1,9 +1,12 @@
 """Exercise the signed Mac bundle against a disposable local canvas."""
 
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import threading
 
 
@@ -55,7 +58,28 @@ dock_launcher = root / "test/bin/saturn"
 dock_launcher.parent.mkdir()
 dock_launcher.write_text('#!/bin/sh\ntest "$#" = 0 && echo LAUNCHED && echo DOCK > "$0.started"\n')
 dock_launcher.chmod(0o700)
-assert subprocess.check_output([release], timeout=10) == b"LAUNCHED\n"
+# The installer copies the app to ~/Applications, away from its launcher.
+package = Path(__file__).parent.parent
+home, dist, shim = (root / name for name in ("home", "dist", "shim"))
+for path, body in [(root / "installed", 'test "$*" = --version || { test "$#$SATURN_FROM_APP" = 01 && echo INSTALLED; }'),
+                   (home / "bin/saturn", "echo UNRELATED"),
+                   (shim / "curl", 'while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
+                                   f'exec cp "{dist}/${{1##*/}}" "$out"')]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o700)
+dist.mkdir()
+archive = dist / "saturn-aarch64-apple.tar.gz"
+with tarfile.open(archive, "w:gz") as tar:
+    tar.add(package / "AppRun-macos", "saturn/AppRun")
+    tar.add(root / "installed", "saturn/bin/saturn")
+    tar.add(root / "release/libexec", "saturn/libexec")
+(dist / "SHA256SUMS").write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+env = {**os.environ, "HOME": str(home), "CFFIXED_USER_HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
+subprocess.run(["/bin/bash", package / "install.sh"], env=env, timeout=60, check=True)
+copied = home / "Applications/Saturn.app/Contents/MacOS/Saturn"
+assert subprocess.check_output([copied], env=env, timeout=10) == b"INSTALLED\n"
+assert subprocess.check_output([release], env=env, timeout=10) == b"LAUNCHED\n"
 for invalid in ["https://localhost:8080", "http://localhost:8080@invalid.example",
                 "http://localhost:0", "http://localhost:99999", "http://localhost:80/path"]:
     result = subprocess.run([release, "--window"], input=f"{invalid}#operator={'a'*64}\n",

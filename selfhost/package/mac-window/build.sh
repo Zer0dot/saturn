@@ -5,7 +5,7 @@ app="${1:?destination distribution directory}/libexec/Saturn.app"
 shift
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$src/Info.plist" "$app/Contents/Info.plist"
-cp "$src/../saturn.svg" "$app/Contents/Resources/saturn.svg"
+cp "$src/../saturn.svg" "$src/saturn.icns" "$app/Contents/Resources/"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for unit in health health_store; do

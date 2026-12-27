@@ -569,7 +569,7 @@ mod tests {
                 &[],
                 "/opt/gvproxy",
             ),
-            // The tarball / brew keg `../libexec` beats a sibling copy.
+            // The macOS tarball `../libexec` beats a sibling copy.
             (
                 &GVPROXY,
                 &[],

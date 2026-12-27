@@ -232,7 +232,7 @@ PATH_MAP = {
     'selfhost/README.md': PLAN_ONLY,
     'docs/runtime/bash-rtk.md': PLAN_ONLY,
     'selfhost/package/verify-stack.py': SELFHOST,
-    'selfhost/package/homebrew/Formula/saturn.rb': SELFHOST,
+    'selfhost/package/install.sh': SELFHOST,
     'dev.sh': SELFHOST,
     'run.sh': SELFHOST,
     'LICENSE': PLAN_ONLY,

@@ -13,7 +13,10 @@ on:
       - 'selfhost/package/build-*dir.sh'
       - 'selfhost/package/saturn.desktop'
       - 'selfhost/package/install.sh'
+      - 'selfhost/package/AppRun*'
       - 'crates/saturn-selfhost/src/browser.rs'
+      - 'crates/saturn-selfhost/src/selfupdate.rs'
+      - 'crates/saturn-selfhost/tests/install_script.rs'
 
 permissions:
   contents: read
@@ -24,9 +27,9 @@ concurrency:
 
 jobs:
   mac:
-    name: macOS WebKit windows
+    name: macOS installer and WebKit windows
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
@@ -40,7 +43,12 @@ jobs:
           SATURN_NATIVE_BUNDLE="$RUNNER_TEMP" bash dev.sh --help
           test -x target/debug/dev-desktop/bin/saturn
           codesign --verify --strict target/debug/dev-desktop/libexec/Saturn.app
+          test -s target/debug/dev-desktop/libexec/Saturn.app/Contents/Resources/saturn.icns
       - run: bash selfhost/package/mac-window/smoke.sh
+      - name: Install and swap with the system's own tools
+        run: |
+          cargo test -p saturn-selfhost --test install_script
+          cargo test -p saturn-selfhost --bin saturn-selfhost selfupdate::
 
   linux:
     name: Packaged Linux WebKit windows
@@ -52,6 +60,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 2
           persist-credentials: false
+      - run: shellcheck -S warning selfhost/package/install.sh selfhost/package/AppRun selfhost/package/AppRun-macos
       - name: Exercise foreground monitoring and private retention
         working-directory: selfhost/package
         run: |

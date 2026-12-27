@@ -151,6 +151,30 @@ fn start(helper: &Path, url: &str) -> Result<()> {
     anyhow::bail!("window failed to start")
 }
 
+/// Shows a failed start to a Saturn.app user, who sees no stderr.
+pub fn report_to_app(error: &anyhow::Error) {
+    if cfg!(target_os = "macos") && std::env::var_os("SATURN_FROM_APP").is_some() {
+        let _ = alert(&format!("{error:#}")).spawn();
+    }
+}
+
+/// The message is an argument, so it is never read as AppleScript.
+fn alert(message: &str) -> Command {
+    let mut osascript = Command::new("/usr/bin/osascript");
+    osascript
+        .args(["-e", "on run argv"])
+        .args([
+            "-e",
+            "display alert \"Saturn could not start\" message (item 1 of argv)",
+        ])
+        .args(["-e", "end run"])
+        .arg(message)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    osascript
+}
+
 /// Whether to attempt a browser open: not when suppressed (`--no-open`,
 /// `SATURN_NO_OPEN`) or on headless Linux. WSL is exempt from the headless
 /// guard: the `open` crate launches the Windows host browser there.
@@ -186,6 +210,17 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn an_alert_never_runs_its_message_as_a_script() {
+        let hostile = "\" & (do shell script \"id\") & \"";
+        let alert = alert(hostile);
+        let args: Vec<_> = alert.get_args().map(|a| a.to_str().unwrap()).collect();
+        let (message, scripts) = args.split_last().unwrap();
+        assert_eq!(*message, hostile);
+        assert_ne!(scripts.last(), Some(&"-e"));
+        assert!(!scripts.concat().contains("shell script"));
     }
 
     #[test]

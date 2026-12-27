@@ -182,7 +182,8 @@ stage_cargo() {
     ( cd "${REPO_ROOT}" && cargo build --release -p saturn-selfhost --features libkrun )
 }
 
-# Assemble the bundle: bin/saturn, lib/*.dylib, libexec/gvproxy, sbin/mkfs.ext4.
+# Assemble the bundle: AppRun, bin/saturn, lib/*.dylib, libexec/gvproxy,
+# sbin/mkfs.ext4. AppRun marks a tree that install.sh and self-update accept.
 stage_assemble() {
     echo "→ assemble dist tree"
     rm -rf "${DIST}"
@@ -191,6 +192,7 @@ stage_assemble() {
         "${DIST}/share/licenses/gvproxy" "${DIST}/share/licenses/e2fsprogs"
 
     bash "${SCRIPT_DIR}/mac-window/build.sh" "${DIST}"
+    install -m 755 "${SCRIPT_DIR}/AppRun-macos" "${DIST}/AppRun"
     cp "${TARGET_DIR}/release/saturn-selfhost" "${DIST}/bin/saturn"
     cp "${BUILD_DIR}/gvproxy" "${DIST}/libexec/gvproxy"
     # mke2fs invoked as mkfs.ext4 (argv[0]) auto-selects ext4 — copy, not link.
@@ -284,7 +286,7 @@ stage_linkage_and_sign() {
     codesign -d --entitlements :- "${DIST}/bin/saturn" 2>&1 |
         grep -q 'com.apple.security.hypervisor' ||
         { echo "ERROR: hypervisor entitlement missing after codesign" >&2; exit 1; }
-    "${DIST}/bin/saturn" --version
+    "${DIST}/AppRun" --version
 }
 
 # Licenses + MANIFEST, mirroring the Linux bundle: fetched at the pinned ref so a

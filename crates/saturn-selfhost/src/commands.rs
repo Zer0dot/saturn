@@ -232,7 +232,7 @@ pub(crate) const PASST: crate::disk::Tool = crate::disk::Tool {
     system: &[],
 };
 
-/// `gvproxy`: `../libexec` (tarball / brew keg layout), then a sibling.
+/// `gvproxy`: `../libexec` (macOS tarball layout), then a sibling.
 pub(crate) const GVPROXY: crate::disk::Tool = crate::disk::Tool {
     bin: "gvproxy",
     env_key: "SATURN_GVPROXY",
@@ -849,6 +849,13 @@ fn update_flow(
     (selfupdate_summary(&result), is_warning, pulled.map(|_| ()))
 }
 
+fn install_command() -> String {
+    format!(
+        "curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
+        crate::selfupdate::REPO
+    )
+}
+
 /// One printable line per outcome; an Err is loud but never fails `update`.
 pub(crate) fn selfupdate_summary(result: &Result<crate::selfupdate::Outcome>) -> String {
     use crate::selfupdate::Outcome;
@@ -857,11 +864,15 @@ pub(crate) fn selfupdate_summary(result: &Result<crate::selfupdate::Outcome>) ->
             format!("launcher updated {from} → {to} (takes effect on the next saturn command)")
         }
         Ok(Outcome::UpToDate { version }) => format!("launcher {version} is current"),
-        Ok(Outcome::Brew) => "launcher is Homebrew-managed — run `brew upgrade saturn`".into(),
+        Ok(Outcome::Brew) => format!(
+            "Homebrew no longer updates Saturn — install with: {}, then remove the old \
+             copy: brew uninstall saturn",
+            install_command()
+        ),
         Ok(Outcome::ExtractAndRun) => format!(
-            "running from an extracted AppImage — self-update can't verify the install \
-             target; reinstall: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
-            crate::selfupdate::REPO
+            "running from an extracted AppImage or archive — self-update can't verify the \
+             install target; reinstall: {}",
+            install_command()
         ),
         Ok(Outcome::Unmanaged) => {
             "launcher is not a release install — skipping launcher self-update".into()
@@ -871,8 +882,8 @@ pub(crate) fn selfupdate_summary(result: &Result<crate::selfupdate::Outcome>) ->
         }
         Err(e) => format!(
             "warning: launcher self-update failed: {e:#} — retry `saturn update` later, or \
-             reinstall: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
-            crate::selfupdate::REPO
+             reinstall: {}",
+            install_command()
         ),
     }
 }

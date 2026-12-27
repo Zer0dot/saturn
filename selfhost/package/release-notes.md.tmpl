@@ -10,10 +10,18 @@ hardware-isolated microVM.
 
 ## Install
 
+Linux x86_64, or macOS 14+ on Apple Silicon:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
-saturn up
+~/.local/bin/saturn up
 ```
+
+For the short `saturn` command, `~/.local/bin` must be on your `PATH`: the installer
+prints the line to run if it isn't.
+
+Homebrew no longer updates Saturn. If you installed with it, run the command above,
+then `brew uninstall saturn`. Canvases and keys stay.
 
 ## Assets
 
@@ -21,14 +29,14 @@ saturn up
 |---|---|
 | `saturn-x86_64.AppImage` | The `saturn` command, self-contained (default install) |
 | `saturn-x86_64.tar.gz` | Same bundle as a plain tarball (FUSE-less hosts, packagers) |
-| `saturn-aarch64-apple.tar.gz` | The `saturn` command for Apple Silicon (Homebrew installs it) |
+| `saturn-aarch64-apple.tar.gz` | The `saturn` command for macOS 14+ on Apple Silicon |
 | `saturn-native-${VERSION}-<os>-<arch>.tar.gz` | Native-mode runtime bundle (linux-x86_64, macos-aarch64); `saturn up` downloads the one it needs |
 | `SHA256SUMS` | Checksums for every asset |
 
 ## Requirements (`saturn --vm up`)
 
-- x86_64 Linux with `/dev/kvm` (hardware virtualization; `sudo usermod -aG kvm $USER` if access is denied)
-- Unprivileged user namespaces enabled — on Ubuntu 24.04+ also
+- Apple Silicon with macOS 14+, or x86_64 Linux with `/dev/kvm` (hardware virtualization; `sudo usermod -aG kvm $USER` if access is denied)
+- Linux: unprivileged user namespaces enabled — on Ubuntu 24.04+ also
   `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`
 - `saturn up` tells you exactly what to fix if a requirement is missing.
 
@@ -43,7 +51,7 @@ This release bundles:
 - **mkfs.ext4** from e2fsprogs `${E2FSPROGS_VERSION}` — GPL-2.0. Source: the Ubuntu 22.04 `e2fsprogs` source package.
 - **Caddy** `${CADDY_VERSION}` (native bundles) — Apache-2.0. Source: https://github.com/caddyserver/caddy/tree/v${CADDY_VERSION}
 
-License texts ship inside the bundles under `usr/share/licenses/` (launcher) and
-`licenses/` (native). A copy of any
+License texts ship inside the bundles under `usr/share/licenses/` (Linux launcher),
+`share/licenses/` (macOS launcher) and `licenses/` (native). A copy of any
 bundled GPL component's complete corresponding source is also available on
 written request to zer0dot.dev@gmail.com for three years from this release.

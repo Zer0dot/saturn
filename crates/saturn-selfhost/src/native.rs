@@ -1003,11 +1003,33 @@ fn command(
     Ok(cmd)
 }
 
+/// Finder and Spotlight start apps with only the system directories on PATH,
+/// where agents would miss Homebrew's and the user's tools. Others are kept.
+fn extend_finder_path(env: &mut [(std::ffi::OsString, std::ffi::OsString)]) {
+    const FINDER: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let home = env.iter().find(|(key, _)| key == "HOME");
+    let home = home.map(|(_, home)| home.clone()).unwrap_or_default();
+    let Some((_, path)) = env.iter_mut().find(|(k, v)| k == "PATH" && v == FINDER) else {
+        return;
+    };
+    // Homebrew first: /usr/bin's git and python3 may only offer to install.
+    *path = format!("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{FINDER}").into();
+    if Path::new(&home).is_absolute() {
+        for dir in [".local/bin", ".cargo/bin"] {
+            path.push(":");
+            path.push(Path::new(&home).join(dir));
+        }
+    }
+}
+
 fn prepare(plan: &Plan, launch: &Launch) -> Result<Command> {
     if let Some((path, body)) = &launch.secrets {
         crate::fsutil::write_private_atomic(path, body.as_bytes())?;
     }
-    let inherited: Vec<_> = std::env::vars_os().collect();
+    let mut inherited: Vec<_> = std::env::vars_os().collect();
+    if cfg!(target_os = "macos") {
+        extend_finder_path(&mut inherited);
+    }
     command(plan, launch, &inherited)
 }
 

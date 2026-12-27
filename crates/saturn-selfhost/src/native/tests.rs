@@ -553,6 +553,27 @@ fn children_get_only_launcher_chosen_saturn_env_and_run_in_the_root() {
 }
 
 #[test]
+fn only_a_bare_finder_path_gains_the_users_tool_directories() {
+    let finder = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let brew = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin";
+    let full = format!("{brew}:{finder}:/Users/a b/.local/bin:/Users/a b/.cargo/bin");
+    for (path, home, want) in [
+        (finder, "/Users/a b", full),
+        (finder, "", format!("{brew}:{finder}")),
+        (
+            "/nix/bin:/usr/bin:/bin",
+            "/Users/a b",
+            "/nix/bin:/usr/bin:/bin".into(),
+        ),
+    ] {
+        let mut env = vec![("HOME".into(), home.into()), ("PATH".into(), path.into())];
+        extend_finder_path(&mut env);
+        assert_eq!(env[1].1, *want);
+        assert_eq!(env[0].1, home);
+    }
+}
+
+#[test]
 fn runtime_config_splices_protected_paths_and_owns_workspace() {
     let mounts = vec![crate::runtime::Mount {
         host: PathBuf::from("/home/u/my \"proj\"\\x"),
