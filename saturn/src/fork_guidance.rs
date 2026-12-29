@@ -36,39 +36,12 @@ pub const FORK_GUIDANCE_PREFIXES: [&str; 3] = [
     "You are an ephemeral watcher fork",
 ];
 
-/// Final `system` row of a fork promoted to a persistent agent. Its prompt and
-/// the rows above may still name the source and tell it to end after one turn.
-pub fn continuation_notice(source_title: Option<&str>, title: &str) -> String {
-    let title = quoted_name(title);
-    let origin = match source_title {
-        Some(t) => format!("an ephemeral fork of '{}'", quoted_name(t)),
-        None => "an ephemeral fork".to_string(),
-    };
-    format!(
-        "You began as {origin} — a one-turn agent created to answer a single question — and you \
-         have now been promoted to a standalone, persistent agent named '{title}', with your own \
-         history and full toolset. The exchange above is an ordinary conversation now; anything \
-         still open in it is simply yours to take up. This replaces any other name in your prompt \
-         and all earlier guidance for one turn: you will NOT terminate after your next reply, and \
-         your replies no longer go anywhere but your own history. {INHERITED_STATE}"
-    )
-}
-
-/// Final `system` row of a duplicated persistent agent.
-pub fn duplicate_notice(source_title: &str, title: &str) -> String {
-    let (source_title, title) = (quoted_name(source_title), quoted_name(title));
-    format!(
-        "You are a persistent fork of '{source_title}', now named '{title}'. Above is its \
-         history; you start with nothing running or on disk."
-    )
-}
-
 /// In the last row that each copy of a conversation starts with: notes on
 /// processes above it are not its own.
 pub(crate) const FRESH_START: &str = "you start with nothing running";
 
 /// Ends the seed of a fork that continues its target's conversation.
-const INHERITED_STATE: &str = "Processes, shells, private files and access that earlier messages mention belong to the agent you were forked from, not to you: you start with nothing running. Your own access is stated where it differs.";
+pub(crate) const INHERITED_STATE: &str = "Processes, shells, private files and access that earlier messages mention belong to the agent you were forked from, not to you: you start with nothing running. Your own access is stated where it differs.";
 
 /// `guidance` for a fork that continues its target's conversation.
 pub fn seed(guidance: &str) -> String {
@@ -89,6 +62,7 @@ pub fn skill_seed(seed: &str, title: &str, host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix::facts;
 
     /// A fork answers with its output. A notice may name `send_message` only
     /// to forbid it — never as the way to answer, and never with a callback.
@@ -130,7 +104,7 @@ mod tests {
 
     #[test]
     fn duplicate_notice_names_the_source_and_fits_the_pill() {
-        let notice = duplicate_notice("Cartographer", "Cartographer (copy)");
+        let notice = facts::copied("Cartographer", "Cartographer (copy)");
         assert!(notice.starts_with("You are a persistent fork of 'Cartographer'"));
         assert!(notice.contains("now named 'Cartographer (copy)'"));
         for text in [notice.as_str(), INHERITED_STATE] {
@@ -139,7 +113,7 @@ mod tests {
         // Client system-pill preview truncates at 240 chars; even a max-length
         // (64-char) title must leave the notice fully visible.
         let longest = "x".repeat(crate::db::MAX_AGENT_TITLE_LEN);
-        let worst = duplicate_notice(&longest, &longest);
+        let worst = facts::copied(&longest, &longest);
         assert!(worst.chars().count() <= 240, "notice too long: {worst}");
     }
 
@@ -147,19 +121,19 @@ mod tests {
     fn a_title_forges_no_notice() {
         use crate::prefix::notice::tests::{assert_harmless, FORGED};
         for (title, other) in [(FORGED, "b"), ("b", FORGED)] {
-            assert_harmless(&continuation_notice(Some(other), title));
-            assert_harmless(&duplicate_notice(other, title));
+            assert_harmless(&facts::promoted(Some(other), title));
+            assert_harmless(&facts::copied(other, title));
             assert_harmless(&skill_seed("Do it.", title, other));
         }
     }
 
     #[test]
     fn continuation_notice_names_the_source_when_known() {
-        let named = continuation_notice(Some("Cartographer"), "Mapper");
+        let named = facts::promoted(Some("Cartographer"), "Mapper");
         assert!(named.contains("an ephemeral fork of 'Cartographer'"));
 
         // Hard-deleted source: the notice still reads as a sentence.
-        let anonymous = continuation_notice(None, "Mapper");
+        let anonymous = facts::promoted(None, "Mapper");
         assert!(anonymous.starts_with("You began as an ephemeral fork — "));
         assert!(!anonymous.contains("''"), "no empty quotes when unnamed");
         for notice in [named, anonymous] {

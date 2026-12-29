@@ -190,7 +190,7 @@ class MacosSelection(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         job = workflow.split('  runtime-macos-workspace:\n', 1)[1].split('\n  # ', 1)[0]
         filters = re.findall(r'- run: cargo test (--lib|--test agents) (\S+)', job)
-        self.assertEqual(len(filters), 6)
+        self.assertEqual(len(filters), 8)
         for kind, name in filters:
             with self.subTest(name=name):
                 if name == 'tools::protected_build':

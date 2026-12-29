@@ -330,3 +330,43 @@ async fn restore_refuses_stale_symlink_instead_of_exposing_external_data() {
     );
     assert!(outside.join("retained").exists());
 }
+
+/// The runtime of this test has one thread, which a removal must not hold; one
+/// whose request is dropped keeps the lock until it is through.
+#[tokio::test]
+async fn restore_removes_the_old_workspace_off_the_async_worker() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (api, pool) = workspace_app(&tmp, "u").await;
+    let agent = create_test_agent(&pool, "phoenix", None).await;
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+    let dir = tmp.path().join("agents").join(&agent.id);
+    for is_dropped in [true, false] {
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..20_000 {
+            std::fs::write(dir.join(format!("{n:05}")), "").unwrap();
+        }
+        let mut restored = Box::pin(restore(&api, &agent.id));
+        let mut seen_halfway = false;
+        let reply = loop {
+            tokio::select! {
+                biased;
+                reply = &mut restored => break Some(reply),
+                _ = tokio::task::yield_now() => {}
+            }
+            seen_halfway |= !dir.join("00000").exists() && dir.join("19999").exists();
+            if seen_halfway && is_dropped {
+                break None;
+            }
+        };
+        assert!(seen_halfway);
+        drop(restored);
+        let _guard = saturn::workspace::lock_agent_workspace(&agent.id).await;
+        match reply {
+            Some(reply) => {
+                assert_eq!(reply.ok()["restored"], true);
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            }
+            None => assert!(!dir.exists()),
+        }
+    }
+}

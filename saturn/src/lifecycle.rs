@@ -156,18 +156,10 @@ async fn cleanup_workspace_locked(
         .join(agent_id);
     let id = agent_id.to_owned();
     match tokio::task::spawn_blocking(move || {
-        match std::fs::symlink_metadata(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (true, false),
-            Err(e) => {
-                warn!(agent_id = %id, error = %e, "workspace cleanup: metadata failed; retry required");
-                return (false, false);
-            }
-            Ok(_) => {}
+        if crate::workspace::already_gone(&dir, &id) {
+            return (true, false);
         }
         let removed = crate::workspace::remove_agent_dir(&dir, &id);
-        if !removed {
-            warn!(agent_id = %id, "workspace cleanup incomplete; retry required");
-        }
         (removed, removed)
     })
     .await
@@ -330,6 +322,7 @@ fn terminate_inner<'a>(
 }
 
 /// Retries cleanup for terminated rows without touching unknown or live ids.
+/// A workspace that keeps failing is retried less and less often.
 /// The boot-only orphan sweep handles directories absent from the database.
 pub async fn retry_terminated_workspaces(
     pool: &SqlitePool,
@@ -346,13 +339,8 @@ pub async fn retry_terminated_workspaces(
         let dir = std::path::PathBuf::from(&workspace.root)
             .join("agents")
             .join(&id);
-        match std::fs::symlink_metadata(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                warn!(agent_id = %id, error = %e, "workspace cleanup retry: metadata failed");
-                continue;
-            }
-            Ok(_) => {}
+        if crate::workspace::already_gone(&dir, &id) || !crate::workspace::removal_due(&id) {
+            continue;
         }
         let _guard = crate::workspace::lock_agent_workspace(&id).await;
         if cleanup_workspace_locked(pool, workspace, &id).await.1 {

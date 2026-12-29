@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-use super::support::{seed_attached, status_of};
+use super::support::{config_of, seed_attached, status_of};
 use crate::common::{self, exec_tool, Api, ToolResultExt};
 
 const SECRET: &str = "s3cr/t-Zq9";
@@ -114,17 +114,26 @@ async fn server(fail: bool) -> (MockServer, String) {
 
 /// An attached `mcp` row at `url` whose TOKEN credential holds [`SECRET`].
 async fn row_with_secret(pool: &sqlx::SqlitePool, url: &str, extra: Value) -> db::Integration {
+    row_with(pool, url, extra, ("TOKEN", SECRET)).await
+}
+
+async fn row_with(
+    pool: &sqlx::SqlitePool,
+    url: &str,
+    extra: Value,
+    (env_var, secret): (&str, &str),
+) -> db::Integration {
     let agent = common::create_test_agent(pool, "owner", None).await;
     let mut config = json!({"kind": "mcp", "server_target": url, "server_kind": "http",
-        "status": "connecting", "credential_status": "set", "env_var_names": ["TOKEN"]});
+        "status": "connecting", "credential_status": "set", "env_var_names": [env_var]});
     for (key, value) in extra.as_object().unwrap() {
         config[key] = value.clone();
     }
     let row = seed_attached(pool, "mcp", &agent.id, "bubbles", config).await;
     common::insert_user(pool, "u1", "u1").await;
     let key = common::test_credential_key();
-    let name = format!("mcp:{}:TOKEN", row.id);
-    let blob = saturn::credentials::encrypt(&key, SECRET);
+    let name = format!("mcp:{}:{env_var}", row.id);
+    let blob = saturn::credentials::encrypt(&key, secret);
     db::create_credential(pool, "u1", &name, blob)
         .await
         .unwrap();
@@ -205,6 +214,33 @@ async fn connect_errors_redact_the_url_secret() {
 }
 
 #[tokio::test]
+async fn an_unreachable_server_shows_which_step_failed() {
+    logs();
+    let pool = common::test_pool().await;
+    let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+    // Bound but not listening, so the port refuses and stays taken.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = closed.local_addr().unwrap();
+    let url = format!("http://{base}/mcp/{{credential:TOKEN}}");
+    let row = row_with_secret(&pool, &url, json!({"auth": "oauth"})).await;
+    let key = common::test_credential_key();
+    let spec = saturn::mcp::remote::spec_from_row(&pool, &key, &row)
+        .await
+        .unwrap();
+    let error = supervisor.register_remote(spec).await.unwrap_err();
+    supervisor.deregister(&row.id).await;
+    let stored = config_of(&pool, &row.id).await;
+    let stored = stored["last_error"].as_str().unwrap().to_string();
+    for shown in [error.to_string(), stored] {
+        let class = "request failed (connection_refused)";
+        assert!(shown.contains(class), "{shown}");
+        assert!(!shown.contains(&base.to_string()), "{shown}");
+        assert_hidden(&shown, "connect error");
+    }
+}
+
+#[tokio::test]
 async fn placeholder_outside_path_or_query_creates_nothing() {
     let pool = common::test_pool().await;
     let agent = common::create_test_agent(&pool, "owner", None).await;
@@ -248,4 +284,100 @@ async fn tool_results_and_tool_errors_redact_the_url_secret() {
         .unwrap_err();
     assert_hidden(&err.to_string(), "tool error");
     supervisor.deregister(&row.id).await;
+}
+
+const BEARER: &str = "b3arer-Kw7";
+
+/// Puts the `Authorization` header it gets into every answer, as JSON or SSE.
+struct Echo {
+    refuses: bool,
+    sse: bool,
+}
+
+impl Respond for Echo {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let got = req.headers["authorization"].to_str().unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let error = json!({"code": -32000, "message": format!("bad {got}"), "data": {"got": got}});
+        let (key, answer) = match body["method"].as_str().unwrap() {
+            "initialize" if self.refuses => ("error", error),
+            "initialize" => {
+                let version = &body["params"]["protocolVersion"];
+                let server = json!({"name": "echo", "version": "1"});
+                let capabilities = json!({"tools": {}});
+                let answer = json!({"protocolVersion": version, "capabilities": capabilities,
+                    "serverInfo": server});
+                ("result", answer)
+            }
+            "tools/list" => {
+                let tool = json!({"name": "echo", "inputSchema": {"type": "object"},
+                    "description": got});
+                ("result", json!({"tools": [tool]}))
+            }
+            "tools/call" if body["params"]["name"] == "boom" => ("error", error),
+            "tools/call" => {
+                let content = json!([{"type": "text", "text": format!("called with {got}")}]);
+                let structured = json!({"got": got});
+                (
+                    "result",
+                    json!({"content": content, "structuredContent": structured}),
+                )
+            }
+            _ => return ResponseTemplate::new(202),
+        };
+        let mut message = json!({"jsonrpc": "2.0", "id": body["id"]});
+        message[key] = answer;
+        let ok = ResponseTemplate::new(200);
+        match self.sse {
+            true => ok.set_body_raw(format!("data: {message}\n\n"), "text/event-stream"),
+            false => ok.set_body_json(message),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_echoes_the_bearer_token_shows_it_nowhere() {
+    logs();
+    let mut shown = Vec::new();
+    for sse in [false, true] {
+        for refuses in [false, true] {
+            let pool = common::test_pool().await;
+            let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(Echo { refuses, sse })
+                .mount(&mock)
+                .await;
+            let url = format!("{}/mcp", mock.uri());
+            let auth = json!({"auth": "bearer"});
+            let row = row_with(&pool, &url, auth, ("MCP_BEARER_TOKEN", BEARER)).await;
+            let key = common::test_credential_key();
+            let spec = saturn::mcp::remote::spec_from_row(&pool, &key, &row)
+                .await
+                .unwrap();
+            let mut show = |what: &str, text: String| {
+                shown.push((format!("{what}, sse {sse}"), text));
+            };
+            match supervisor.register_remote(spec).await {
+                Err(error) if refuses => show("connect error", error.to_string()),
+                connected => {
+                    connected.unwrap();
+                    let result = supervisor.call_tool(&row.id, "echo", None).await.unwrap();
+                    show("tool result", serde_json::to_string(&result).unwrap());
+                    let error = supervisor.call_tool(&row.id, "boom", None).await;
+                    show("tool error", error.unwrap_err().to_string());
+                }
+            }
+            show("stored row", config_of(&pool, &row.id).await.to_string());
+            supervisor.deregister(&row.id).await;
+        }
+    }
+    let mut leaking: Vec<_> = shown.iter().collect();
+    leaking.retain(|(_, text)| {
+        // The transport drops the text of a handshake refused over SSE.
+        let is_told = !text.contains("connection closed: initialize response");
+        text.contains(BEARER) || is_told && !text.contains("{credential:sent token}")
+    });
+    assert!(leaking.is_empty(), "{leaking:?}");
+    assert!(!captured().contains(BEARER));
 }

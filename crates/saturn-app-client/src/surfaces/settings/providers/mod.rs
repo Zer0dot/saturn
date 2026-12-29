@@ -539,7 +539,6 @@ fn inspector(
                     }
                     if let Some(url) = codex.authorize_url {
                         a { class: "ui-button", href: url, target: "_blank", rel: "noopener noreferrer", "Continue sign-in at provider" }
-                        p { class: "settings-help", "Opening consent is not a completed sign-in. Return here and refresh status." }
                     }
                     if codex.pending_login {
                         Field { id: "codex-redirect", label: "Complete redirect address", value: codex.redirect.clone(), secret: true,

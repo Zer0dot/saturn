@@ -602,7 +602,8 @@ async fn a_fork_or_copy_elsewhere_leaves_the_state_behind() {
         ("openai_resp::qwen", GATE, &TEXT[..]),
         (GPT, OPENAI_A, &ALL[..]),
     ] {
-        let copy = db::duplicate_persistent_agent(pool, &agent, model, None).await;
+        let copy =
+            db::duplicate_persistent_agent(pool, &Default::default(), &agent, model, None).await;
         let sent = world.ask(&copy.unwrap(), model, to).await;
         assert_eq!(sent.repeats(OPENAI_A), kept, "copy on {model}");
         let bound = db::get_latest_history_rowid(pool, &agent.id).await.unwrap();
@@ -748,7 +749,9 @@ async fn a_change_between_two_summary_attempts_rebuilds_the_summary() {
     world.codex(Login::sign_in("at-1", "rt-1", &models)).await;
     world.ask(&agent, GPT, codex("at-1")).await;
     world.fill(&agent).await;
-    let copy = db::duplicate_persistent_agent(&world.state.pool, &agent, GPT, None).await;
+    let copy =
+        db::duplicate_persistent_agent(&world.state.pool, &Default::default(), &agent, GPT, None)
+            .await;
 
     world.fail_next(|state| take_over(state, GPT));
     let sent = world.compact(&agent, GPT, 100).await;

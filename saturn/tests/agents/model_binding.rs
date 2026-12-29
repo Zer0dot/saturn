@@ -128,9 +128,10 @@ async fn explicit_tier_survives_duplicate_ask_skill_and_continuation() {
     )
     .await
     .unwrap();
-    let duplicate = db::duplicate_persistent_agent(pool, &target, "Tier duplicate", None)
-        .await
-        .unwrap();
+    let duplicate =
+        db::duplicate_persistent_agent(pool, &Default::default(), &target, "Tier duplicate", None)
+            .await
+            .unwrap();
     let side_ask = db::create_initial_ask(
         pool,
         &target,
@@ -168,9 +169,10 @@ async fn explicit_tier_survives_duplicate_ask_skill_and_continuation() {
     .await
     .map_err(|e| e.source)
     .unwrap();
-    let continued = db::materialize_persistent_fork(pool, &fork, "Tier continued")
-        .await
-        .unwrap();
+    let continued =
+        db::materialize_persistent_fork(pool, &Default::default(), &fork, "Tier continued")
+            .await
+            .unwrap();
     let root = tempfile::tempdir().unwrap();
     let (skill, _) = saturn::skills::run::spawn_skill_fork(
         pool,

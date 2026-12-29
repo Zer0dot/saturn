@@ -1,6 +1,6 @@
 use super::{db, IDLE_SECONDS, LIVE};
 use crate::db::live_tool_scout_parent;
-use crate::prefix::{notice, NoticeKind};
+use crate::prefix::{facts, notice, NoticeKind};
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// The gateway supplies actual caller identity; packages cannot choose a target.
@@ -39,17 +39,11 @@ impl<'a> Actor<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum PinAction<'a> {
     Attach(&'a str),
     Detach(&'a str),
     Swap { from: &'a str, to: &'a str },
-}
-
-fn label(actor: Actor<'_>) -> &'static str {
-    match actor {
-        Actor::Agent(_) => "[Tool loadout]",
-        Actor::Scout { .. } => "[Tool scout]",
-    }
 }
 
 pub async fn change_pin(
@@ -60,7 +54,7 @@ pub async fn change_pin(
 ) -> Result<bool, String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     let target = actor.target_on(&mut tx).await?;
-    let (changed, detail) = match action {
+    let changed = match action {
         PinAction::Detach(name) => {
             let n = sqlx::query(
                 "DELETE FROM tool_pins WHERE canvas=? AND agent=?
@@ -73,7 +67,7 @@ pub async fn change_pin(
             .await
             .map_err(db)?
             .rows_affected();
-            (n > 0, format!("Unpinned `{name}`"))
+            n > 0
         }
         PinAction::Attach(name) | PinAction::Swap { to: name, .. } => {
             let sql = format!(
@@ -88,7 +82,7 @@ pub async fn change_pin(
                     .await
                     .map_err(db)?
                     .ok_or("unknown or expired tool")?;
-            let (swapped, detail) = if let PinAction::Swap { from, .. } = action {
+            let swapped = if let PinAction::Swap { from, .. } = action {
                 if old_name.as_deref() != Some(from) {
                     return Err("replacement is not a fork of the pinned tool".into());
                 }
@@ -104,9 +98,9 @@ pub async fn change_pin(
                 if n != 1 {
                     return Err("original tool not pinned".into());
                 }
-                (true, format!("Swapped `{from}` for `{name}`"))
+                true
             } else {
-                (false, format!("Pinned `{name}`"))
+                false
             };
             let n = sqlx::query(
                 "INSERT INTO tool_pins (canvas,agent,revision) VALUES(?,?,?)
@@ -119,15 +113,16 @@ pub async fn change_pin(
             .await
             .map_err(db)?
             .rows_affected();
-            (swapped || n > 0, detail)
+            swapped || n > 0
         }
     };
     if changed {
+        let is_scout = matches!(actor, Actor::Scout { .. });
         // Notices share tool_pins' DB; WAL commits aren't atomic across DBs.
         let queued = sqlx::query("INSERT INTO tool_pin_notices (id,canvas,agent,body,created_at)
              SELECT ?,?,?,?,unixepoch() WHERE (SELECT COUNT(*) FROM tool_pin_notices WHERE canvas=?) < 4096")
             .bind(uuid::Uuid::new_v4().to_string()).bind(canvas).bind(target)
-            .bind(format!("{} {detail}",label(actor))).bind(canvas)
+            .bind(facts::pin_changed(is_scout, action)).bind(canvas)
             .execute(&mut *tx).await.map_err(db)?;
         if queued.rows_affected() != 1 {
             return Err("tool notice queue full; try again after notice delivery".into());
@@ -169,7 +164,7 @@ pub async fn recommend(
         return Err("unknown or expired tool".into());
     }
     let reason = notice::quoted(reason, 300);
-    let body = format!("{} Suggested `{name}` — {reason}", label(actor));
+    let body = format!("{}Suggested `{name}` — {reason}", facts::pinner(true));
     let queued = notice::queue_on(&mut tx, target, NoticeKind::Scout, &body);
     queued.await.map_err(db)?;
     tx.commit().await.map_err(db)

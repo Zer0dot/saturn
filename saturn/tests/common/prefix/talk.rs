@@ -246,6 +246,14 @@ impl World {
         });
     }
 
+    /// Gives the operator, who sends each [`Talk::user_turn`], another name.
+    pub fn rename_user(&self, name: &str) -> impl Future<Output = ()> + Send + 'static {
+        let (api, body) = (self.api.clone(), json!({ "display_name": name }));
+        async move {
+            api.put("/api/v1/me/display-name", body).await.ok();
+        }
+    }
+
     /// Edits where requests for `wire`'s model go, and with which credential.
     pub fn route(&self, wire: Wire, edit: impl FnOnce(&mut ModelOverride)) {
         let mut overrides = self.state.models_overrides.write().unwrap();
@@ -314,6 +322,12 @@ impl Talk {
     /// Queues `message` and runs the turn that answers it with `replies`.
     pub async fn turn(&mut self, message: &str, replies: Vec<Reply>) {
         create_test_message(&self.world.state.pool, &self.id, message).await;
+        self.resume(replies).await.expect("turn failed");
+    }
+
+    /// [`Self::turn`] for a `message` that the operator sends.
+    pub async fn user_turn(&mut self, message: &str, replies: Vec<Reply>) {
+        self.post("inbox", json!({ "payload": message })).await;
         self.resume(replies).await.expect("turn failed");
     }
 

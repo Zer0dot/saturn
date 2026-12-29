@@ -344,7 +344,8 @@ async fn o31_copies_and_forks_take_no_old_reasoning_elsewhere() {
             first.turn("three", vec![text("3")]).await;
             assert!(private(&first.canon().messages), "{wire:?}");
 
-            let copy = db::duplicate_persistent_agent(pool, &agent, "Copy", None);
+            let skills = &world.state.config.skills;
+            let copy = db::duplicate_persistent_agent(pool, skills, &agent, "Copy", None);
             let mut copy = talk.continued_by(&copy.await.unwrap().id);
             endpoint(&talk, wire, Some("https://elsewhere.test/v1/".into()));
             for other in [&mut talk, &mut side, &mut copy] {

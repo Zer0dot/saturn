@@ -125,14 +125,7 @@ pub(super) async fn judge_with_instructions(
         );
         Err(TOO_LARGE_FOR_JEV)
     } else {
-        jev.score(&prompt).await.map_err(|e| {
-            if prompt.hides_provider_details() {
-                tracing::warn!("approval Jev call failed");
-            } else {
-                tracing::warn!(error = %e, "approval Jev call failed");
-            }
-            "Jev was unavailable"
-        })
+        jev.score(&prompt).await.map_err(|_| "Jev was unavailable")
     };
     let p = match scored {
         Ok(answer) => answer.p_block,

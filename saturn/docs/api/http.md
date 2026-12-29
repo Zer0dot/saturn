@@ -81,7 +81,7 @@ Body:
 | `POST /login` | `{display_name, timezone?, existing?}` | 200 `User` + `Set-Cookie` | 400 `invalid_display_name` · `invalid_timezone`; 409 `name_collision` · `name_exists` | Public |
 | `POST /logout` | — | 200 `{"ok":true}` + expiring cookie | — | |
 | `GET /me` | — | 200 `User` | — | Header `Saturn-History-Sync: 1` advertises `POST …/history/sync` |
-| `PUT /me/display-name` | `{display_name}` | 200 `User` | 400 `invalid_display_name`; 404 `user_not_found`; 409 `name_collision` | |
+| `PUT /me/display-name` | `{display_name}` | 200 `User` | 400 `invalid_display_name`; 404 `user_not_found`; 409 `name_collision` | A new name is a [runtime notice](models.md#runtime-notices) for agents that know the user |
 | `PUT /me/timezone` | `{timezone}`; `null` or `""` clears | 204 | 400 `invalid_timezone`; 404 `user_not_found` | |
 | `GET /me/recent` | `?limit` (1–100, default 20) | 200 `[{agent_id, last_sent_at}]` | 400 `invalid_query_param` | `last_sent_at` RFC 3339 |
 | `GET /users` | — | 200 `User[]` by `created_at` | — | |
@@ -233,11 +233,12 @@ Body:
 | Retry | Only `errored` persistent agents; the failed message stays queued and reruns |
 | Retry after a compaction halt | Drops oldest history until it fits and adds `[TRUNCATED HISTORY - N oldest messages dropped…]` |
 | Duplicate: source | A live persistent agent; becomes the copy's `parent_id` |
-| Duplicate: copied | Config, avatar, stored system prompt (a `system` row states the new name; the prompt itself changes at the next compaction), settled history (`message_id` nulled; a trailing unanswered prompt trimmed), HTTP/MCP integrations, skill loadout |
+| Duplicate: copied | Config, avatar, stored system prompt (a `system` row states the new name; the prompt itself changes at the next compaction), settled history (rows keep their `message_id`, so the copy also hears when a user in them changes their name; a trailing unanswered prompt trimmed), HTTP/MCP integrations, skill loadout |
 | Duplicate: not copied | Inbox, callbacks, errors, schedule/webhook/watcher attachments, files |
-| Duplicate: request | `up_to_seq` is an inclusive cutoff. `title` defaults to `"<title> (copy)"`, then `(copy N)` |
+| Duplicate: request | `up_to_seq` is an inclusive cutoff. What later notices of the source said is told to the copy as far as it holds for it. `title` defaults to `"<title> (copy)"`, then `(copy N)` |
 | Revert, rewind: order | Stop; up to 3 settle → clear-inbox → recheck loops of ≤10 s (`revert_timeout`); delete own rows `seq ≥ anchor` in one transaction; clear any error |
 | Revert, rewind: live forks | Keep the deleted rows as their own copies |
+| Revert, rewind: notices | What only the deleted rows said of the agent and still holds is queued as new [runtime notices](models.md#runtime-notices), which come within `poll_interval_ms` or with the next message (`agent.history_updated`) |
 | Revert, rewind: later failure | Inbox clearing is not rolled back |
 | Rewind | `message_id` is the inbox message UUID on the caller's own ordinary human history row; anything else → `404 editable_message_not_found` before any side effect. No message is resent |
 
@@ -818,7 +819,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 |---|---|---|---|
 | `POST /auth/codex/start` | — | 200 `{authorize_url}` | 409 `callback_port_unavailable` · `callback_unreachable` (non-native API on loopback) · `callback_exposed` (native API off loopback) |
 | `POST /auth/codex/complete` | `{redirect_url}` (full URL or `code=…&state=…`) | 200 `{connected:true}` | 400 `invalid_redirect_url` · `sign_in_declined`; 409 `stale_login` · `signed_out` · `catalog_collision`; 502 `exchange_failed` · `no_refresh_token` |
-| `GET /auth/codex/status` | — | 200 `{connected, account_id?, plan?, needs_relogin, pending_login, models}` | — |
+| `GET /auth/codex/status` | — | 200 `{connected, account_id?, plan?, needs_relogin, pending_login, last_sign_in?, models}`; `last_sign_in`: `succeeded` · `declined` · `failed`, how the last started sign-in ended, whatever credential is stored. Absent while one is pending, 10 min after its redirect, after a sign-out or restart, or if it expired unused | — |
 | `POST /auth/codex/refresh-models` | — | 200 `{changed, count, added, removed, last_success_at}` | 409 `not_connected` · `relogin_required` · `login_changed` · `catalog_collision`; 429 `refresh_in_progress`; 502 `token_refresh_failed` · `catalog_refresh_failed` |
 | `POST /auth/codex/logout` | — | 204 | — |
 
@@ -826,7 +827,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 |---|---|
 | Availability | Routes exist only when the launcher sets `SATURN_SELFHOST__CODEX_OAUTH`; otherwise 404 |
 | OpenAI redirect | Lands on `http://localhost:1455/auth/callback`, a temporary listener, not this API |
-| `complete` | For browsers not on the Saturn host; one use per login |
+| `complete` | For browsers not on the Saturn host; one exchange per login. The address of the login that last signed in, through the redirect or here, still answers 200 for 10 minutes, until a new `start`, a logout, another account or a refused refresh. While the redirect's own exchange runs, the reply waits for its outcome |
 | Success | Stores the token as a managed custom provider (`managed_by: "codex"`); a background loop refreshes it. Each sign-in replaces `account_id` and `plan` |
 | Refused token | When ChatGPT answers a turn, its compaction or its approval judge with 401, Saturn refreshes the token and sends the same request once more. Turns refused together share one refresh |
 | Two accounts | The subscription's `openai_resp::<slug>`, labelled `<slug> (Codex)`, and the API key's `<slug>` are separate models. No sign-in, refresh or logout moves a pin or a running turn from one to the other |

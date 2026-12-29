@@ -65,7 +65,7 @@
   - Readings < 0.5 are ignored; > 3.0 are capped.
 - Trigger, input budget, final ingress check, retained tail, summarizer budget and retry truncation all divide by the ratio. A new reading moves later decisions only, never a stored row.
 - Media counts at Claude's documented token costs, for the ratio and for the trigger. The final ingress check leaves it out: the provider judges it.
-- Before a reading (new agent, new model, restart): `claude-*` models assume 2.0, others 1.0.
+- Before a reading (new agent, new model): `claude-*` models assume 2.0, others 1.0. A restart reloads the stored reading. A duplicated, forked-from-message or continued agent starts from its source's reading for the same model.
 
 ## Recent-history budget
 
@@ -96,7 +96,7 @@
 - Executor: delivery, assistant, tool results, attached and tool-read media, interrupts, provider errors.
 - Markers: callback, fork.
 - Notices: skill, tool pin, scout receipt, name, role (up to 8,000 characters), workstream dissolve, system prompt. While a turn runs they wait in `pending_notices`; only the turn's owner appends them, before its new messages or after a tool round. An idle agent gets scout receipts and a dissolve from housekeeping (every `poll_interval_ms`, not while the dispatcher is paused), the rest at once. Housekeeping leaves the queue of a turn that halted or crashed alone until its messages are processed.
-- Message-edit revert (the only product edit path: stop → settle → clear inbox → delete from anchor).
+- Message-edit revert (the only product edit path: stop → settle → clear inbox → delete from anchor). It keeps the epoch and every row left; what the deleted rows said of the agent and still holds is queued in the same transaction.
 - Conversion of rows from older versions.
 - Compaction and operator-only force truncation (lossy recovery for a halted agent).
 - Duplicate/fork copies (of new agents, and of live forks before their parent's rows change), backup restore and import (inactive or new identities).

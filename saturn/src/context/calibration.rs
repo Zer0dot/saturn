@@ -1,7 +1,8 @@
 //! Provider prompt tokens per cl100k token Saturn counts, read from the last
 //! request's `usage.prompt_tokens` for the same agent and model. Readings
-//! persist per agent in `settings` (`token_ratio:<agent id>`); forks start
-//! from their parent's reading and never store their own.
+//! persist per agent in `settings` (`token_ratio:<agent id>`). Ephemeral forks
+//! start from their parent's reading and never store their own; a persistent
+//! copy is created with its source's, then stores its own.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +14,6 @@ pub const CLAUDE_DEFAULT_RATIO: f64 = 2.0;
 /// Lower readings are misreports (e.g. a gateway omitting cached tokens).
 const MIN_PLAUSIBLE_RATIO: f64 = 0.5;
 const MAX_RATIO: f64 = 3.0;
-/// Readings that move less than this aren't rewritten to the database.
-const PERSIST_DELTA: f64 = 0.01;
 
 /// Last reading per agent: (model, ratio).
 static READINGS: LazyLock<Mutex<HashMap<String, (String, f64)>>> =
@@ -135,7 +134,7 @@ impl TokenRatio {
     }
 
     /// Records `real` provider tokens for a request counted at `counted`;
-    /// persists under `agent_id` when it moved (`None`, a fork: this turn only).
+    /// persists under `agent_id` (`None`, a fork: this turn only).
     /// Returns the ratio now in effect, or `None` when ignored as implausible.
     pub async fn record(
         &self,
@@ -157,21 +156,30 @@ impl TokenRatio {
         let Some(agent_id) = agent_id else {
             return Some(ratio);
         };
-        let previous = READINGS
+        READINGS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(agent_id.to_string(), (model.to_string(), ratio));
-        let moved = previous.is_none_or(|(read_model, read_ratio)| {
-            read_model != model || (read_ratio - ratio).abs() >= PERSIST_DELTA
-        });
-        if moved {
-            let json = serde_json::json!([model, ratio]).to_string();
-            if let Err(error) = crate::db::set_setting(pool, &setting_key(agent_id), &json).await {
-                tracing::warn!(%agent_id, %error, "Failed to persist the token ratio");
-            }
+        let json = serde_json::json!([model, ratio]).to_string();
+        if let Err(error) = crate::db::set_setting(pool, &setting_key(agent_id), &json).await {
+            tracing::warn!(%agent_id, %error, "Failed to persist the token ratio");
         }
         Some(ratio)
     }
+}
+
+/// Stores the reading that `source` uses, with its model, for its copy `to`.
+pub(crate) async fn copy_reading(
+    conn: &mut sqlx::SqliteConnection,
+    source: &crate::db::Agent,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO settings (key, value) SELECT ?, value FROM settings WHERE key = ?")
+        .bind(setting_key(to))
+        .bind(setting_key(reading_agent(source)))
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 fn setting_key(agent_id: &str) -> String {
@@ -226,6 +234,16 @@ mod tests {
         let other = TokenRatio::for_agent(agent, "claude-sonnet-4-6");
         other.restore(&pool, agent, "claude-sonnet-4-6").await;
         assert_eq!(other.get(), CLAUDE_DEFAULT_RATIO);
+
+        // Drift in small steps is persisted too.
+        for real in [12_950, 12_900, 12_850, 12_800, 12_750] {
+            ratio.record(&pool, Some(agent), opus, real, 10_000).await;
+        }
+        READINGS.lock().unwrap().remove(agent);
+        let restarted = TokenRatio::for_agent(agent, opus);
+        restarted.restore(&pool, agent, opus).await;
+        assert_eq!(restarted.get(), 1.275);
+        ratio.record(&pool, Some(agent), opus, 13_000, 10_000).await;
 
         // A fork's reading only lasts its turn.
         let fork = TokenRatio::for_agent(agent, opus);

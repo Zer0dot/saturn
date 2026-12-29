@@ -8,7 +8,7 @@ use crate::api::{
 use crate::db::{self, AgentStatus};
 use crate::events::{self, SystemEvent};
 use crate::lifecycle::{self, StopError};
-use crate::prefix::notice::{inert, quoted_name};
+use crate::prefix::facts;
 use crate::prefix::NoticeKind;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -324,16 +324,12 @@ pub(super) async fn update_agent_handler(
         }
     }
     if title_changing {
-        let notice = format!(
-            "Your name has been changed from \"{}\" to \"{}\". Use the new name going forward.",
-            quoted_name(&agent.title),
-            quoted_name(&updated.title),
-        );
+        let notice = facts::renamed(&agent.title, &updated.title);
         post_notice(&state, &updated.id, NoticeKind::Identity, &notice).await;
     }
     let role = updated.role.as_deref().unwrap_or_default();
     if role != agent.role.as_deref().unwrap_or_default() {
-        let notice = role_notice(role);
+        let notice = facts::role(role);
         post_notice(&state, &updated.id, NoticeKind::Identity, &notice).await;
     }
     // Passive notice only, no dispatch; skip ephemeral forks (fan-out parity).
@@ -341,21 +337,6 @@ pub(super) async fn update_agent_handler(
         crate::api::settings::post_system_prompt_changed_notice(&state, &updated.id).await;
     }
     Ok(Json(updated).into_response())
-}
-
-/// Tells a role with its line breaks, or how much of it is left out.
-fn role_notice(role: &str) -> String {
-    const MAX: usize = 8_000;
-    if role.is_empty() {
-        return "Your role has been removed.".to_owned();
-    }
-    let shown: String = role.chars().take(MAX).collect();
-    let shown = inert(&shown.replace('\n', "\\n"));
-    let cut = match role.chars().count().saturating_sub(MAX) {
-        0 => String::new(),
-        left => format!("… ({left} more characters)"),
-    };
-    format!("Your role has been changed to: {shown}{cut}")
 }
 
 pub(super) async fn list_agents(
@@ -609,7 +590,7 @@ pub(super) async fn restore_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _workspace_guard = crate::workspace::lock_agent_workspace(&id).await;
+    let workspace_guard = crate::workspace::lock_agent_workspace(&id).await;
     let agent = agent_or_404(&state.pool, &id).await?;
     if agent.ephemeral_parent_id.is_some() {
         return Err(ApiError::conflict(
@@ -630,22 +611,25 @@ pub(super) async fn restore_agent_handler(
 
     // Old private files must not survive into the restored workspace; the
     // per-id lock also waits for a cleanup that is still running.
-    if state.config.workspace.enabled {
-        let dir = agent_dir(&state, &id);
-        let cleaned = match std::fs::symlink_metadata(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Ok(_) => crate::workspace::remove_agent_dir(&dir, &id),
-            Err(_) => false,
-        };
-        if !cleaned {
+    let _workspace_guard = if state.config.workspace.enabled {
+        let (dir, owner) = (agent_dir(&state, &id), id.clone());
+        // It outlives a request that is dropped, and so must the lock.
+        let cleanup = tokio::task::spawn_blocking(move || {
+            use crate::workspace::{already_gone, remove_agent_dir};
+            let cleaned = already_gone(&dir, &owner) || remove_agent_dir(&dir, &owner);
+            cleaned.then_some(workspace_guard)
+        });
+        cleanup.await.ok().flatten().ok_or_else(|| {
             tracing::warn!(agent_id = %id, "restore: stale workspace cleanup failed; retry required");
-            return Err(ApiError::new(
+            ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "workspace_cleanup_failed",
                 "Could not clear the old private workspace; retry restore",
-            ));
-        }
-    }
+            )
+        })?
+    } else {
+        workspace_guard
+    };
 
     if !db::restore_agent(&state.pool, &id).await? {
         return Err(ApiError::conflict(
@@ -655,13 +639,7 @@ pub(super) async fn restore_agent_handler(
     }
     let old_title = agent.title;
     let agent = agent_or_404(&state.pool, &id).await?;
-    let renamed = (agent.title != old_title).then(|| {
-        format!(
-            "You were restored as \"{}\" because another agent has taken the name \"{}\".",
-            quoted_name(&agent.title),
-            quoted_name(&old_title),
-        )
-    });
+    let renamed = (agent.title != old_title).then(|| facts::restored(&agent.title, &old_title));
 
     if state.config.workspace.enabled {
         if let Err(e) = crate::workspace::ensure_agent_owned_dir(
@@ -778,6 +756,7 @@ pub(super) async fn continue_conversation_handler(
         ));
     }
 
+    let config = &state.config.skills;
     let (agent, created) = if exchange.is_some() {
         if let Some(title) = &body.title {
             db::validate_agent_title(title)
@@ -786,6 +765,7 @@ pub(super) async fn continue_conversation_handler(
         let limits = &state.config.limits;
         db::promote_ask_exchange(
             &state.pool,
+            config,
             &fork_id,
             body.title.as_deref(),
             limits.enabled.then_some(limits.max_persistent_agents),
@@ -798,7 +778,7 @@ pub(super) async fn continue_conversation_handler(
     } else {
         let title = copy_title(&state.pool, body.title, &fork.title, "continued").await?;
         check_agent_cap(&state).await?;
-        let agent = db::materialize_persistent_fork(&state.pool, &fork, &title)
+        let agent = db::materialize_persistent_fork(&state.pool, config, &fork, &title)
             .await
             .map_err(mutation_error)?;
         (agent, true)
@@ -842,9 +822,11 @@ pub(super) async fn duplicate_agent_handler(
     };
     let title = copy_title(&state.pool, body.title, &source.title, "copy").await?;
     check_agent_cap(&state).await?;
-    let agent = db::duplicate_persistent_agent(&state.pool, &source, &title, body.up_to_seq)
-        .await
-        .map_err(mutation_error)?;
+    let config = &state.config.skills;
+    let agent =
+        db::duplicate_persistent_agent(&state.pool, config, &source, &title, body.up_to_seq)
+            .await
+            .map_err(mutation_error)?;
     Ok(announce_new_agent(&state, agent, "duplicated").await)
 }
 
@@ -1081,12 +1063,14 @@ async fn reset_history(
         ));
     }
 
+    let config = &state.config.skills;
     let (deleted, effective_from_seq) = match anchor_id {
         Some(anchor_id) => {
             let reverted = match &owner {
                 Some((message_id, user_id)) => {
                     db::revert_owned_history_from_anchor(
                         &state.pool,
+                        config,
                         &id,
                         &anchor_id,
                         message_id,
@@ -1094,7 +1078,9 @@ async fn reset_history(
                     )
                     .await?
                 }
-                None => db::revert_history_from_row_id(&state.pool, &id, &anchor_id).await?,
+                None => {
+                    db::revert_history_from_row_id(&state.pool, config, &id, &anchor_id).await?
+                }
             };
             reverted.ok_or_else(|| {
                 anchor_changed("History was compacted while the turn settled — refresh and retry")

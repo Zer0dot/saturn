@@ -13,7 +13,7 @@ use crate::models::{
 };
 use crate::net::api;
 
-use super::codex_sign_in::healthy;
+use super::codex_sign_in::{healthy, use_followed_sign_in};
 use super::model_context::ModelRowEditor;
 use super::save_flow::{spawn_busy, use_key_draft, KeyForm};
 use saturn_app_client::dom::confirm;
@@ -67,32 +67,18 @@ pub fn ProvidersAndModelsSection() -> Element {
     let codex = super::codex_sign_in::use_codex_status(reload);
     let codex_status_revision = use_context::<Signal<crate::models::CodexStatusRequestRevision>>();
     let codex_waiting = use_signal(|| false);
+    use_followed_sign_in(codex, codex_status_revision, codex_waiting, reload, toasts);
     // Pasted `localhost:1455` address, for a browser that isn't on the host.
     let mut codex_redirect = use_signal(String::new);
-    let codex_pending = codex.read().as_ref().is_some_and(|s| s.pending_login);
-    let codex_flow = codex_waiting() || codex_pending;
+    let codex_flow =
+        use_memo(move || codex_waiting() || codex.read().as_ref().is_some_and(|s| s.pending_login));
 
     // Custom ids known when a create flow opened; the first id outside it is
     // the provider just created, and gets selected once the refetch lands.
     let mut known_custom = use_signal(|| None::<Vec<String>>);
     // Subscription whose sign-in just ended; its row is selected once listed.
     let mut want_managed = use_signal(|| None::<&'static str>);
-    // A sign-in that starts takes the selection (its temporary row holds the
-    // completion step); one that ends hands it to the subscription's row.
-    let mut flow_seen = use_signal(|| false);
-    use_effect(move || {
-        let codex_on = codex_waiting() || codex.read().as_ref().is_some_and(|s| s.pending_login);
-        if codex_on == *flow_seen.peek() {
-            return;
-        }
-        flow_seen.set(codex_on);
-        if codex_on {
-            want_managed.set(None);
-            selected.set(Some(SIGN_IN_CODEX.to_string()));
-        } else {
-            want_managed.set(Some("codex"));
-        }
-    });
+    use_sign_in_step(codex_flow, selected, want_managed, codex_redirect);
     use_effect(move || {
         let list = custom.read();
         if let Some(kind) = want_managed() {
@@ -192,7 +178,7 @@ pub fn ProvidersAndModelsSection() -> Element {
     }
     // A sign-in in progress is its own temporary row, listed even under a
     // search so its completion step can never be filtered out of reach.
-    if codex_flow {
+    if codex_flow() {
         entries.push((
             SIGN_IN_CODEX.to_string(),
             "ChatGPT sign-in".to_string(),
@@ -293,13 +279,12 @@ pub fn ProvidersAndModelsSection() -> Element {
                                 rows: view.rows,
                                 force_open: view.force_open,
                                 codex_status: codex,
-                                codex_status_revision,
                                 codex_waiting,
                                 reload,
                             }
                         }
                     }
-                    if codex_flow {
+                    if codex_flow() {
                         div {
                             class: "sl-inspector-slot",
                             "data-active": active(SIGN_IN_CODEX),
@@ -373,13 +358,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                     on_pick_oauth: move |_| {
                         show_catalog.set(false);
                         search.set(String::new());
-                        super::codex_sign_in::start_sign_in(
-                            codex,
-                            codex_status_revision,
-                            codex_waiting,
-                            reload,
-                            toasts,
-                        );
+                        super::codex_sign_in::start_sign_in(codex_waiting, toasts);
                     },
                 }
             }
@@ -601,6 +580,31 @@ fn ModelsOverrides(rows: Vec<ModelContextRow>) -> Element {
     }
 }
 
+/// A sign-in that starts takes the selection: its temporary row holds the
+/// completion step. One that ends hands it to the subscription's row and drops
+/// the pasted address, which no later sign-in can use.
+fn use_sign_in_step(
+    flow: Memo<bool>,
+    mut selected: Signal<Option<String>>,
+    mut want_managed: Signal<Option<&'static str>>,
+    mut redirect: Signal<String>,
+) {
+    let mut seen = use_signal(|| false);
+    use_effect(move || {
+        if flow() == *seen.peek() {
+            return;
+        }
+        seen.set(flow());
+        if flow() {
+            want_managed.set(None);
+            selected.set(Some(SIGN_IN_CODEX.to_string()));
+        } else {
+            want_managed.set(Some("codex"));
+            redirect.set(String::new());
+        }
+    });
+}
+
 /// Retire manual-refresh progress when the authoritative shared status stops
 /// being authenticated. The status read deliberately lives inside the effect,
 /// making invalidation a Dioxus dependency for an already-mounted row.
@@ -628,7 +632,6 @@ fn CustomProviderRow(
     rows: Vec<ModelContextRow>,
     force_open: bool,
     codex_status: Signal<Option<crate::models::CodexStatus>>,
-    codex_status_revision: Signal<crate::models::CodexStatusRequestRevision>,
     codex_waiting: Signal<bool>,
     mut reload: Signal<u32>,
 ) -> Element {
@@ -766,13 +769,7 @@ fn CustomProviderRow(
                                 class: "sl-action",
                                 r#type: "button",
                                 disabled: codex_waiting(),
-                                onclick: move |_| super::codex_sign_in::start_sign_in(
-                                    codex_status,
-                                    codex_status_revision,
-                                    codex_waiting,
-                                    reload,
-                                    toasts,
-                                ),
+                                onclick: move |_| super::codex_sign_in::start_sign_in(codex_waiting, toasts),
                                 if codex_waiting() { "Reconnecting…" } else { "Reconnect" }
                             }
                         }
@@ -1208,7 +1205,7 @@ fn friendly_byok_error(err: &str) -> String {
 mod tests {
     use super::*;
     use dioxus::dioxus_core::NoOpMutations;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static STASH: RefCell<Option<Signal<u32>>> = const { RefCell::new(None) };
@@ -1273,6 +1270,50 @@ mod tests {
             !dom.in_runtime(|| *running.peek()),
             "the mounted reactive effect must clear stale Refreshing progress"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    struct SignInStep {
+        waiting: Signal<bool>,
+        selected: Signal<Option<String>>,
+        want_managed: Signal<Option<&'static str>>,
+        redirect: Signal<String>,
+    }
+
+    thread_local! {
+        static STEP: Cell<Option<SignInStep>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn SignInStepRow() -> Element {
+        let step = SignInStep {
+            waiting: use_signal(|| true),
+            selected: use_signal(|| None),
+            want_managed: use_signal(|| None),
+            redirect: use_signal(|| "synthetic-code".to_string()),
+        };
+        STEP.set(Some(step));
+        let flow = use_memo(move || (step.waiting)());
+        use_sign_in_step(flow, step.selected, step.want_managed, step.redirect);
+        rsx! {}
+    }
+
+    #[test]
+    fn a_sign_in_that_ends_drops_its_pasted_address() {
+        let mut dom = VirtualDom::new(SignInStepRow);
+        dom.rebuild_in_place();
+        dom.render_immediate(&mut NoOpMutations);
+        let mut step = STEP.get().unwrap();
+        dom.in_runtime(|| {
+            assert_eq!(step.selected.peek().as_deref(), Some(SIGN_IN_CODEX));
+            assert_eq!(*step.redirect.peek(), "synthetic-code", "still in use");
+            step.waiting.set(false);
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        dom.in_runtime(|| {
+            assert!(step.redirect.peek().is_empty());
+            assert_eq!(*step.want_managed.peek(), Some("codex"));
+        });
     }
 
     #[test]

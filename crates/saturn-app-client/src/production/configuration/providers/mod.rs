@@ -5,8 +5,11 @@ pub(super) mod state;
 pub(super) use guard::Guards;
 
 use super::sections::{use_latest_input, use_section, Section, SectionSession, SectionsInput};
+use crate::components::shell::settings_modal::codex_sign_in::{
+    poll_pause, read_status, use_sign_in_poll,
+};
 use crate::helpers::provider_models::{is_builtin, prefill_tiers, supports_discovery};
-use crate::models::TierName;
+use crate::models::{CodexStatus, TierName};
 use crate::net::api;
 use dioxus::prelude::*;
 use saturn_app_client::surfaces::settings::{
@@ -14,6 +17,7 @@ use saturn_app_client::surfaces::settings::{
     Category,
 };
 use state::{inputs_target, Snapshot, State};
+use std::future::Future;
 
 #[derive(Clone, Copy)]
 struct Context {
@@ -56,7 +60,7 @@ impl Context {
             }
             let mut state = self.state.write();
             state.loading = false;
-            match result { Ok(fresh) => { state.snapshot = Some(fresh); state.error = None; }
+            match result { Ok(fresh) => { state.adopt(fresh); state.error = None; }
                 Err(_) => state.error = Some("Could not load provider/model settings. Existing drafts are retained; refresh to retry.".into()) }
         });
     }
@@ -273,6 +277,23 @@ async fn fetch() -> Result<Snapshot, String> {
     })
 }
 
+/// Follows a sign-in while its step is on screen. `ended` reloads; while that
+/// fails or is refused, the step stays and the next poll tries again.
+fn use_pending_sign_in<P, S>(
+    state: Signal<State>,
+    input: Signal<SectionsInput>,
+    pause: impl Fn(u32) -> P + Copy + 'static,
+    read: impl Fn() -> S + Copy + 'static,
+    ended: impl FnMut(CodexStatus) + Copy + 'static,
+) where
+    P: Future<Output = ()> + 'static,
+    S: Future<Output = Option<CodexStatus>> + 'static,
+{
+    let is_shown =
+        move || input.read().active == Some(Category::Models) && state.read().sign_in_pending();
+    use_sign_in_poll(is_shown, pause, read, ended);
+}
+
 pub struct ModelsOutput {
     pub content: Element,
     /// Models-wide actions shown beside the category title.
@@ -300,6 +321,9 @@ pub fn use_models(input: SectionsInput) -> ModelsOutput {
             context.reload();
         }
     });
+    use_pending_sign_in(state, latest, poll_pause, read_status, move |_| {
+        context.reload()
+    });
     let data = if context.live() && input.active == Some(Category::Models) {
         project::project(&state.read())
     } else {
@@ -315,5 +339,92 @@ pub fn use_models(input: SectionsInput) -> ModelsOutput {
             State::targets,
             |state, target| state::is_model_target(target) && state.discard(target),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::shell::settings_modal::codex_sign_in::desk::{self, pending, Desk};
+    use std::cell::Cell;
+
+    type Signals = (Signal<State>, Signal<SectionsInput>);
+    thread_local! {
+        static SIGNALS: Cell<Option<Signals>> = const { Cell::new(None) };
+        static RELOADS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn holding(codex: Option<CodexStatus>) -> Snapshot {
+        Snapshot {
+            codex,
+            ..Default::default()
+        }
+    }
+
+    #[component]
+    fn Models() -> Element {
+        let state = use_signal(State::default);
+        let is_current = use_callback(|_| true);
+        let input = use_signal(|| SectionsInput {
+            session: None,
+            active: Some(Category::Models),
+            is_current,
+        });
+        SIGNALS.set(Some((state, input)));
+        use_pending_sign_in(state, input, desk::pause, desk::read, move |fresh| {
+            let mut state = state;
+            desk::ended(&fresh);
+            if RELOADS.get() {
+                state.write().adopt(holding(Some(fresh)));
+            }
+        });
+        rsx! {}
+    }
+
+    #[test]
+    fn a_started_sign_in_is_polled_until_the_reload_closes_its_step() {
+        RELOADS.set(false);
+        let mut desk = Desk::new(VirtualDom::new(Models));
+        let (mut state, _) = SIGNALS.get().unwrap();
+        assert!(desk.pauses().is_empty());
+        desk.run(|| state.write().adopt(holding(pending())));
+        // An edit elsewhere in the form does not start the wait again.
+        desk.run(|| state.write().query = "gpt".into());
+        assert_eq!(desk.pauses(), [2_000]);
+        desk.tick(pending());
+        desk.tick(None);
+        assert_eq!((desk.reads(), desk.ends()), (2, 0));
+
+        let done = Some(CodexStatus::default());
+        desk.tick(done.clone());
+        assert_eq!(desk.pauses(), [2_000, 2_000, 4_000, 8_000], "backs off");
+        RELOADS.set(true);
+        desk.tick(done.clone());
+        assert_eq!((desk.reads(), desk.ends()), (4, 2));
+        assert!(!desk.run(|| state.peek().sign_in_pending()));
+        desk.tick(done);
+        assert_eq!((desk.reads(), desk.pauses().len()), (4, 4), "at rest");
+    }
+
+    #[test]
+    fn a_sign_in_is_polled_only_while_its_section_is_open() {
+        RELOADS.set(true);
+        let mut desk = Desk::new(VirtualDom::new(Models));
+        let (mut state, mut input) = SIGNALS.get().unwrap();
+        desk.run(|| state.write().adopt(holding(pending())));
+        for elsewhere in [None, Some(Category::General)] {
+            desk.run(|| input.write().active = elsewhere);
+            let (reads, pauses) = (desk.reads(), desk.pauses().len());
+            desk.tick(Some(CodexStatus::default()));
+            assert_eq!((desk.reads(), desk.pauses().len()), (reads, pauses));
+            assert!(desk.run(|| state.peek().sign_in_pending()));
+
+            desk.run(|| input.write().active = Some(Category::Models));
+            desk.tick(pending());
+            assert_eq!(desk.reads(), reads + 1, "it goes on when it is back");
+        }
+        desk.tick(Some(CodexStatus::default()));
+        assert_eq!(desk.ends(), 1);
+        assert!(!desk.run(|| state.peek().sign_in_pending()));
     }
 }

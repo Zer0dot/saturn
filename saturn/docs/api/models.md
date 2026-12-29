@@ -129,7 +129,7 @@ Routes: [http.md](http.md). Events: [sse.md](sse.md).
 | `seq` | i64 | Per-agent order and dedup key; sparse, never reused, survives backup |
 | `created_at` | i64 | Can tie |
 | `origin` | string | `user`, `agent`, `runtime`, `schedule`, `watcher`, `webhook`, `compaction`, `tool_round_limit`, `unknown` |
-| `from` | string (absent when unknown) | `user:<id>:<name>`, `<agent_id>:<title>`, `system`, `self`, `self:delivered` |
+| `from` | string (absent when unknown) | `user:<id>:<name>`, `<agent_id>:<title>`, `system`, `self`, `self:delivered`. Names are those at delivery; match by id |
 | `message_id`, `msg_type` | string (absent when unknown) | Linked delivery |
 | `integration_ids` | string[] | Optional; resolve via `GET /agents/{id}/integration-embeds` |
 
@@ -148,6 +148,7 @@ Rows with `role: "System"`, `from: "system"`, `origin: "runtime"` and no `messag
 | Notice | Tells | Written |
 |---|---|---|
 | Identity | New name or role, restore, what a duplicate or promoted fork is | With the change |
+| User | New name of a user, for each live non-fork agent with a message of theirs since its last compaction or an open ask to or from them | With the change |
 | Instructions | The global or the agent's own instructions changed | With the change |
 | Skill, pin, scout, workstream | Skill attached or detached, tool pinned or unpinned, what a scout did, workstream dissolved | With the change |
 | Integration tools | Tools that came (with input schema), changed or went since the prompt was stored | Before the next message, or after the tool round that changed them |
@@ -157,7 +158,11 @@ Rows with `role: "System"`, `from: "system"`, `origin: "runtime"` and no `messag
 | Continue | Go on with the message being answered | After a compaction within a turn, or when an answered message runs again |
 | Provider error | Why a call failed and whether Saturn retries | At once; the model never gets it |
 
-- Names, commands and what integrations say are quoted there on one line, with invisible characters and tags escaped.
+- Names, commands and what integrations say are quoted there on one line, with invisible characters and tags escaped, and in a user's name also `"`. In the name on a `From:` line, and in a user's name in a notice, a `(` that could open an id is escaped as well.
+- An agent that was terminated during a user rename gets no notice when it is restored: it reads the new name on the next message of that user.
+- A revert or a rewind takes notices away, and results of tools that change the agent itself. In the same commit it gets one notice for each fact that the rows left do not state as it is now: name, role, what a copy is, attached skills, pinned tools, its workstream, and the name of each user whom those rows show. A duplicate or a promoted fork gets one for each of these facts that its rows and the prompt it took over do not state as it is, whether or not its source still has the notice of it. Tools, GitHub, environment and processes are compared with the rows left before the next message. Events (scout suggestions, continue, provider errors) are not repeated.
+
+The model reads a user's message under `From: <name> (human user:<id>)`: the first 8 characters of a UUID, any other id whole. `ask_user` and `get_timezone` accept it; if it fits several users they fail and list the full ids. Rows from older versions have no id.
 
 ## Callback
 

@@ -69,6 +69,15 @@ pub(super) fn not_found_hint(reference: &str) -> &'static str {
     }
 }
 
+/// Ends the error for a reference that no user has.
+pub(super) fn user_not_found_hint(reference: &str) -> String {
+    format!(
+        "{} A user who changed their name keeps their ID: use the one in `(human user:<ID>)` \
+         on the `From:` line of their messages.",
+        not_found_hint(reference)
+    )
+}
+
 /// Merge the name hit with prefix hits (deduplicated by ID) into one outcome.
 fn settle<T>(
     reference: &str,
@@ -285,5 +294,20 @@ mod tests {
         assert_eq!(user_id(&pool, "Bob").await.unwrap(), bob.id);
         assert_eq!(user_id(&pool, "system").await.unwrap_err(), "not found");
         assert_eq!(user_id(&pool, "Carol").await.unwrap_err(), "not found");
+
+        // The ID that agents see outlives a name, also one that passes to another.
+        let seen = db::short_user_id(&alice.id);
+        let rename = |user: String, name| {
+            let pool = pool.clone();
+            async move { db::set_user_display_name(&pool, &user, name).await.unwrap() }
+        };
+        assert!(rename(alice.id.clone(), "Ada").await);
+        assert_eq!(user_id(&pool, "Alice").await.unwrap_err(), "not found");
+        assert!(rename(bob.id.clone(), "Alice").await);
+        assert_eq!(user_id(&pool, "Alice").await.unwrap(), bob.id);
+        assert_eq!(user_id(&pool, seen).await.unwrap(), alice.id);
+        let named = db::create_user(&pool, seen).await.unwrap();
+        let err = user_id(&pool, seen).await.unwrap_err();
+        assert!(err.contains(&alice.id) && err.contains(&named.id), "{err}");
     }
 }

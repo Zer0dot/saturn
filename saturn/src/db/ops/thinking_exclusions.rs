@@ -212,9 +212,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let branch = db::duplicate_persistent_agent(&pool, &parent, "branch", Some(seq))
-            .await
-            .unwrap();
+        let branch = db::duplicate_persistent_agent(
+            &pool,
+            &Default::default(),
+            &parent,
+            "branch",
+            Some(seq),
+        )
+        .await
+        .unwrap();
         let ask = db::create_initial_ask(
             &pool,
             &parent,
@@ -239,9 +245,10 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(drops(&pool, &fork.id, &["a", "b"]).await, 1);
-        let promoted = db::materialize_persistent_fork(&pool, &fork, "promoted")
-            .await
-            .unwrap();
+        let promoted =
+            db::materialize_persistent_fork(&pool, &Default::default(), &fork, "promoted")
+                .await
+                .unwrap();
         assert!(!thinking_exclusions(&pool, &promoted.id)
             .await
             .unwrap()
@@ -469,10 +476,14 @@ mod tests {
                     expected
                 );
             }
-            let promoted =
-                db::materialize_persistent_fork(&pool, &fork, &format!("continued-{terminated}"))
-                    .await
-                    .unwrap();
+            let promoted = db::materialize_persistent_fork(
+                &pool,
+                &Default::default(),
+                &fork,
+                &format!("continued-{terminated}"),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 thinking_exclusions(&pool, &promoted.id).await.unwrap(),
                 expected
@@ -499,7 +510,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            db::revert_history_from_row_id(&pool, &id, &anchor)
+            db::revert_history_from_row_id(&pool, &Default::default(), &id, &anchor)
                 .await
                 .unwrap()
                 .unwrap();

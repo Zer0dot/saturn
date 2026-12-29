@@ -96,6 +96,17 @@ pub struct CodexStatus {
     /// A login is parked on the runtime; the paste box stays offered.
     #[serde(default)]
     pub pending_login: bool,
+    /// How the last sign-in ended; `None` when the runtime does not know.
+    #[serde(default)]
+    pub last_sign_in: Option<SignInOutcome>,
     #[serde(default)]
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInOutcome {
+    Succeeded,
+    Declined,
+    Failed,
 }

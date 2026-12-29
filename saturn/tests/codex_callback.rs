@@ -123,8 +123,8 @@ impl Rig {
         self.state.codex_login.begin_login_for_test().0
     }
 
-    async fn callback(&self, code: &str, state: &str) {
-        callback(self.listener.clone(), code, state).await;
+    async fn callback(&self, code: &str, state: &str) -> String {
+        callback(self.listener.clone(), code, state).await
     }
 
     /// The main API router over this state, signed in: unlike the port-1455
@@ -146,10 +146,14 @@ impl Rig {
 
     /// How many catalog GETs reached the issuer.
     async fn gets(&self) -> usize {
+        self.count("GET").await
+    }
+
+    async fn count(&self, verb: &str) -> usize {
         let requests = self.issuer.received_requests().await.unwrap();
         requests
             .iter()
-            .filter(|r| r.method.as_str() == "GET")
+            .filter(|r| r.method.as_str() == verb)
             .count()
     }
 
@@ -183,11 +187,17 @@ impl Rig {
 }
 
 /// Hits the callback route; the page is always a readable 200.
-async fn callback(listener: Router, code: &str, state: &str) {
-    let uri = format!("/auth/callback?code={code}&state={state}");
+async fn callback(listener: Router, code: &str, state: &str) -> String {
+    visit(listener, &format!("code={code}&state={state}")).await
+}
+
+async fn visit(listener: Router, query: &str) -> String {
+    let uri = format!("/auth/callback?{query}");
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let response = listener.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK, "always a readable page");
+    let page = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    String::from_utf8(page.unwrap().to_vec()).unwrap()
 }
 
 /// The rows a completed login writes, so the refresh path can renew them.
@@ -792,7 +802,7 @@ async fn a_callback_arriving_during_a_sign_out_is_refused() {
 }
 
 /// A browser on another machine lands on its own localhost:1455; pasting that
-/// address back must complete the very same exchange, and only once.
+/// address back must complete the very same exchange, and exchange only once.
 #[tokio::test]
 async fn a_pasted_redirect_completes_the_sign_in_once() {
     let rig = Rig::new(Some(&["gpt-5.5"])).await;
@@ -810,7 +820,182 @@ async fn a_pasted_redirect_completes_the_sign_in_once() {
         "the catalog is published like a callback login"
     );
 
-    complete(&api, &url).await.is(StatusCode::CONFLICT);
+    complete(&api, &url).await.ok();
+    assert_eq!(rig.count("POST").await, 1, "the code is spent only once");
+}
+
+/// The redirect reached the listener by itself and the user still pastes the
+/// address: that sign-in worked, for a first account, the same one again, or
+/// another one.
+#[tokio::test]
+async fn pasting_the_address_of_a_finished_sign_in_reports_it_connected() {
+    let rig = Rig::new(Some(&["gpt-5.5"])).await;
+    let api = rig.api().await;
+    for before in [None, Some("acct-fake"), Some("acct-1")] {
+        if let Some(account) = before {
+            let mut login = Login::sign_in("at-stale", "rt-stale", &["gpt-5.5"]);
+            login.account = Some(account);
+            login.seed(rig.pool()).await;
+        }
+        let csrf = rig.begin();
+        let during = api.get(STATUS).await.ok();
+        assert_eq!(during["connected"], before.is_some(), "{before:?}");
+        assert_eq!(during["pending_login"], true, "{before:?}");
+
+        let spent = rig.count("POST").await;
+        rig.callback("the-code", &csrf).await;
+        let after = api.get(STATUS).await.ok();
+        assert_eq!(after["pending_login"], false, "{before:?}");
+        assert_eq!(after["connected"], true, "{before:?}");
+        assert_eq!(after["account_id"], "acct-fake", "{before:?}");
+        assert_eq!(after["last_sign_in"], "succeeded", "{before:?}");
+
+        let reply = complete(&api, &redirect("the-code", &csrf)).await.ok();
+        assert_eq!(reply["connected"], true, "{before:?}");
+        assert_eq!(rig.count("POST").await, spent + 1, "{before:?}");
+        let stored = refresh_token(rig.pool()).await;
+        assert_eq!(stored.as_deref(), Some("rt-fresh"), "{before:?}");
+        let key = dispatch(rig.pool()).await.remove(0).1;
+        assert_eq!(key.as_deref(), Some("at-fresh"), "{before:?}");
+    }
+}
+
+/// The address is pasted while the redirect's own exchange still runs: the
+/// reply waits for its outcome, while the callback page answers as ever.
+#[tokio::test]
+async fn an_address_pasted_during_its_own_exchange_gets_that_outcome() {
+    for (refresh_token, connected) in [(Some("rt-fresh"), true), (None, false)] {
+        let tokens = token(refresh_token).set_delay(HOLD);
+        let rig = Rig::serving(tokens, vec![catalog(Some(&["gpt-5.5"]))]).await;
+        let api = rig.api().await;
+        let csrf = rig.begin();
+        let (listener, nonce) = (rig.listener.clone(), csrf.clone());
+        let redirected = tokio::spawn(async move { callback(listener, "the-code", &nonce).await });
+        rig.reached("POST").await;
+
+        let replayed = rig.callback("the-code", &csrf).await;
+        assert_eq!(replayed, rig.callback("the-code", "forged").await);
+        assert!(!redirected.is_finished(), "the page must not wait");
+
+        let reply = complete(&api, &redirect("the-code", &csrf)).await;
+        if connected {
+            assert_eq!(reply.ok()["connected"], true);
+        } else {
+            reply.code(StatusCode::CONFLICT, "stale_login");
+        }
+        assert_eq!(rig.count("POST").await, 1);
+        redirected.await.unwrap();
+    }
+}
+
+/// Only the address of the sign-in that just worked, and only while its
+/// credential does, is more than a stale link.
+#[tokio::test]
+async fn a_used_address_is_stale_once_its_sign_in_no_longer_stands() {
+    let rig = Rig::new(Some(&["gpt-5.5"])).await;
+    let api = rig.api().await;
+    let sign_in = async || {
+        let csrf = rig.begin();
+        rig.callback("the-code", &csrf).await;
+        redirect("the-code", &csrf)
+    };
+    let stale = async |url: &str, why: &str| {
+        let reply = complete(&api, url).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{why}");
+        assert_eq!(reply.body["code"], "stale_login", "{why}");
+    };
+
+    let url = sign_in().await;
+    stale(&redirect("the-code", "forged"), "forged state").await;
+    complete(&api, &url).await.ok();
+
+    let sql = "UPDATE codex_auth SET refresh_failed = 1 WHERE id = 1";
+    exec(rig.pool(), sql, &[]).await;
+    stale(&url, "the issuer refused the credential since").await;
+
+    let url = sign_in().await;
+    db::delete_codex_login(rig.pool(), "codex").await.unwrap();
+    stale(&url, "another canvas signed out").await;
+    seed_connected(rig.pool(), &["gpt-5.5"]).await;
+    stale(&url, "another canvas signed in as someone else").await;
+
+    let url = sign_in().await;
+    auth_codex::logout_for_test(&rig.state).await;
+    stale(&url, "signed out").await;
+    seed_connected(rig.pool(), &["gpt-5.5"]).await;
+    stale(&url, "signed out, then in as someone else").await;
+
+    let url = sign_in().await;
+    rig.begin();
+    stale(&url, "a newer sign-in started").await;
+}
+
+/// A failed exchange spends the login too, over a credential that still works.
+#[tokio::test]
+async fn an_address_whose_exchange_failed_stays_stale() {
+    let rig = Rig::serving(token(None), vec![catalog(Some(&["gpt-5.5"]))]).await;
+    rig.seed(&["gpt-5.5"]).await;
+    let api = rig.api().await;
+    let csrf = rig.begin();
+
+    rig.callback("the-code", &csrf).await;
+    complete(&api, &redirect("the-code", &csrf))
+        .await
+        .code(StatusCode::CONFLICT, "stale_login");
+}
+
+/// How a sign-in ended is told apart from the credential that is stored, to
+/// signed-in callers only.
+#[tokio::test]
+async fn status_reports_how_the_last_sign_in_ended_over_a_working_credential() {
+    let rig = Rig::serving(token(None), vec![catalog(Some(&["gpt-5.5"]))]).await;
+    rig.seed(&["gpt-5.5"]).await;
+    let api = rig.api().await;
+    let ended = async || {
+        let status = api.get(STATUS).await.ok();
+        assert_eq!(status["connected"], true);
+        assert_eq!(status["needs_relogin"], false);
+        status["last_sign_in"].clone()
+    };
+    assert_eq!(ended().await, Value::Null, "none was started");
+
+    let csrf = rig.begin();
+    assert_eq!(ended().await, Value::Null, "still pending");
+    let declined = |state: &str| format!("error=access_denied&state={state}");
+    let forged = visit(rig.listener.clone(), &declined("forged")).await;
+    assert_eq!(ended().await, Value::Null, "a forged decline ends nothing");
+    visit(rig.listener.clone(), &declined(&csrf)).await;
+    assert_eq!(ended().await, "declined");
+    let replayed = visit(rig.listener.clone(), &declined(&csrf)).await;
+    assert_eq!(replayed, forged, "the page keeps the outcome to itself");
+
+    rig.callback("the-code", &rig.begin()).await;
+    assert_eq!(ended().await, "failed", "no refresh token came back");
+    complete(&api, &declined(&rig.begin()))
+        .await
+        .code(StatusCode::BAD_REQUEST, "sign_in_declined");
+    assert_eq!(ended().await, "declined", "pasted");
+    rig.begin();
+    assert_eq!(ended().await, Value::Null, "a newer sign-in started");
+
+    let anon = Api::anon(&api.app);
+    anon.get(STATUS).await.is(StatusCode::UNAUTHORIZED);
+    auth_codex::logout_for_test(&rig.state).await;
+    let after = api.get(STATUS).await.ok();
+    assert_eq!(after.get("last_sign_in"), None, "signed out");
+}
+
+/// Anyone can reach the listener: it must not tell a used nonce from a forged
+/// one.
+#[tokio::test]
+async fn the_callback_page_does_not_reveal_a_finished_sign_in() {
+    let rig = Rig::new(Some(&["gpt-5.5"])).await;
+    let csrf = rig.begin();
+    let signed_in = rig.callback("the-code", &csrf).await;
+
+    let forged = rig.callback("the-code", "forged").await;
+    assert_ne!(signed_in, forged);
+    assert_eq!(rig.callback("the-code", &csrf).await, forged);
 }
 
 #[tokio::test]

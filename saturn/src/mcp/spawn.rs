@@ -40,8 +40,8 @@ pub(super) struct McpHandle {
     pub(super) tools: Vec<McpTool>,
     /// Set by a remote server when only a new user grant can fix its auth.
     pub(super) needs_auth: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// URL secret values to redact from everything the server returns.
-    pub(super) secrets: std::sync::Arc<HashMap<String, String>>,
+    /// The client of a remote server, for its secrets.
+    pub(super) remote: Option<super::remote::RemoteClient>,
 }
 
 fn apply_server_environment(
@@ -269,7 +269,7 @@ impl McpHandle {
             running,
             tools,
             needs_auth: None,
-            secrets: Default::default(),
+            remote: None,
         })
     }
 }

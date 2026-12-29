@@ -1,3 +1,4 @@
+use crate::config::SkillsConfig;
 use crate::db::models::*;
 use sqlx::{SqliteConnection, SqliteExecutor, SqlitePool};
 use std::ops::RangeInclusive;
@@ -6,7 +7,7 @@ use tracing::warn;
 use super::{new_id, now};
 
 use crate::history_projection::{is_settled, HistoryOrigin};
-use crate::prefix::{media::MediaBlob, Notice};
+use crate::prefix::{media::MediaBlob, replay, Notice};
 use genai::chat::ChatMessage;
 use std::collections::{BTreeSet, HashMap};
 
@@ -27,7 +28,7 @@ pub struct AppendedHistoryRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub(super) struct HistoryRevisionRow {
-    seq: i64,
+    pub seq: i64,
     id: String,
     pub message_json: String,
     pub message_id: Option<String>,
@@ -965,24 +966,27 @@ async fn owned_history_anchor(
 /// to its stale numeric seq.
 pub async fn revert_history_from_row_id(
     pool: &SqlitePool,
+    config: &SkillsConfig,
     agent_id: &str,
     row_id: &str,
 ) -> Result<Option<(u64, i64)>, sqlx::Error> {
-    revert_history_from_anchor(pool, agent_id, row_id, None).await
+    revert_history_from_anchor(pool, config, agent_id, row_id, None).await
 }
 
 pub async fn revert_owned_history_from_anchor(
     pool: &SqlitePool,
+    config: &SkillsConfig,
     agent_id: &str,
     row_id: &str,
     message_id: &str,
     user_id: &str,
 ) -> Result<Option<(u64, i64)>, sqlx::Error> {
-    revert_history_from_anchor(pool, agent_id, row_id, Some((message_id, user_id))).await
+    revert_history_from_anchor(pool, config, agent_id, row_id, Some((message_id, user_id))).await
 }
 
 async fn revert_history_from_anchor(
     pool: &SqlitePool,
+    config: &SkillsConfig,
     agent_id: &str,
     row_id: &str,
     owner: Option<(&str, &str)>,
@@ -1009,6 +1013,7 @@ async fn revert_history_from_anchor(
     .bind(seq)
     .execute(&mut *tx)
     .await?;
+    let lost = replay::lost_from(&mut tx, &config.canvas_id, agent_id, seq, false).await?;
     let deleted = sqlx::query("DELETE FROM agent_history WHERE agent_id = ? AND seq >= ?")
         .bind(agent_id)
         .bind(seq)
@@ -1024,6 +1029,7 @@ async fn revert_history_from_anchor(
     .execute(&mut *tx)
     .await?;
     super::prefix::clear_sent_on(&mut tx, agent_id).await?;
+    replay::replay_on(&mut tx, config, agent_id, seq, &lost, false).await?;
     tx.commit().await?;
     Ok(Some((deleted, seq)))
 }
@@ -1368,7 +1374,8 @@ mod tests {
             } else {
                 let anchor = get_history_row_id_by_seq(&pool, &parent, told.unwrap().seq);
                 let anchor = anchor.await.unwrap().unwrap();
-                let cut = revert_history_from_row_id(&pool, &parent, &anchor).await;
+                let cut =
+                    revert_history_from_row_id(&pool, &Default::default(), &parent, &anchor).await;
                 assert_eq!(cut.unwrap().unwrap().0, 2);
                 (vec!["p1", "own"], ["p1"].as_slice())
             };

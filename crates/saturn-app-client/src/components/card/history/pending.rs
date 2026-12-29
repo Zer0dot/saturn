@@ -196,7 +196,7 @@ mod tests {
         } else {
             ""
         };
-        format!("[t]\nFrom: Alice (human user)\nType: Standard\n{flag}\n{body}")
+        format!("[t]\nFrom: Alice (human user:1a2b3c4d)\nType: Standard\n{flag}\n{body}")
     }
 
     fn texts(v: &[&str]) -> Vec<String> {

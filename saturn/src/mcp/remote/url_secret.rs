@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use crate::mcp::McpError;
+
 const OPEN: &str = "{credential:";
 
 const MARKER_PREFIX: &str = "saturn-credential-";
@@ -131,6 +133,14 @@ pub fn redact(text: &str, secrets: &HashMap<String, String>) -> String {
         out = out.replace(&encode(value), &placeholder);
     }
     out
+}
+
+/// `error` with [`redact`] applied to its text.
+pub fn redact_error(error: McpError, secrets: &HashMap<String, String>) -> McpError {
+    match secrets.is_empty() {
+        true => error,
+        false => McpError::Redacted(redact(&error.to_string(), secrets)),
+    }
 }
 
 /// `value` with [`redact`] applied to every string in it.

@@ -149,7 +149,7 @@ class ToolWireTest(unittest.TestCase):
                     self.assertIn('asks a2a callback received', handler.wfile.getvalue().decode())
 
     def test_priority_handoff_only_recognizes_exact_adjacent_owned_human_envelopes(self):
-        header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user)\nType: Standard\n'
+        header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user:1a2b3c4d)\nType: Standard\n'
         slow = header + '\n' + provider.NEXT16_SLOW
         followup = header + '*** PRIORITY MESSAGE ***\n\n' + provider.NEXT16_FOLLOWUP
         captured = slow + '\n' + followup
@@ -157,10 +157,10 @@ class ToolWireTest(unittest.TestCase):
         self.assertEqual(provider.next16_priority_handoff_body(captured + '\n'), provider.NEXT16_FOLLOWUP)
         for value in [slow, followup, followup + '\n' + slow,
                       captured + '\nUI lifecycle unrelated.', slow + '\nextra\n' + followup,
-                      captured.replace('From: UI fixture (human user)', 'From: OTHER (human user)', 1),
+                      captured.replace('From: UI fixture (human user:1a2b3c4d)', 'From: OTHER (human user:1a2b3c4d)', 1),
                       captured.replace('*** PRIORITY MESSAGE ***\n', ''),
                       captured.replace(provider.NEXT16_SLOW, 'UI lifecycle next16 labels simple.'),
-                      captured.replace('(human user)', '(agent:synthetic)')]:
+                      captured.replace('(human user:1a2b3c4d)', '(agent:synthetic)')]:
             self.assertIsNone(provider.next16_priority_handoff_body(value), value)
 
     def test_captured_priority_wire_uses_real_handler_with_injected_transport_and_clock(self):
@@ -168,7 +168,7 @@ class ToolWireTest(unittest.TestCase):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
-        header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user)\nType: Standard\n'
+        header = '[2026-01-01 01:02:03]\nFrom: UI fixture (human user:1a2b3c4d)\nType: Standard\n'
         slow = header + '\n' + provider.NEXT16_SLOW
         followup = header + '*** PRIORITY MESSAGE ***\n\n' + provider.NEXT16_FOLLOWUP
         for content, expected in [(slow, provider.NEXT16_SLOW), (followup, provider.NEXT16_FOLLOWUP),
@@ -575,7 +575,7 @@ class ToolWireTest(unittest.TestCase):
             for structured in [False, True]:
                 failure = f'UI lifecycle next16 management failed:pending-native-{structured}.'
                 failed = {'role': 'user', 'content':
-                          '[2026-10-29 11:25:28]\nFrom: UI lifecycle tester (human user)\n'
+                          '[2026-10-29 11:25:28]\nFrom: UI lifecycle tester (human user:1a2b3c4d)\n'
                           'Type: Standard\n*** PRIORITY MESSAGE ***\n\n' + failure}
                 system = {'role': 'system', 'content': 'Disposable lifecycle system prompt.'}
                 with provider.DAILY_RETRY_LOCK:
@@ -621,7 +621,7 @@ class ToolWireTest(unittest.TestCase):
                 for content in [failed['content'].replace(failure, 'ordinary unknown task'),
                                 failed['content'].replace(failure, failure[:-1]),
                                 failed['content'] + '\n' + failure,
-                                failed['content'].replace('(human user)', '(agent:' + target + ')'),
+                                failed['content'].replace('(human user:1a2b3c4d)', '(agent:' + target + ')'),
                                 failed['content'].replace('Type: Standard', 'Type: System')]:
                     changed(1, content=content)
                 for content in [current_native['content'].replace('From: SYSTEM', 'From: Other (human user)'),
@@ -727,7 +727,7 @@ class ToolWireTest(unittest.TestCase):
                     connection.close()
             target = 'a936f503-367f-4625-a4aa-a167d3a20ec4'
             sender = '09b19644-965d-4893-82bb-2a8147b30659'
-            human = '[2026-10-28 19:11:00]\nFrom: UI lifecycle tester (human user)\nType: Standard\n\n'
+            human = '[2026-10-28 19:11:00]\nFrom: UI lifecycle tester (human user:1a2b3c4d)\nType: Standard\n\n'
             system = '[2026-10-28 19:11:00]\nFrom: SYSTEM\nType: System\n*** PRIORITY MESSAGE ***\n\n'
             peer = f'[2026-10-28 19:11:00]\nFrom: UI peer A (agent:{sender})\nType: Standard\n'
             history = []

@@ -1,8 +1,8 @@
 //! `get_timezone` agent tool: a user's IANA timezone, local time and UTC
-//! offset (DST-aware), looked up by user_id or display_name like `ask_user`.
+//! offset (DST-aware), looked up by ID, ID prefix or name like `ask_user`.
 
+use super::target_ref::{self, Resolved};
 use super::{ToolContext, ToolOut};
-use crate::db;
 use chrono::{Offset, Utc};
 use chrono_tz::Tz;
 use genai::chat::Tool;
@@ -43,11 +43,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
         Some(s) if !s.trim().is_empty() => s.trim(),
         _ => return Err("Missing or empty 'user'".into()),
     };
-    let user = match db::get_user(ctx.pool, target).await? {
-        Some(user) => Some(user),
-        None => db::get_user_by_name(ctx.pool, target).await?,
+    let user = match target_ref::resolve_user(ctx.pool, target).await? {
+        Resolved::Found(user) => user,
+        Resolved::NotFound => {
+            return Err(format!(
+                "No user found with id, unique id prefix or display_name '{target}'.{}",
+                target_ref::user_not_found_hint(target)
+            )
+            .into());
+        }
+        Resolved::Ambiguous(message) => return Err(message.into()),
     };
-    let user = user.ok_or_else(|| format!("No user found with id or display_name '{target}'"))?;
 
     let (current_local_time, utc_offset_minutes) = match user.timezone.as_deref() {
         Some(tz_name) => match Tz::from_str(tz_name) {
@@ -83,6 +89,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db;
     use crate::tools::dispatch::fixture::Fixture;
 
     #[tokio::test]
@@ -113,6 +120,7 @@ mod tests {
                 json!("Asia/Kolkata"),
                 json!(330),
             ),
+            (&ids[1][..8], &ids[1], "Bob", Value::Null, Value::Null),
             ("Bob", &ids[1], "Bob", Value::Null, Value::Null),
             (
                 "Corrupt",
@@ -134,18 +142,31 @@ mod tests {
             });
             assert_eq!(found, expected, "{user}");
         }
+        let unknown = |user: &str, hint: &str| {
+            format!(
+                "No user found with id, unique id prefix or display_name '{user}'.{hint} A user \
+                 who changed their name keeps their ID: use the one in `(human user:<ID>)` on \
+                 the `From:` line of their messages."
+            )
+        };
+        let prefix = &ids[0][..8];
+        let named = db::create_user(&f.pool, prefix).await.unwrap().id;
+        let ambiguous = format!(
+            "'{prefix}' matches multiple users ({named} '{prefix}', {} 'Alice'); use a full ID \
+             or more ID characters.",
+            ids[0]
+        );
+        let short = " ID prefixes need at least 4 characters.";
         for (args, error) in [
-            (json!({}), "Missing or empty 'user'"),
-            (json!({"user": "  "}), "Missing or empty 'user'"),
-            (
-                json!({"user": "nobody"}),
-                "No user found with id or display_name 'nobody'",
-            ),
+            (json!({}), "Missing or empty 'user'".into()),
+            (json!({"user": "  "}), "Missing or empty 'user'".into()),
+            (json!({"user": "nobody"}), unknown("nobody", "")),
+            (json!({"user": "zed"}), unknown("zed", short)),
+            (json!({"user": "system"}), unknown("system", "")),
+            (json!({"user": prefix}), ambiguous),
         ] {
-            assert_eq!(
-                f.run("agent", "get_timezone", args).await,
-                Err(error.into())
-            );
+            let result = f.run("agent", "get_timezone", args).await;
+            assert_eq!(result, Err(error.into()));
         }
     }
 }

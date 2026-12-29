@@ -77,7 +77,7 @@ pub(super) async fn made(talk: &Talk, action: &str, id: &str) -> String {
         .to_string()
 }
 
-async fn answer_in(parent: &Talk, id: &str) -> Talk {
+pub(super) async fn answer_in(parent: &Talk, id: &str) -> Talk {
     let mut fork = parent.continued_by(id);
     fork.resume(vec![search(), text("answer")]).await.unwrap();
     fork
@@ -100,7 +100,7 @@ async fn triggered(parent: &Talk, kind: &str) -> Talk {
 }
 
 /// A run of the skill `notes` for `host`, which inherits the rows to `snapshot`.
-async fn skill_fork(host: &Talk, snapshot: Option<i64>) -> String {
+pub(super) async fn skill_fork(host: &Talk, snapshot: Option<i64>) -> String {
     let state = &host.world.state;
     let workspace = &state.config.workspace;
     let params = SkillForkParams {
@@ -381,6 +381,64 @@ async fn s38_a_copy_is_not_told_twice_v6_v26() {
         verdict(&mut promoted, &[]);
         told(&promoted, &[], DOCS, 1);
         told(&promoted, &[], "(continued 2)", 1);
+    }
+}
+
+/// A copy gets the news of a user's new name with the row that holds it. One
+/// made while the news waits for its source, or promoted later, gets its own.
+#[tokio::test]
+async fn s65_copies_and_a_user_rename_v6_v26() {
+    const FORMERLY: &str = "The user formerly called";
+    for wire in WIRES {
+        let world = World::new(wire).await;
+        let mut parent = world.agent("Original").await;
+        parent.user_turn("hello", vec![text("hi")]).await;
+        verdict(&mut parent, &[]);
+        let greeted = parent.continued_by(&parent.id);
+
+        let (sender, copied) = std::sync::mpsc::channel();
+        let (api, rename) = (world.api.clone(), world.rename_user("Captain"));
+        let agent = format!("/api/v1/agents/{}", parent.id);
+        let uri = format!("{agent}/duplicate");
+        let news = async move {
+            rename.await;
+            api.put(&agent, json!({"title":"Omega"})).await.ok();
+            let copy = api.post(&uri, json!({})).await;
+            sender.send(copy.body["id"].clone()).unwrap();
+        };
+        let replies = vec![search().after(news), text("done")];
+        parent.turn("work", replies).await;
+        verdict(&mut parent, &[]);
+        told(&parent, &[], FORMERLY, 1);
+
+        let id = copied.recv().unwrap();
+        let mut early = greeted.continued_by(id.as_str().unwrap());
+        early.user_turn("me", vec![text("ok")]).await;
+        verdict(&mut early, &[]);
+        told(&early, &[], "\"operator\" is now called \"Captain\"", 1);
+        told(&early, &[], "fork of 'Omega', now named 'Omega (copy)'", 1);
+        told(&early, &[], "Your name ", 0);
+        told(&early, &[], "From: Captain (human user:", 1);
+
+        // Neither copy hears from the user itself before the renames.
+        let mut late = parent.continued_by(&made(&parent, "duplicate", "id").await);
+        let mut fork = triggered(&parent, "schedule").await;
+        verdict(&mut fork, &[]);
+        world.rename_user("Admiral").await;
+        let waiting = "SELECT COUNT(*) FROM pending_notices WHERE agent_id = ?";
+        for (id, count) in [(&late.id, 1), (&fork.id, 0)] {
+            let queued: i64 = scalar(&world.state.pool, waiting, &[id]).await;
+            assert_eq!(queued, count, "{wire:?}");
+        }
+        let mut promoted = fork.continued_by(&made(&fork, "continue", "id").await);
+        world.rename_user("Commodore").await;
+        for (copy, news) in [(&mut late, 3), (&mut promoted, 3)] {
+            copy.turn("go on", vec![text("ok")]).await;
+            copy.user_turn("me", vec![text("ok")]).await;
+            verdict(copy, &[]);
+            told(copy, &[], FORMERLY, news);
+            told(copy, &[], "is now called \"Commodore\"", 1);
+        }
     }
 }
 
@@ -813,4 +871,126 @@ async fn s48_no_copy_is_told_that_its_sources_processes_exited_v6() {
         assert_eq!(sent.notices("have all exited"), 0, "{kind}");
         assert_eq!(sent.notices(NOTE), parent.canon().notices(NOTE), "{kind}");
     }
+}
+
+/// A parent whose history is over the threshold in counted tokens and well
+/// under it at the reading that it drifted to in small steps.
+async fn low_reading(world: &Arc<World>) -> Talk {
+    let pool = &world.state.pool;
+    world.tune(|ctx| ctx.context_config = window(200_000, 70_000, 2_000));
+    let mut parent = world.agent("Original").await;
+    parent.turn("hello", vec![text("hi").usage(0.95)]).await;
+    let model = Wire::Gemini.model();
+    let ratio = TokenRatio::for_agent(&parent.id, model);
+    for real in (5_500..9_500).rev().step_by(50) {
+        let id = Some(parent.id.as_str());
+        ratio.record(pool, id, model, real, 10_000).await;
+    }
+    let words = "word ".repeat(4_000);
+    for _ in 0..10 {
+        say(pool, &parent.id, ChatRole::User, &words).await;
+        say(pool, &parent.id, ChatRole::Assistant, &words).await;
+    }
+    parent.turn("go on", vec![text("ok").usage(0.55)]).await;
+    verdict(&mut parent, &[]);
+    parent
+}
+
+async fn reading(talk: &Talk) -> Option<String> {
+    let key = format!("token_ratio:{}", talk.id);
+    let stored = db::get_setting(&talk.world.state.pool, &key).await;
+    stored.unwrap()
+}
+
+#[tokio::test]
+async fn copies_start_from_the_token_reading_of_their_source() {
+    let world = World::new(Wire::Gemini).await;
+    let mut parent = low_reading(&world).await;
+    let earlier = parent.continued_by(&parent.id);
+    let up_to = json!({ "up_to_seq": last_seq(&parent).await });
+    parent
+        .turn("harpsichord", vec![text("ok").usage(0.55)])
+        .await;
+    verdict(&mut parent, &[]);
+    let model = Wire::Gemini.model();
+    let used = TokenRatio::for_agent(&parent.id, model).get();
+    let stored = reading(&parent).await;
+    assert_eq!(stored, Some(json!([model, used]).to_string()));
+
+    let pool = &world.state.pool;
+    let target = agent_row(pool, &parent.id).await;
+    let side = fork(pool, "Side", &target, last_seq(&parent).await).await;
+    let mut side = parent.continued_by(&side.id);
+    side.turn("look", vec![text("seen").usage(0.7)]).await;
+    verdict(&mut side, &[]);
+    assert_eq!(reading(&side).await, None, "a fork stores no reading");
+    assert_eq!(reading(&parent).await, stored);
+
+    let mut run = triggered(&parent, "schedule").await;
+    verdict(&mut run, &[]);
+
+    let ask = made(&parent, "ask", "fork_id").await;
+    let ask = answer_in(&parent, &ask).await;
+    let cut = parent.post("duplicate", up_to).await;
+    let cut = cut["id"].as_str().unwrap().to_string();
+    for (kind, source, id) in [
+        ("duplicate", &parent, made(&parent, "duplicate", "id").await),
+        ("from message", &earlier, cut),
+        ("continued run", &run, made(&run, "continue", "id").await),
+        ("continued ask", &ask, made(&ask, "continue", "id").await),
+    ] {
+        let mut copy = source.continued_by(&id);
+        assert_eq!(reading(&copy).await, stored, "{kind}");
+        copy.turn("carry on", vec![text("done").usage(0.55)]).await;
+        verdict(&mut copy, &[]);
+        let later = copy.last().body.to_string().contains("harpsichord");
+        assert_eq!(later, kind != "from message", "{kind}");
+    }
+    assert_eq!(reading(&parent).await, stored);
+}
+
+#[tokio::test]
+async fn no_copy_is_made_without_its_token_reading() {
+    let world = World::new(Wire::Gemini).await;
+    let pool = &world.state.pool;
+    let mut parent = world.agent("Original").await;
+    parent.turn("hello", vec![text("hi").usage(0.55)]).await;
+    let run = triggered(&parent, "schedule").await;
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON settings
+         WHEN NEW.key LIKE 'token_ratio:%' BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    exec(pool, refuse, &[]).await;
+    let count = "SELECT COUNT(*) FROM agents";
+    let agents = scalar::<i64>(pool, count, &[]).await;
+    for (id, action) in [(&parent.id, "duplicate"), (&run.id, "continue")] {
+        let uri = format!("/api/v1/agents/{id}/{action}");
+        let reply = world.api.post(&uri, json!({})).await;
+        assert!(reply.status.is_server_error(), "{action}: {}", reply.text);
+        assert_eq!(scalar::<i64>(pool, count, &[]).await, agents, "{action}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_on_another_model_starts_from_its_default_ratio() {
+    let world = World::new(Wire::Gemini).await;
+    let parent = low_reading(&world).await;
+    let mut copy = parent.continued_by(&made(&parent, "duplicate", "id").await);
+    world.switch(Wire::Chat);
+    world.expect_compaction();
+    copy.turn("carry on", vec![text("done")]).await;
+}
+
+/// The guard before the next request corrects a reading too low for the copy.
+#[tokio::test]
+async fn a_copy_compacts_once_its_own_usage_is_over_the_threshold() {
+    let world = World::new(Wire::Gemini).await;
+    let parent = low_reading(&world).await;
+    let mut copy = parent.continued_by(&made(&parent, "duplicate", "id").await);
+    copy.turn("first", vec![text("one")]).await;
+    verdict(&mut copy, &[]);
+    world.expect_compaction();
+    let replies = vec![search().usage(1.2), text("done")];
+    copy.turn("carry on", replies).await;
+    let requests = copy.seen[copy.judged..].iter();
+    let sizes: Vec<usize> = requests.map(|it| it.body.to_string().len()).collect();
+    assert!(sizes.len() == 2 && sizes[1] < sizes[0] / 2, "{sizes:?}");
 }

@@ -4,7 +4,7 @@ use crate::components::shell::ModalBackdrop;
 
 mod backup;
 mod canvas_controls;
-mod codex_sign_in;
+pub mod codex_sign_in;
 mod connection;
 mod default_tier;
 mod display;

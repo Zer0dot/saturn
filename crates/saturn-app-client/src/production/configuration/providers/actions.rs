@@ -86,11 +86,26 @@ fn settle(state: &mut State, target: &str, ticket: u64, outcome: Outcome, fresh:
             .map(|source| checklist::rerun_note(&source.items, changed));
         state.checklist_ui.entry(row.into()).or_default().note = note;
     }
-    state.snapshot = Some(fresh);
+    state.adopt(fresh);
     if let Some(url) = outcome.authorization {
         state.authorize_url = Some(url);
     }
     state.guards.finish(target, ticket, Ok(outcome.note));
+}
+
+/// Reports a refused action; one whose sign-in ended leaves no draft to guard.
+pub(super) fn refuse(
+    state: &mut State,
+    target: &str,
+    ticket: u64,
+    message: String,
+    fresh: Option<Snapshot>,
+) {
+    let ended = fresh.is_some_and(|fresh| state.adopt(fresh));
+    state.guards.finish(target, ticket, Err(message.clone()));
+    if ended {
+        state.guards.report(target, Err(message));
+    }
 }
 
 impl Context {
@@ -167,10 +182,16 @@ impl Context {
                     }
                 }
                 Err(message) => {
-                    self.state
-                        .write()
-                        .guards
-                        .finish(&target, ticket, Err(message));
+                    // A refused address can end the sign-in it belongs to.
+                    let fresh = if target == "codex:login" {
+                        fetch().await.ok()
+                    } else {
+                        None
+                    };
+                    if !self.current(&expected, &target, ticket) {
+                        return;
+                    }
+                    refuse(&mut self.state.write(), &target, ticket, message, fresh);
                 }
             }
         });
@@ -347,7 +368,7 @@ impl Context {
                     return Err("Unexpected consent URL; sign-in was not opened.".into());
                 }
                 outcome.authorization = Some(url);
-                outcome.note = "Sign-in started, not completed. Open provider consent, then refresh or paste the redirect address.".into();
+                outcome.note = "Finish signing in at the provider. If Saturn runs on another machine, paste the address that tab ends on.".into();
                 Ok(())
             }
             CodexComplete => {
@@ -355,6 +376,7 @@ impl Context {
                 if redirect.trim().is_empty() {
                     return Err("Paste the complete redirect address.".into());
                 }
+                outcome.note = "ChatGPT is connected.".into();
                 api::complete_codex_login(redirect.trim()).await
             }
             CodexRefresh => {

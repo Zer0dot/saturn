@@ -136,6 +136,7 @@ async fn compaction_is_atomic_and_resequences_retained_tail() {
     assert_eq!(after["rows"][1]["content"], before["rows"][1]["content"]);
     db::revert_history_from_row_id(
         &pool,
+        &Default::default(),
         &id,
         &db::get_history_row_id_by_seq(&pool, &id, after["rows"][0]["seq"].as_i64().unwrap())
             .await

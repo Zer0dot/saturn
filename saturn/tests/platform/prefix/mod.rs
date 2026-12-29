@@ -18,9 +18,11 @@ mod openai;
 mod random;
 mod refused;
 mod replay;
+mod rewind;
 mod system;
 mod tools;
 mod upgrade;
+mod users;
 
 use kit::{Drift, Part, Talk, Wire};
 use saturn::db::{self, AttachedBy, Skill};

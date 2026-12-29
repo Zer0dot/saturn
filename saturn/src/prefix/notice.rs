@@ -17,6 +17,8 @@ pub enum NoticeKind {
     Skill,
     /// Name, role, restore, duplication or promotion.
     Identity,
+    /// Another name of a user whom the agent knows.
+    User,
     Workstream,
     /// The user edited global or per-agent instructions.
     Instructions,
@@ -41,6 +43,7 @@ impl NoticeKind {
             Self::Pin => "pin",
             Self::Skill => "skill",
             Self::Identity => "identity",
+            Self::User => "user",
             Self::Workstream => "workstream",
             Self::Instructions => "instructions",
             Self::Continue => "continue",
@@ -73,7 +76,7 @@ pub(crate) fn tag(kind: &str, value: &Value) -> String {
 }
 
 /// What starts a notice, and what did in rows of older versions.
-const TAGS: [&str; 2] = [Wire::NOTICE_TAG, "[SYSTEM NOTICE]"];
+pub(super) const TAGS: [&str; 2] = [Wire::NOTICE_TAG, "[SYSTEM NOTICE]"];
 
 fn is_blank(c: char) -> bool {
     c.is_whitespace() || plain::is_unseen(c)
@@ -110,7 +113,7 @@ pub(crate) fn quoted(text: &str, max: usize) -> String {
     inert(&crate::util::truncate(&plain::one_line(text), max))
 }
 
-/// The name of an agent, skill, workstream or repository, [`quoted`].
+/// The name of a user, agent, skill, workstream or repository, [`quoted`].
 pub(crate) fn quoted_name(name: &str) -> String {
     quoted(name, 128)
 }

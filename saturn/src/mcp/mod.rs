@@ -79,7 +79,7 @@ pub enum McpError {
     NeedsAuthorization(String),
     #[error("MCP tool call exceeded {0}s")]
     CallTimeout(u64),
-    /// An error whose text had URL secrets redacted out of it.
+    /// An error whose text had secrets redacted out of it.
     #[error("{0}")]
     Redacted(String),
     /// Auto mode refused to start an agent-created server whose code changed.
@@ -341,7 +341,10 @@ impl McpSupervisor {
         start: impl std::future::Future<Output = Result<McpHandle, McpError>>,
     ) -> Result<McpHandle, McpError> {
         let handle = start.await?;
-        let tools = remote::url_secret::redact_json(json!(handle.tools), &handle.secrets);
+        let mut tools = json!(handle.tools);
+        if let Some(client) = &handle.remote {
+            tools = remote::url_secret::redact_json(tools, &client.secrets().await);
+        }
         let mut waits = [100, 1_000].into_iter().map(Duration::from_millis);
         while let Err(error) = db::set_mcp_tools(&self.inner.pool, integration_id, &tools).await {
             let wait = waits.next().ok_or(McpError::ToolsNotStored(error))?;

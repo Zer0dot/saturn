@@ -120,7 +120,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
                 return Err(format!(
                     "target_user '{}' matches no user (full ID, unique 4+ char ID prefix, or exact name).{}",
                     target,
-                    target_ref::not_found_hint(target)
+                    target_ref::user_not_found_hint(target)
                 )
                 .into());
             }
@@ -193,6 +193,23 @@ mod tests {
         // the description must prime agents to accept answers outside `options`.
         let desc = tool().description.unwrap_or_default();
         assert!(desc.contains("custom answer"), "{desc}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_target_is_pointed_to_the_id_that_a_rename_keeps() {
+        let f = crate::tools::dispatch::fixture::Fixture::new().await;
+        let user = db::create_user(&f.pool, "Alice").await.unwrap();
+        db::set_user_display_name(&f.pool, &user.id, "Ada")
+            .await
+            .unwrap();
+        let ask = |target: &str| {
+            let ask = json!({"questions": [{"question": "Which?"}], "target_user": target});
+            f.run("agent", "ask_user", ask)
+        };
+        let error = format!("{:?}", ask("Alice").await.unwrap_err());
+        assert!(error.contains("matches no user"), "{error}");
+        assert!(error.contains("(human user:<ID>)"), "{error}");
+        ask(db::short_user_id(&user.id)).await.unwrap();
     }
 
     #[test]

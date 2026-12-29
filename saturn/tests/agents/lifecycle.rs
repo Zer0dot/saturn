@@ -21,8 +21,9 @@ use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 use crate::common::{
-    agent_row, callback_row, create_test_agent, create_test_callback, drain, empty_interrupt_map,
-    test_app_with_config, test_config, test_pool, wait_until, Api, WAIT_DEADLINE,
+    advance_clock, agent_row, callback_row, create_test_agent, create_test_callback, drain,
+    empty_interrupt_map, test_app_with_config, test_config, test_pool, wait_until, Api,
+    WAIT_DEADLINE,
 };
 use crate::support::{set_status, watch_agent};
 
@@ -529,6 +530,81 @@ async fn termination_reclaims_blocks_and_preserves_a_live_workspace() {
         std::fs::read_to_string(live_dir.join("usable")).unwrap(),
         "yes"
     );
+}
+
+/// Copied package-store trees keep their read-only directories.
+#[cfg(unix)]
+#[tokio::test]
+async fn termination_removes_read_only_trees_but_nothing_they_link_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "read-only-tree", None).await;
+    let tmp = TempDir::new().unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "safe").unwrap();
+    chmod(&outside, 0o555);
+    let dir = agent_dir(&tmp, &agent.id);
+    let package = dir.join("base/store/package");
+    let sealed = package.join("sealed");
+    std::fs::create_dir_all(&sealed).unwrap();
+    for parent in [&package, &sealed] {
+        std::fs::write(parent.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, parent.join("link")).unwrap();
+    }
+    chmod(&sealed, 0o000);
+    chmod(&package, 0o555);
+    chmod(package.parent().unwrap(), 0o555);
+
+    let outcome = terminate_in(&pool, &workspace(&tmp, true), &agent.id).await;
+
+    assert!(outcome.workspace_cleaned && !dir.exists());
+    let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o555);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "safe"
+    );
+    chmod(&outside, 0o755);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stuck_workspace_is_retried_after_a_doubling_delay() {
+    let pool = test_pool().await;
+    let dead = create_test_agent(&pool, "stuck", None).await;
+    db::force_terminate_agent(&pool, &dead.id).await.unwrap();
+    let tmp = TempDir::new().unwrap();
+    let ws = workspace(&tmp, true);
+    let dir = agent_dir(&tmp, &dead.id);
+    std::fs::remove_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(tmp.path(), &dir).unwrap();
+    let retry = || async {
+        saturn::lifecycle::retry_terminated_workspaces(&pool, &ws)
+            .await
+            .unwrap()
+    };
+    // Paused only while advancing: the pool's timeouts need a running clock.
+    let pass_a_minute = || async {
+        tokio::time::pause();
+        advance_clock(std::time::Duration::from_secs(60)).await;
+        tokio::time::resume();
+    };
+
+    assert_eq!(retry().await, 0);
+    pass_a_minute().await;
+    assert_eq!(retry().await, 0);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    pass_a_minute().await;
+    assert_eq!(retry().await, 0, "the second failure waits two minutes");
+    assert!(dir.exists());
+    pass_a_minute().await;
+    assert_eq!(retry().await, 1);
+    assert!(!dir.exists());
 }
 
 #[cfg(unix)]

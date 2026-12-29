@@ -37,6 +37,7 @@ pub mod skills;
 mod test_support;
 pub mod tool_catalog;
 pub mod tools;
+mod transport_error;
 pub mod trigger_fork;
 pub mod user_store_sync;
 pub mod util;

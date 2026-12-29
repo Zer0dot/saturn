@@ -61,7 +61,7 @@ MANAGEMENT_TERMINAL_NOTICE = ('[Provider error: Provider connection failed. '
 def next16_priority_handoff_body(latest):
     """Only the real adjacent Human slow/priority envelopes may change marker selection."""
     stamp = r'\[(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}|unknown time)\]\n'
-    first = (stamp + r'From: (?P<sender>[^\n]+ \(human user\))\nType: Standard\n'
+    first = (stamp + r'From: (?P<sender>[^\n]+ \(human user(?::[^)\n]+)?\))\nType: Standard\n'
              + r'(?:\*\*\* PRIORITY MESSAGE \*\*\*\n)?\n' + re.escape(NEXT16_SLOW))
     second = (stamp + r'From: (?P=sender)\nType: Standard\n'
               + r'\*\*\* PRIORITY MESSAGE \*\*\*\n\n' + re.escape(NEXT16_FOLLOWUP))
@@ -316,7 +316,7 @@ def management_retry_continuation_body(messages):
     continuation = '[The previous turn ended without a reply. Continue where you left off, or wrap up.]'
     stamp = r'\[(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}|unknown time)\]\n'
     failure = r'(?:UI lifecycle )?next16 management failed:[a-zA-Z0-9_-]+\.'
-    human = (stamp + r'From: UI lifecycle tester \(human user\)\nType: Standard\n'
+    human = (stamp + r'From: UI lifecycle tester \(human user(?::[^)\n]+)?\)\nType: Standard\n'
              + r'(?:\*\*\* PRIORITY MESSAGE \*\*\*\n)?\n')
     first = text(context[0].get('content')) or ''
     candidate = (re.match(r'(?:' + human + r')?(?:UI lifecycle )?next16 management failed:', first)

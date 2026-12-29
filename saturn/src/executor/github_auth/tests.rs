@@ -783,10 +783,12 @@ async fn no_fork_or_copy_mints_for_the_grants_of_its_parent() {
     let asker = db::MessageSender::User("u".into());
     let ask = db::create_initial_ask(&pool, &parent, &asker, "why?", &[], 60, None);
     let ask = ask.await.unwrap().fork;
-    let promoted = db::materialize_persistent_fork(&pool, &ask, "promoted");
+    let skills = Default::default();
+    let promoted = db::materialize_persistent_fork(&pool, &skills, &ask, "promoted");
     heirs.push(("promoted", promoted.await.unwrap().id));
     heirs.push(("ask", ask.id));
-    let copy = db::duplicate_persistent_agent(&pool, &parent, "copy", None).await;
+    let copy =
+        db::duplicate_persistent_agent(&pool, &Default::default(), &parent, "copy", None).await;
     heirs.push(("duplicate", copy.unwrap().id));
 
     let mut minted = async |id: &str| {

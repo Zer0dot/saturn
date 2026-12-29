@@ -42,11 +42,11 @@ impl McpSupervisor {
                 (
                     handle.running.peer().clone(),
                     handle.needs_auth.clone(),
-                    handle.secrets.clone(),
+                    handle.remote.clone(),
                 )
             })
         };
-        let Some((peer, needs_auth, secrets)) = snapshot else {
+        let Some((peer, needs_auth, remote)) = snapshot else {
             return Err(self
                 .authorization_error(integration_id)
                 .await
@@ -69,11 +69,13 @@ impl McpSupervisor {
                 }
             }
         }
-        if secrets.is_empty() {
-            return result;
-        }
-        use super::remote::url_secret::{redact, redact_json};
+        let secrets = match &remote {
+            Some(client) => client.secrets().await,
+            None => return result,
+        };
+        use super::remote::url_secret::{redact_error, redact_json};
         match result {
+            result if secrets.is_empty() => result,
             Ok(result) => {
                 let value = serde_json::to_value(&result)
                     .map_err(|e| McpError::Redacted(format!("unreadable tool result: {e}")))?;
@@ -81,7 +83,7 @@ impl McpSupervisor {
                     .map_err(|e| McpError::Redacted(format!("unreadable tool result: {e}")))
             }
             Err(e @ (McpError::NeedsAuthorization(_) | McpError::CallTimeout(_))) => Err(e),
-            Err(e) => Err(McpError::Redacted(redact(&e.to_string(), &secrets))),
+            Err(e) => Err(redact_error(e, &secrets)),
         }
     }
 }

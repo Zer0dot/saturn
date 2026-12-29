@@ -3,6 +3,7 @@
 use super::history::{self, Delivery, SnapshotMetadata};
 use super::{agents, callbacks, messages, new_id, now};
 use crate::ask_snapshot::Captured;
+use crate::config::SkillsConfig;
 use crate::db::{
     Agent, AgentStatus, Callback, CallbackStatus, Message, MessageSender, MessageType,
 };
@@ -467,6 +468,7 @@ async fn insert_round_on(
 /// clicks (or a network retry after restart) can create at most one agent.
 pub async fn promote_ask_exchange(
     pool: &SqlitePool,
+    config: &SkillsConfig,
     fork_id: &str,
     title: Option<&str>,
     cap: Option<usize>,
@@ -512,7 +514,7 @@ pub async fn promote_ask_exchange(
             return Err(AskExchangeError::NameCollision);
         }
     };
-    let agent = agents::materialize_fork_on(&mut tx, &latest, &title, true).await?;
+    let agent = agents::materialize_fork_on(&mut tx, config, &latest, &title, true).await?;
     if let Some(failed) = failed_question(&callback) {
         sqlx::query("INSERT INTO agent_history (id, agent_id, message_json, from_label, created_at, origin) VALUES (?, ?, ?, 'user', ?, 'runtime')")
             .bind(new_id()).bind(&agent.id).bind(serde_json::to_string(&failed).expect("serializable message"))
@@ -642,7 +644,7 @@ mod tests {
         ends(&second).await;
         assert!(kept(&second.fork.id).await, "a promotion reads it");
 
-        let promoted = promote_ask_exchange(&pool, fork, None, None).await;
+        let promoted = promote_ask_exchange(&pool, &Default::default(), fork, None, None).await;
         let promoted = promoted.unwrap().0.id;
         assert!(!kept(&second.fork.id).await && kept(&promoted).await);
     }
@@ -666,16 +668,18 @@ mod tests {
             let title = agents::suffixed_agent_title(&ask.fork.title, &suffix);
             crate::test_support::agent(&pool, &title).await;
         }
-        let promoted = promote_ask_exchange(&pool, &ask.fork.id, None, None).await;
+        let promoted =
+            promote_ask_exchange(&pool, &Default::default(), &ask.fork.id, None, None).await;
         assert!(matches!(promoted, Err(AskExchangeError::NameCollision)));
 
         sqlx::query("UPDATE agents SET status = 'terminated' WHERE title LIKE '% (continued 99)'")
             .execute(&pool)
             .await
             .unwrap();
-        let (agent, created) = promote_ask_exchange(&pool, &ask.fork.id, None, None)
-            .await
-            .unwrap();
+        let (agent, created) =
+            promote_ask_exchange(&pool, &Default::default(), &ask.fork.id, None, None)
+                .await
+                .unwrap();
         assert!(created && agent.title.ends_with(" (continued 99)"));
     }
 }

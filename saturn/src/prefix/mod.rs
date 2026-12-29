@@ -6,9 +6,11 @@
 //! epoch starts when compaction deleted the row or the user's instructions
 //! changed; everything else that changes is said in an appended [`notice`].
 
+pub(crate) mod facts;
 pub mod media;
 pub mod notice;
 mod project;
+pub(crate) mod replay;
 mod store;
 mod tools;
 

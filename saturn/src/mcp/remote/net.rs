@@ -10,6 +10,18 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest013 as reqwest;
 
 use crate::tools::ssrf_guard;
+use crate::transport_error::{self, NonPublicAddress};
+
+/// A request that got no usable answer, by the step that failed.
+#[derive(Debug, thiserror::Error)]
+#[error("request failed ({0})")]
+pub struct RequestFailed(pub(super) &'static str);
+
+impl From<reqwest::Error> for RequestFailed {
+    fn from(error: reqwest::Error) -> Self {
+        Self(transport_error::label_013(&error))
+    }
+}
 
 /// Which addresses a remote integration's traffic may reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +99,8 @@ impl Resolve for GuardResolver {
                 return Err(format!("{host}: no addresses").into());
             }
             if let Some(bad) = addrs.iter().find(|a| !reach.allows(&a.ip())) {
-                return Err(format!("{host} resolves to non-public {}", bad.ip()).into());
+                let ip = bad.ip();
+                return Err(NonPublicAddress { host, ip }.into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
@@ -134,7 +147,7 @@ pub async fn capped_bytes(mut response: reqwest::Response, cap: usize) -> Result
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| e.without_url().to_string())?
+        .map_err(|e| RequestFailed::from(e).to_string())?
     {
         if out.len() + chunk.len() > cap {
             return Err(too_large(cap));
@@ -199,7 +212,7 @@ pub fn capped_event_stream(
                 }
                 Err(e) => {
                     st.done = true;
-                    Err(std::io::Error::other(e.without_url().to_string()))
+                    Err(std::io::Error::other(RequestFailed::from(e)))
                 }
             };
             futures::future::ready(Some(out))
@@ -209,6 +222,7 @@ pub fn capped_event_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{closed_port, hangs_up};
 
     const PUBLIC: Reach = Reach { loopback: false };
     const LOCAL: Reach = Reach { loopback: true };
@@ -252,7 +266,42 @@ mod tests {
             .send()
             .await
             .expect_err("guarded resolver must refuse");
-        assert!(format!("{err:?}").contains("non-public"), "{err:?}");
+        assert_eq!(RequestFailed::from(err).0, "non_public_address");
+    }
+
+    #[tokio::test]
+    async fn failed_requests_name_the_step_and_nothing_else() {
+        let (_closed, refused) = closed_port();
+        let plain = wiremock::MockServer::start().await;
+        let late = wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(60));
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(late)
+            .mount(&plain)
+            .await;
+        // A label past 63 bytes fails to resolve without a DNS query.
+        let unresolvable = format!("http://{}.invalid", "a".repeat(64));
+        let https = |base: String| base.replace("http:", "https:");
+        // The timer also runs during a handshake: only one row may be short.
+        let client = client_with(LOCAL, READ_TIMEOUT).unwrap();
+        let hasty = client_with(LOCAL, Duration::from_millis(300)).unwrap();
+        for (base, class) in [
+            (refused, "connection_refused"),
+            (unresolvable, "dns"),
+            (https(plain.uri()), "tls"),
+            (plain.uri(), "timeout"),
+            (https(hangs_up(b"").await), "tls_closed"),
+            (hangs_up(b"").await, "connection_closed"),
+            (hangs_up(b"garbage\r\n\r\n").await, "not_http"),
+        ] {
+            let client = if class == "timeout" { &hasty } else { &client };
+            let sent = client.get(format!("{base}/s3cret?key=s3cret")).send().await;
+            let error = RequestFailed::from(sent.unwrap_err()).to_string();
+            assert_eq!(error, format!("request failed ({class})"), "{base}");
+        }
+        let cut_short = b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{";
+        let response = client.get(hangs_up(cut_short).await).send().await.unwrap();
+        let error = capped_bytes(response, 999).await.unwrap_err();
+        assert_eq!(error, "request failed (body)");
     }
 
     #[test]

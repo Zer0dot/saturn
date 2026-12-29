@@ -90,7 +90,7 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
     db::append_history_message(&pool, &fork.id, &hist[2], None, Some("user:u1:Ada"))
         .await
         .unwrap();
-    let promoted = db::materialize_persistent_fork(&pool, &fork, "Continued")
+    let promoted = db::materialize_persistent_fork(&pool, &Default::default(), &fork, "Continued")
         .await
         .unwrap();
     let rows = db::get_history_messages(&pool, &promoted.id).await.unwrap();

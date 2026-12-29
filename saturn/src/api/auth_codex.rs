@@ -5,7 +5,7 @@
 //! unauthenticated on its own port, only while a login is live: the `codex`
 //! CLI needs 1455 too.
 
-use super::oauth_common::{self, PendingLogin};
+use super::oauth_common::{self, PendingLogin, LOGIN_TTL};
 use super::{ApiError, AppState};
 use crate::api::auth::CurrentUser;
 use crate::codex_oauth::{self, REDIRECT_PATH, REDIRECT_PORT};
@@ -20,7 +20,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 
 /// `custom_providers.managed_by` tag for the row this flow owns.
 pub const MANAGED_BY: &str = "codex";
@@ -32,6 +33,8 @@ const LISTENER_POLL: Duration = Duration::from_secs(1);
 const LISTENER_DRAIN_MAX: Duration = Duration::from_secs(660);
 /// Outlasts the token and catalog requests of a live lease holder.
 const LEASE_PATIENCE: Duration = Duration::from_secs(75);
+/// How often a pasted address asks whether its own exchange has ended.
+const EXCHANGE_POLL: Duration = Duration::from_millis(100);
 /// Renew this far ahead of expiry so a turn never starts on a dying token.
 const REFRESH_SKEW_SECS: i64 = 300;
 
@@ -85,10 +88,30 @@ pub fn callback_router(state: AppState) -> Router {
 #[derive(Default)]
 struct LoginSlots {
     pending: Option<PendingLogin>,
+    spent: Option<SpentLogin>,
     /// True while the callback listener owns port 1455.
     listener_live: bool,
     /// Bumped by every sign-out, under the same mutex as `pending`.
     logout_epoch: usize,
+}
+
+/// The login last taken from `pending`.
+struct SpentLogin {
+    state: String,
+    at: Instant,
+    /// Set once its credential is stored.
+    signed_in: Option<codex_oauth::AccountClaims>,
+    declined: bool,
+}
+
+/// How a sign-in ended, whatever credential is stored.
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum SignInOutcome {
+    Succeeded,
+    /// OpenAI answered the consent with an error.
+    Declined,
+    Failed,
 }
 
 /// Keeps the listener alive for one callback; drop releases it even on panic.
@@ -113,15 +136,82 @@ impl CodexLoginState {
     }
 
     fn put(&self, login: PendingLogin) {
-        self.lock().pending = Some(login);
+        let mut slots = self.lock();
+        slots.pending = Some(login);
+        slots.spent = None;
     }
 
     /// Takes the pending login iff `state` matches and it has not expired,
     /// with the epoch read under the same lock so no sign-out lands between.
     fn take_matching(&self, state: &str) -> Option<(PendingLogin, usize)> {
         let mut slots = self.lock();
-        let epoch = slots.logout_epoch;
-        oauth_common::take_matching(&mut slots.pending, state).map(|p| (p, epoch))
+        let login = oauth_common::take_matching(&mut slots.pending, state)?;
+        slots.spent = Some(SpentLogin {
+            state: login.state.clone(),
+            at: Instant::now(),
+            signed_in: None,
+            declined: false,
+        });
+        Some((login, slots.logout_epoch))
+    }
+
+    /// Spends the login that `state` names as declined; false if none matches.
+    fn decline(&self, state: &str) -> bool {
+        let mut slots = self.lock();
+        let matched = oauth_common::take_matching(&mut slots.pending, state);
+        let Some(login) = matched else {
+            return false;
+        };
+        slots.spent = Some(SpentLogin {
+            state: login.state,
+            at: Instant::now(),
+            signed_in: None,
+            declined: true,
+        });
+        true
+    }
+
+    /// Whether a login is still live, else how the last one ended.
+    fn progress(&self) -> (bool, Option<SignInOutcome>) {
+        let slots = self.lock();
+        if self.busy(&slots) {
+            return (true, None);
+        }
+        let spent = slots.spent.as_ref();
+        let outcome = spent.filter(|s| s.at.elapsed() < LOGIN_TTL).map(|spent| {
+            if spent.signed_in.is_some() {
+                SignInOutcome::Succeeded
+            } else if spent.declined {
+                SignInOutcome::Declined
+            } else {
+                SignInOutcome::Failed
+            }
+        });
+        (false, outcome)
+    }
+
+    /// Records that `state` signed in, unless a sign-out or a newer login has
+    /// replaced it.
+    fn complete(&self, state: &str, account: codex_oauth::AccountClaims) {
+        let mut slots = self.lock();
+        if let Some(spent) = slots.spent.as_mut().filter(|spent| spent.state == state) {
+            spent.signed_in = Some(account);
+        }
+    }
+
+    /// Reads the login that `state` spent, for as long as it is remembered.
+    fn spent<T>(&self, state: &str, read: impl FnOnce(&SpentLogin) -> T) -> Option<T> {
+        let slots = self.lock();
+        let spent = slots.spent.as_ref()?;
+        let named = spent.at.elapsed() < LOGIN_TTL
+            && bool::from(spent.state.as_bytes().ct_eq(state.as_bytes()));
+        named.then(|| read(spent))
+    }
+
+    /// Whether the login that `state` spent is still being exchanged.
+    fn is_exchanging(&self, state: &str) -> bool {
+        self.in_flight.load(SeqCst) > 0
+            && self.spent(state, |spent| spent.signed_in.is_none()) == Some(true)
     }
 
     /// Clears only `state`, never a login a concurrent `start` put there.
@@ -177,12 +267,13 @@ impl CodexLoginState {
         self.lock().logout_epoch
     }
 
-    /// Retires the epoch and drops any pending login in one critical section,
-    /// so no callback pairs a live login with the retired epoch.
+    /// Retires the epoch and drops every login in one critical section, so no
+    /// callback pairs a live login with the retired epoch.
     fn begin_sign_out(&self) {
         let mut slots = self.lock();
         slots.logout_epoch += 1;
         slots.pending = None;
+        slots.spent = None;
     }
 }
 
@@ -206,14 +297,17 @@ struct StatusResponse {
     needs_relogin: bool,
     /// A login is parked or mid-exchange; the client polls while this holds.
     pending_login: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_sign_in: Option<SignInOutcome>,
     models: Vec<String>,
 }
 
 async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, ApiError> {
-    let pending_login = state.codex_login.has_live_pending();
+    let (pending_login, last_sign_in) = state.codex_login.progress();
     let Some(auth) = db::get_codex_auth(&state.pool).await? else {
         return Ok(Json(StatusResponse {
             pending_login,
+            last_sign_in,
             ..Default::default()
         }));
     };
@@ -223,6 +317,7 @@ async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, A
         plan: auth.plan,
         needs_relogin: auth.refresh_failed,
         pending_login,
+        last_sign_in,
         models: db::managed_model_ids(&state.pool, MANAGED_BY).await?,
     }))
 }
@@ -355,7 +450,7 @@ async fn callback(State(app): State<AppState>, Query(params): Query<CallbackPara
     // Unauthenticated: only a matching `state` may consume a pending login.
     if let Some(error) = params.error {
         match params.state.as_deref() {
-            Some(s) if app.codex_login.take_matching(s).is_some() => {
+            Some(s) if app.codex_login.decline(s) => {
                 return done_page(&format!("OpenAI declined the sign-in: {error}"));
             }
             _ => return done_page("Sign-in link was stale — start again from Saturn."),
@@ -420,13 +515,39 @@ async fn complete_login(
     };
     let origin = Origin::SignIn { logout_epoch };
     match persist_and_sync(app, &tokens, &refresh_token, None, origin).await {
-        Ok(true) => Ok(Completion::SignedIn),
+        Ok(true) => {
+            app.codex_login
+                .complete(&pending.state, account_claims(&tokens));
+            Ok(Completion::SignedIn)
+        }
         Ok(false) => Ok(Completion::SignedOutMeanwhile),
         Err(e) => {
             tracing::warn!(error = %e, "codex credential persist failed");
             Err(CompleteError::Persist(e))
         }
     }
+}
+
+/// Whether `state_param` was spent by the sign-in whose credential still works,
+/// once its exchange has ended. For authenticated callers only: the callback
+/// page must not tell this apart.
+async fn already_signed_in(app: &AppState, state_param: &str) -> Result<bool, sqlx::Error> {
+    let login = &app.codex_login;
+    let exchanged = async {
+        while login.is_exchanging(state_param) {
+            tokio::time::sleep(EXCHANGE_POLL).await;
+        }
+    };
+    let _ = tokio::time::timeout(LEASE_PATIENCE, exchanged).await;
+    let account = login.spent(state_param, |spent| {
+        spent.signed_in.as_ref().map(|to| to.account_id.clone())
+    });
+    let Some(account_id) = account.flatten() else {
+        return Ok(false);
+    };
+    // Another canvas may have replaced it, or the issuer refused it since.
+    let auth = db::get_codex_auth(&app.pool).await?;
+    Ok(auth.is_some_and(|auth| !auth.refresh_failed && auth.account_id == account_id))
 }
 
 #[derive(Deserialize)]
@@ -445,7 +566,7 @@ async fn complete(
     let params = parse_redirect(&body.redirect_url).map_err(invalid)?;
     if let Some(error) = params.error {
         if let Some(s) = params.state.as_deref() {
-            let _ = state.codex_login.take_matching(s);
+            state.codex_login.decline(s);
         }
         return Err(ApiError::bad_request(
             "sign_in_declined",
@@ -462,6 +583,10 @@ async fn complete(
             "signed_out",
             "you signed out while this was completing — sign in again",
         )),
+        // The redirect can reach the listener before the user pastes it.
+        Err(CompleteError::Stale) if already_signed_in(&state, &state_param).await? => {
+            Ok(Json(json!({ "connected": true })))
+        }
         Err(CompleteError::Stale) => Err(ApiError::conflict(
             "stale_login",
             "that sign-in link is stale — start the sign-in again",
@@ -559,11 +684,7 @@ async fn persist_selected(
     models: Option<Vec<String>>,
     previous: &[String],
 ) -> Result<PersistResult, db::SaveLoginError> {
-    let claims = tokens
-        .id_token
-        .as_deref()
-        .map(codex_oauth::parse_account_claims)
-        .unwrap_or_default();
+    let claims = account_claims(tokens);
     let expires_at = chrono::Utc::now()
         .timestamp()
         .saturating_add(tokens.expires_in);
@@ -619,6 +740,13 @@ async fn persist_selected(
         models: current,
         last_success_at,
     })
+}
+
+fn account_claims(tokens: &codex_oauth::TokenSet) -> codex_oauth::AccountClaims {
+    let id_token = tokens.id_token.as_deref();
+    id_token
+        .map(codex_oauth::parse_account_claims)
+        .unwrap_or_default()
 }
 
 fn filter_reserved_models(app: &AppState, models: Vec<String>) -> Vec<String> {
@@ -906,8 +1034,6 @@ fn should_attempt_refresh(auth: &db::CodexAuth, now: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::oauth_common::LOGIN_TTL;
-    use std::time::Instant;
 
     #[test]
     fn pasted_redirect_parses_full_url_bare_query_and_encoded_values() {
@@ -966,6 +1092,97 @@ mod tests {
         login.put(pending("second"));
         assert!(login.take_matching("first").is_none(), "superseded");
         assert!(login.take_matching("second").is_some());
+    }
+
+    fn signed_in(login: &CodexLoginState, state: &str) -> bool {
+        login.spent(state, |spent| spent.signed_in.is_some()) == Some(true)
+    }
+
+    #[test]
+    fn a_completed_login_is_remembered_only_until_it_expires() {
+        let login = CodexLoginState::default();
+        login.put(pending("done"));
+        login.take_matching("done").unwrap();
+        assert!(!signed_in(&login, "done"), "taken, not signed in");
+        login.complete("done", Default::default());
+        assert!(signed_in(&login, "done"));
+        assert!(!signed_in(&login, "other"));
+
+        login.lock().spent.as_mut().unwrap().at = Instant::now() - LOGIN_TTL;
+        assert!(!signed_in(&login, "done"), "expired");
+    }
+
+    #[test]
+    fn a_login_that_a_sign_out_or_a_new_start_overtook_is_not_remembered() {
+        let login = CodexLoginState::default();
+        for overtake in [
+            CodexLoginState::begin_sign_out,
+            |login: &CodexLoginState| login.put(pending("newer")),
+        ] {
+            login.put(pending("st"));
+            login.take_matching("st").unwrap();
+            overtake(&login);
+            login.complete("st", Default::default());
+            assert!(!signed_in(&login, "st"));
+        }
+    }
+
+    #[test]
+    fn a_spent_login_is_exchanging_until_its_request_ends_or_signs_in() {
+        let login = CodexLoginState::default();
+        login.put(pending("st"));
+        let guard = InFlightGuard::new(&login);
+        assert!(!login.is_exchanging("st"), "not taken yet");
+        login.take_matching("st").unwrap();
+        assert!(login.is_exchanging("st"));
+        assert!(!login.is_exchanging("forged"));
+        login.complete("st", Default::default());
+        assert!(!login.is_exchanging("st"), "signed in");
+
+        login.put(pending("failed"));
+        login.take_matching("failed").unwrap();
+        drop(guard);
+        assert!(!login.is_exchanging("failed"), "its request is gone");
+    }
+
+    #[test]
+    fn the_last_outcome_is_told_for_ten_minutes_after_the_exchange() {
+        let login = CodexLoginState::default();
+        assert_eq!(login.progress(), (false, None));
+        login.put(pending("st"));
+        assert_eq!(login.progress(), (true, None));
+        let guard = InFlightGuard::new(&login);
+        login.take_matching("st").unwrap();
+        assert_eq!(login.progress(), (true, None), "still exchanging");
+        drop(guard);
+        assert_eq!(login.progress(), (false, Some(SignInOutcome::Failed)));
+        login.complete("st", Default::default());
+        assert_eq!(login.progress(), (false, Some(SignInOutcome::Succeeded)));
+
+        let age = |age| login.lock().spent.as_mut().unwrap().at = Instant::now() - age;
+        age(LOGIN_TTL - Duration::from_secs(60));
+        assert_eq!(login.progress(), (false, Some(SignInOutcome::Succeeded)));
+        age(LOGIN_TTL);
+        assert_eq!(login.progress(), (false, None), "too old to tell");
+        assert_eq!(LOGIN_TTL.as_secs(), 600);
+
+        login.put(pending("denied"));
+        assert!(login.decline("denied"));
+        assert_eq!(login.progress(), (false, Some(SignInOutcome::Declined)));
+    }
+
+    #[test]
+    fn an_older_exchange_that_ends_late_signs_in_only_its_own_login() {
+        let login = CodexLoginState::default();
+        for state in ["older", "newer"] {
+            login.put(pending(state));
+            login.take_matching(state).unwrap();
+        }
+        login.complete("older", Default::default());
+        assert!(!signed_in(&login, "newer") && !signed_in(&login, "older"));
+        assert_eq!(login.progress(), (false, Some(SignInOutcome::Failed)));
+        login.complete("newer", Default::default());
+        assert!(signed_in(&login, "newer"));
     }
 
     #[test]

@@ -9,8 +9,7 @@ use crate::api::skills::enforce_enabled;
 use crate::api::{ensure_agent_exists, require_live_persistent_agent, ApiError};
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::prefix::notice::{quoted, quoted_name};
-use crate::prefix::NoticeKind;
+use crate::prefix::{facts, NoticeKind};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -62,12 +61,7 @@ pub(super) async fn attach_agent_skill(
             attached_by: "user".into(),
         },
     );
-    let note = format!(
-        "The user attached the skill `{}` to your loadout — {}. It shows in your SKILLS section \
-         after your next compaction; `use_skill` works now.",
-        quoted_name(&name),
-        quoted(&skill.description, 1024)
-    );
+    let note = facts::skill_attached(&name, &skill.description);
     post_notice(&state, &id, NoticeKind::Skill, &note).await;
 
     let body = serde_json::json!({ "status": "attached", "skill": name });
@@ -93,11 +87,7 @@ pub(super) async fn detach_agent_skill(
             detached_by: "user".into(),
         },
     );
-    let note = format!(
-        "The user removed the skill `{}` from your loadout. It stays in the canvas catalog \
-         (`browse_skills`) and remains invocable by name.",
-        quoted_name(&name)
-    );
+    let note = facts::skill_removed(&name);
     post_notice(&state, &id, NoticeKind::Skill, &note).await;
 
     let body = serde_json::json!({ "status": "detached", "skill": name });

@@ -1,5 +1,6 @@
 use super::super::sections::{SectionSession, SectionTarget};
 use super::guard::Guards;
+use crate::components::shell::settings_modal::codex_sign_in::sign_in_outcome;
 use crate::models::*;
 use saturn_app_client::surfaces::settings::providers::checklist::{
     CatalogItem, ChecklistDraft, ChecklistUi, ModalitySwitch, ModelInputs,
@@ -91,6 +92,11 @@ impl Snapshot {
             can_discover: crate::helpers::provider_models::supports_discovery(row),
             can_add: false,
         })
+    }
+
+    /// The runtime still holds a ChatGPT login that has not ended.
+    pub fn sign_in_pending(&self) -> bool {
+        self.codex.as_ref().is_some_and(|codex| codex.pending_login)
     }
 
     /// Effort levels for a catalog id; unknown ids get the older-server
@@ -365,6 +371,26 @@ impl State {
     pub fn targets(&self) -> Vec<SectionTarget> {
         self.guards.section_targets(label)
     }
+    pub fn sign_in_pending(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(Snapshot::sign_in_pending)
+    }
+    /// Shows a fetched snapshot, closing the sign-in step once the runtime no
+    /// longer holds the login; returns whether it did.
+    pub fn adopt(&mut self, fresh: Snapshot) -> bool {
+        let ended = self.sign_in_pending() && !fresh.sign_in_pending();
+        if ended {
+            self.redirect.clear();
+            self.authorize_url = None;
+            let outcome = sign_in_outcome(fresh.codex.as_ref())
+                .map(String::from)
+                .map_err(String::from);
+            self.guards.report("codex:login", outcome);
+        }
+        self.snapshot = Some(fresh);
+        ended
+    }
     /// Drops the staged input a settled or discarded target owned.
     pub(super) fn clear_draft(&mut self, id: &str) {
         self.keys.remove(id);
@@ -433,6 +459,7 @@ pub fn inputs_target(row: &str, model: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::actions::refuse;
     use super::*;
     #[test]
     fn context_drafts_preserve_blank_inheritance_and_compare_all_siblings() {
@@ -476,6 +503,108 @@ mod tests {
         assert!(state.custom.key.is_empty());
         assert!(state.redirect.is_empty());
     }
+    /// `(connected, needs_relogin)`: no credential, a refused one, a good one.
+    const ABSENT: (bool, bool) = (false, false);
+    const REFUSED: (bool, bool) = (true, true);
+    const WORKING: (bool, bool) = (true, false);
+
+    fn codex((connected, needs_relogin): (bool, bool), pending_login: bool) -> Snapshot {
+        Snapshot {
+            codex: Some(CodexStatus {
+                connected,
+                needs_relogin,
+                pending_login,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A sign-in in progress: consent link out, an address typed in, and a
+    /// paste that was refused.
+    fn signing_in(before: (bool, bool)) -> State {
+        let mut state = State::default();
+        state.adopt(codex(before, true));
+        state.authorize_url = Some("https://auth.example".into());
+        state.guards.edit("codex:login", true);
+        state.redirect = "synthetic-code".into();
+        let ticket = state.guards.begin("codex:login").unwrap();
+        state
+            .guards
+            .finish("codex:login", ticket, Err("That link is stale".into()));
+        state
+    }
+
+    fn assert_step_closed(state: &State) {
+        assert!(!state.sign_in_pending());
+        assert!(state.redirect.is_empty());
+        assert_eq!(state.authorize_url, None);
+        let target = &state.guards.targets["codex:login"];
+        assert!(!target.dirty && !target.unknown, "nothing left to guard");
+    }
+
+    #[test]
+    fn a_sign_in_that_ends_closes_its_step_and_says_what_is_known() {
+        let connected = Some("Sign-in ended. ChatGPT is connected.");
+        let failed = Some("ChatGPT sign-in didn't complete. Start it again.");
+        for (before, after, note, error) in [
+            (ABSENT, WORKING, connected, None),
+            (REFUSED, WORKING, connected, None),
+            (WORKING, WORKING, connected, None),
+            (ABSENT, ABSENT, None, failed),
+            (REFUSED, REFUSED, None, failed),
+        ] {
+            let mut state = signing_in(before);
+            assert!(!state.adopt(codex(before, true)));
+            assert!(state.sign_in_pending());
+            assert!(state.authorize_url.is_some());
+
+            assert!(state.adopt(codex(after, false)));
+            assert_step_closed(&state);
+            let status = state.status("codex:login");
+            assert_eq!(status.note.as_deref(), note, "{before:?} {after:?}");
+            assert_eq!(status.error.as_deref(), error, "{before:?} {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_declined_re_sign_in_is_an_error_though_the_old_credential_works() {
+        use crate::models::SignInOutcome;
+        for outcome in [SignInOutcome::Declined, SignInOutcome::Failed] {
+            let mut state = signing_in(WORKING);
+            let mut fresh = codex(WORKING, false);
+            fresh.codex.as_mut().unwrap().last_sign_in = Some(outcome);
+            assert!(state.adopt(fresh));
+            assert_step_closed(&state);
+            let status = state.status("codex:login");
+            assert_eq!(status.note, None, "{outcome:?}");
+            let error = status.error.expect("an error");
+            assert!(error.contains("still works"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_refused_address_keeps_its_draft_only_while_the_login_lives() {
+        for ended in [false, true] {
+            let mut state = signing_in(WORKING);
+            let ticket = state.guards.begin("codex:login").unwrap();
+            let fresh = Some(codex(WORKING, !ended));
+            let message = "OpenAI rejected it".to_string();
+            refuse(&mut state, "codex:login", ticket, message, fresh);
+
+            let status = state.status("codex:login");
+            assert_eq!(status.error.as_deref(), Some("OpenAI rejected it"));
+            assert_eq!(status.note, None);
+            assert!(!status.pending);
+            if ended {
+                assert_step_closed(&state);
+            } else {
+                assert_eq!(state.redirect, "synthetic-code");
+                assert!(state.guards.targets["codex:login"].dirty);
+            }
+        }
+    }
+
     #[test]
     fn root_discard_invalidates_held_test_success_and_failure_before_a_new_draft() {
         for response in [Ok(vec!["stale-model".to_string()]), Err(())] {

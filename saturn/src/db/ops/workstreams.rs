@@ -1,5 +1,5 @@
 use crate::db::models::*;
-use crate::prefix::{notice, NoticeKind};
+use crate::prefix::{facts, notice, NoticeKind};
 use sqlx::SqlitePool;
 
 use super::agents::{row_to_agent, AGENT_COLUMNS};
@@ -61,11 +61,7 @@ pub async fn dissolve_idle_workstream(
     .bind(workstream)
     .fetch_all(&mut *tx)
     .await?;
-    let name = notice::quoted_name(workstream);
-    let body = format!(
-        "Your workstream \"{name}\" was dissolved because all its members were idle. \
-         You receive all your messages again."
-    );
+    let body = facts::dissolved(workstream);
     for (id, _) in &freed {
         notice::queue_on(&mut tx, id, NoticeKind::Workstream, &body).await?;
     }

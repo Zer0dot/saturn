@@ -5,10 +5,11 @@
 use super::classifier::{
     Prompt, COMMUNICATION_DO_NOT_SEND, COMMUNICATION_OK_TO_SEND, VERDICT_FORMAT,
 };
+use crate::transport_error;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_BASE: &str = "https://api.typesafe.ai";
 pub const DEFAULT_MODEL: &str = "jev-latest";
@@ -64,15 +65,22 @@ pub struct JevAnswer {
     pub model: Option<String>,
 }
 
-/// Why no probability came back.
+/// Why no probability came back, as a fixed label: never the key, the URL or
+/// provider text, so it is safe to log for any prompt.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum JevError {
     /// No usable reply: timeout, transport or HTTP error.
-    #[error("failed: {0}")]
+    #[error("{0}")]
     Failed(String),
     /// A reply that did not parse as a probability.
-    #[error("malformed: {0}")]
+    #[error("malformed_reply: {0}")]
     Malformed(String),
+}
+
+impl From<reqwest::Error> for JevError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Failed(transport_error::label(&error).into())
+    }
 }
 
 /// A block-probability scorer; [`JevClient`] in production.
@@ -102,64 +110,50 @@ impl JevClient {
     }
 
     /// Retries only 429/529 (honouring `retry-after`); anything else fails.
+    /// Every failure is logged here.
     pub async fn ask(&self, prompt: &Prompt) -> Result<JevAnswer, JevError> {
         let body = request(&self.model, prompt);
-        let texts = read_texts(prompt);
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let tokens = super::classifier::approx_tokens(&refs);
+        let tokens = approx_tokens(prompt);
         let timeout = super::classifier::scaled_timeout(TIMEOUT, tokens, TIMEOUT_CAP);
         let url = format!("{}/v1/systemone", self.base);
-        let request_error = |step: &str, error: reqwest::Error| {
-            JevError::Failed(if prompt.hides_provider_details() {
-                format!("{step} error")
-            } else {
-                format!("{step}: {}", error.without_url())
-            })
-        };
-        let mut last = JevError::Failed("no attempt".into());
-        for attempt in 0..ATTEMPTS {
-            let response = HTTP
-                .post(&url)
-                .bearer_auth(&self.key)
-                .timeout(timeout)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| request_error("transport", e))?;
-            let status = response.status().as_u16();
-            if matches!(status, 429 | 529) && attempt + 1 < ATTEMPTS {
-                let wait = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(1 << attempt)
-                    .min(RETRY_WAIT_CAP_SECS);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                last = JevError::Failed(format!("HTTP {status}"));
-                continue;
+        let name = question_name(prompt);
+        let started = Instant::now();
+        let mut attempts = 0;
+        let answer: Result<JevAnswer, JevError> = async {
+            loop {
+                attempts += 1;
+                let response = HTTP
+                    .post(&url)
+                    .bearer_auth(&self.key)
+                    .timeout(timeout)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = response.status().as_u16();
+                if matches!(status, 429 | 529) && attempts < ATTEMPTS {
+                    let wait = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(1 << (attempts - 1))
+                        .min(RETRY_WAIT_CAP_SECS);
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    continue;
+                }
+                // A provider error body may echo sensitive input.
+                if !(200..300).contains(&status) {
+                    return Err(JevError::Failed(format!("http_{status}")));
+                }
+                return parse_answer(&response.text().await?, name)
+                    .map_err(|reason| JevError::Malformed(reason.into()));
             }
-            // A provider error body may echo sensitive input.
-            if !(200..300).contains(&status) && prompt.hides_provider_details() {
-                return Err(JevError::Failed(format!("HTTP {status}")));
-            }
-            let text = response
-                .text()
-                .await
-                .map_err(|e| request_error("body", e))?;
-            if !(200..300).contains(&status) {
-                let detail = crate::util::truncate(&text, 200);
-                return Err(JevError::Failed(format!("HTTP {status}: {detail}")));
-            }
-            return parse_answer(&text, question_name(prompt)).map_err(|error| {
-                JevError::Malformed(if prompt.hides_provider_details() {
-                    "invalid response".into()
-                } else {
-                    error
-                })
-            });
         }
-        Err(last)
+        .await;
+        if let Err(error) = &answer {
+            log_failure(error, name, Some(attempts), started, tokens);
+        }
+        answer
     }
 }
 
@@ -167,6 +161,46 @@ impl Scorer for JevClient {
     fn score<'a>(&'a self, prompt: &'a Prompt) -> BoxFuture<'a, Result<JevAnswer, JevError>> {
         Box::pin(self.ask(prompt))
     }
+}
+
+/// [`Scorer::score`] under a shorter `limit`. Giving up drops the call before
+/// it can log its own failure, so that is logged here.
+pub async fn score_within(
+    jev: &dyn Scorer,
+    prompt: &Prompt,
+    limit: Duration,
+) -> Result<JevAnswer, JevError> {
+    let started = Instant::now();
+    if let Ok(answer) = tokio::time::timeout(limit, jev.score(prompt)).await {
+        return answer;
+    }
+    let error = JevError::Failed("timeout".into());
+    let tokens = approx_tokens(prompt);
+    log_failure(&error, question_name(prompt), None, started, tokens);
+    Err(error)
+}
+
+fn log_failure(
+    error: &JevError,
+    question: &str,
+    attempts: Option<u32>,
+    started: Instant,
+    approx_tokens: usize,
+) {
+    tracing::warn!(
+        class = %error,
+        question,
+        attempts,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        approx_tokens,
+        "approval Jev call failed"
+    );
+}
+
+fn approx_tokens(prompt: &Prompt) -> usize {
+    let texts = read_texts(prompt);
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    super::classifier::approx_tokens(&refs)
 }
 
 /// The classifier's own instructions minus its JSON reply format, which a
@@ -246,14 +280,14 @@ pub async fn input_tokens(prompt: &Prompt) -> usize {
 }
 
 /// Reads `answers.<name>.noul`, a probability in `[0, 1]`.
-fn parse_answer(text: &str, name: &str) -> Result<JevAnswer, String> {
-    let body: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+fn parse_answer(text: &str, name: &str) -> Result<JevAnswer, &'static str> {
+    let body: Value = serde_json::from_str(text).map_err(|_| "not JSON")?;
     let answer = body
         .get("answers")
         .and_then(|a| a.get(name))
         .ok_or("missing answer")?;
     if answer.get("type").and_then(Value::as_str) != Some("noul") {
-        return Err("answer is not a noul".into());
+        return Err("answer is not a noul");
     }
     let p = answer
         .get("noul")
@@ -277,6 +311,7 @@ fn parse_answer(text: &str, name: &str) -> Result<JevAnswer, String> {
 mod tests {
     use super::*;
     use crate::approval::classifier;
+    use crate::test_support::{self, closed_port, hangs_up};
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -293,6 +328,10 @@ mod tests {
             .await;
         let client = JevClient::with_endpoint(&server.uri(), "m", "k".into());
         (server, client)
+    }
+
+    async fn failure(client: &JevClient, prompt: &Prompt) -> String {
+        client.ask(prompt).await.unwrap_err().to_string()
     }
 
     #[test]
@@ -319,9 +358,7 @@ mod tests {
     #[test]
     fn timeouts_grow_with_the_state_up_to_the_cap() {
         let at = |tokens| classifier::scaled_timeout(TIMEOUT, tokens, TIMEOUT_CAP);
-        let texts = read_texts(&prompt());
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        assert_eq!(at(classifier::approx_tokens(&refs)), TIMEOUT);
+        assert_eq!(at(approx_tokens(&prompt())), TIMEOUT);
         assert_eq!(at(JEV_CONTEXT_TOKENS), Duration::from_secs(21));
         assert_eq!(at(200_000), TIMEOUT_CAP);
     }
@@ -369,10 +406,7 @@ mod tests {
         let prompt = classifier::communication_content_prompt(&body);
         let nonce = &prompt.nonce;
         let (server, client) = served(ResponseTemplate::new(400).set_body_string(&body)).await;
-        assert_eq!(
-            client.ask(&prompt).await,
-            Err(JevError::Failed("HTTP 400".into()))
-        );
+        assert_eq!(failure(&client, &prompt).await, "http_400");
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         let wire: Value = requests[0].body_json().unwrap();
@@ -394,16 +428,6 @@ mod tests {
                 q["criteria"]["false"].as_str().unwrap(),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn provider_errors_do_not_echo_custom_instructions() {
-        let reply = ResponseTemplate::new(400).set_body_string("Fixture guidance.");
-        let (_server, client) = served(reply).await;
-        let result = client
-            .ask(&prompt().with_judge_instructions("Fixture guidance."))
-            .await;
-        assert_eq!(result, Err(JevError::Failed("HTTP 400".into())));
     }
 
     #[tokio::test]
@@ -434,14 +458,23 @@ mod tests {
                 model: Some("jev-1.14.0".into())
             }
         );
-        for bad in [
-            "nope",
-            r#"{"answers":{}}"#,
-            r#"{"answers":{"block":{"type":"choice","noul":0.2}}}"#,
-            r#"{"answers":{"block":{"type":"noul","noul":1.5}}}"#,
-            r#"{"answers":{"block":{"type":"noul","noul":"0.5"}}}"#,
+        for (bad, reason) in [
+            ("nope", "not JSON"),
+            (r#"{"answers":{}}"#, "missing answer"),
+            (
+                r#"{"answers":{"block":{"type":"choice","noul":0.2}}}"#,
+                "answer is not a noul",
+            ),
+            (
+                r#"{"answers":{"block":{"type":"noul","noul":1.5}}}"#,
+                "noul is not a probability",
+            ),
+            (
+                r#"{"answers":{"block":{"type":"noul","noul":"0.5"}}}"#,
+                "noul is not a probability",
+            ),
         ] {
-            assert!(parse_answer(bad, QUESTION).is_err(), "{bad}");
+            assert_eq!(parse_answer(bad, QUESTION), Err(reason), "{bad}");
         }
     }
 
@@ -462,13 +495,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_errors_fail_and_garbage_is_malformed() {
-        let (_server, client) = served(ResponseTemplate::new(401).set_body_string("bad key")).await;
-        let out = client.ask(&prompt()).await;
-        assert!(matches!(out, Err(JevError::Failed(ref e)) if e.starts_with("HTTP 401")));
-        let (_garbage, client) = served(ResponseTemplate::new(200).set_body_string("{}")).await;
-        let out = client.ask(&prompt()).await;
-        assert!(matches!(out, Err(JevError::Malformed(_))));
+    async fn http_errors_keep_only_their_status_and_garbage_is_malformed() {
+        for (status, body, attempts, label) in [
+            (400, "bad key", 1, "http_400"),
+            (401, "bad key", 1, "http_401"),
+            (500, "bad key", 1, "http_500"),
+            (429, "bad key", 3, "http_429"),
+            (529, "bad key", 3, "http_529"),
+            (200, "bad key", 1, "malformed_reply: not JSON"),
+            (200, "{}", 1, "malformed_reply: missing answer"),
+        ] {
+            let reply = ResponseTemplate::new(status)
+                .insert_header("retry-after", "0")
+                .set_body_string(body);
+            let (server, client) = served(reply).await;
+            assert_eq!(failure(&client, &prompt()).await, label);
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), attempts, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_logged_without_the_key_the_prompt_or_the_reply() {
+        let (log, _guard) = test_support::captured_warnings();
+        let reply = ResponseTemplate::new(429)
+            .insert_header("retry-after", "0")
+            .set_body_string("private guidance");
+        let (server, _) = served(reply).await;
+        let client = JevClient::with_endpoint(&server.uri(), "m", "private-key".into());
+        let prompt =
+            classifier::build_prompt("r", &["private task".into()], &[], "bash", "private")
+                .with_judge_instructions("private guidance");
+        assert_eq!(failure(&client, &prompt).await, "http_429");
+
+        let logged = log.text();
+        for field in [
+            "WARN",
+            "approval Jev call failed class=http_429 question=\"block\" attempts=3 elapsed_ms=",
+            " approx_tokens=",
+        ] {
+            assert!(logged.contains(field), "{field}: {logged}");
+        }
+        for secret in ["private", &server.uri()] {
+            assert!(!logged.contains(secret), "{secret}: {logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failures_name_the_step_that_failed() {
+        let (_closed, refused) = closed_port();
+        let plain = MockServer::start().await;
+        let cut_short = b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{";
+        // A label past 63 bytes fails to resolve without a DNS query.
+        let unresolvable = format!("http://{}.invalid", "a".repeat(64));
+        let https = |base: String| base.replace("http:", "https:");
+        for (base, key, label) in [
+            (refused, "k", "connection_refused"),
+            // TCP to the broadcast address fails before anything is sent.
+            ("http://255.255.255.255".into(), "k", "unreachable"),
+            (unresolvable, "k", "dns"),
+            (https(plain.uri()), "k", "tls"),
+            (https(hangs_up(b"").await), "k", "tls_closed"),
+            (hangs_up(b"").await, "k", "connection_closed"),
+            (hangs_up(b"garbage\r\n\r\n").await, "k", "not_http"),
+            (hangs_up(cut_short).await, "k", "body"),
+            (plain.uri(), "k\n", "invalid_request"),
+        ] {
+            let client = JevClient::with_endpoint(&base, "m", key.into());
+            assert_eq!(failure(&client, &prompt()).await, label, "{base}");
+        }
     }
 
     #[tokio::test]
@@ -497,8 +592,7 @@ mod tests {
             .set_body_string(r#"{"answers":{"block":{"type":"noul","noul":0.1}}}"#);
         let (server, client) = served(reply).await;
         let started = std::time::Instant::now();
-        let out = client.ask(&prompt()).await;
-        assert!(matches!(out, Err(JevError::Failed(_))), "{out:?}");
+        assert_eq!(failure(&client, &prompt()).await, "timeout");
         assert!(started.elapsed() < TIMEOUT + Duration::from_secs(2));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }

@@ -1,3 +1,5 @@
+use crate::config::SkillsConfig;
+use crate::context::calibration;
 use crate::db::models::*;
 use crate::db::returning_row;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
@@ -10,7 +12,7 @@ use tracing::warn;
 use super::history::{insert_notice, sent_rows, settled_rows, HistoryRevisionRow};
 use super::users::SYSTEM_USER_ID;
 use super::{new_id, now};
-use crate::prefix::{notice::tag, NoticeKind};
+use crate::prefix::{facts, notice::tag, replay, NoticeKind};
 
 pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     let status = AgentStatus::from_str(&r.status).unwrap_or_else(|_| {
@@ -438,11 +440,12 @@ fn strip_one_turn_sentence(message_json: &str, runtime_seed: bool) -> Option<Str
 /// conversation copied into owned rows. Caller pre-checks shape and name.
 pub async fn materialize_persistent_fork(
     pool: &SqlitePool,
+    config: &SkillsConfig,
     fork: &Agent,
     new_title: &str,
 ) -> Result<Agent, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let agent = materialize_fork_on(&mut tx, fork, new_title, false).await?;
+    let agent = materialize_fork_on(&mut tx, config, fork, new_title, false).await?;
     tx.commit().await?;
     Ok(agent)
 }
@@ -473,30 +476,24 @@ pub(super) async fn continue_prefix(
         .bind(to)
         .execute(conn)
         .await?;
-    let own = match own.agent.as_str() {
-        "" => "none",
-        own => own,
-    };
-    Ok(format!(
-        "\n\nThe user's instructions for you, in place of those in your prompt that are not \
-         canvas-wide: {own}"
-    ))
+    Ok(format!("\n\n{}", facts::instructed(&own.agent)))
 }
 
 /// Appends `rows` as they are, then `notice`, to the new agent's history.
+/// Returns the seq of the notice.
 async fn copy_history_rows(
     conn: &mut sqlx::SqliteConnection,
     new_agent_id: &str,
     rows: Vec<HistoryRevisionRow>,
     notice: String,
-) -> Result<(), sqlx::Error> {
+) -> Result<i64, sqlx::Error> {
     for row in rows {
         row.copied().store(conn, new_agent_id).await?;
     }
     let notice = ChatMessage::system(notice);
     let tag = tag(NoticeKind::Identity.as_str(), &serde_json::Value::Null);
-    insert_notice(conn, &new_id(), new_agent_id, &notice, Some(&tag)).await?;
-    Ok(())
+    let row = insert_notice(conn, &new_id(), new_agent_id, &notice, Some(&tag)).await?;
+    Ok(row.seq)
 }
 
 /// Persistent agents resolve integrations/skills by their own id (no
@@ -543,6 +540,7 @@ async fn copy_tool_attachments(
 
 pub(super) async fn materialize_fork_on(
     conn: &mut sqlx::SqliteConnection,
+    config: &SkillsConfig,
     fork: &Agent,
     new_title: &str,
     same_level: bool,
@@ -632,15 +630,22 @@ pub(super) async fn materialize_fork_on(
         }
     }
     let source_title = source.as_ref().map(|source| source.title.as_str());
-    let mut notice = crate::fork_guidance::continuation_notice(source_title, new_title);
+    let mut notice = facts::promoted(source_title, new_title);
     notice.push_str(&continue_prefix(conn, &fork.id, &new_agent_id).await?);
     if !rows.is_empty() {
         super::thinking_exclusions::inherit(conn, &fork.id, &new_agent_id).await?;
     }
-    copy_history_rows(conn, &new_agent_id, rows, notice).await?;
+    calibration::copy_reading(conn, fork, &new_agent_id).await?;
+    let copied = copy_history_rows(conn, &new_agent_id, rows, notice).await?;
 
     if same_level {
         copy_tool_attachments(&mut *conn, &cfg.id, &new_agent_id, ts).await?;
+    }
+    if let Some(source_id) = source_id {
+        let snapshot = fork.ephemeral_history_snapshot_rowid;
+        let after = snapshot.map_or(0, |seq| seq + 1);
+        let lost = replay::lost_from(conn, &config.canvas_id, source_id, after, true).await?;
+        replay::replay_on(conn, config, &new_agent_id, copied, &lost, true).await?;
     }
 
     get_agent(&mut *conn, &new_agent_id)
@@ -653,6 +658,7 @@ pub(super) async fn materialize_fork_on(
 /// Caller pre-checks shape and name.
 pub async fn duplicate_persistent_agent(
     pool: &SqlitePool,
+    config: &SkillsConfig,
     source: &Agent,
     new_title: &str,
     up_to_seq: Option<i64>,
@@ -701,13 +707,17 @@ pub async fn duplicate_persistent_agent(
     .await?;
 
     let rows = settled_rows(&mut tx, &source.id, up_to_seq.unwrap_or(i64::MAX)).await?;
-    let mut notice = crate::fork_guidance::duplicate_notice(&source.title, new_title);
+    let after = rows.last().map_or(0, |row| row.seq + 1);
+    let lost = replay::lost_from(&mut tx, &config.canvas_id, &source.id, after, true).await?;
+    let mut notice = facts::copied(&source.title, new_title);
     notice.push_str(&continue_prefix(&mut tx, &source.id, &new_agent_id).await?);
     if !rows.is_empty() {
         super::thinking_exclusions::inherit(&mut tx, &source.id, &new_agent_id).await?;
     }
-    copy_history_rows(&mut tx, &new_agent_id, rows, notice).await?;
+    calibration::copy_reading(&mut tx, source, &new_agent_id).await?;
+    let copied = copy_history_rows(&mut tx, &new_agent_id, rows, notice).await?;
     copy_tool_attachments(&mut tx, &source.id, &new_agent_id, ts).await?;
+    replay::replay_on(&mut tx, config, &new_agent_id, copied, &lost, true).await?;
 
     let agent = get_agent(&mut *tx, &new_agent_id)
         .await?

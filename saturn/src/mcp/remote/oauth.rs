@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Executor, Sqlite, SqlitePool};
 use subtle::ConstantTimeEq;
 
-use super::net::{self, Reach};
+use super::net::{self, Reach, RequestFailed};
 use crate::credentials::{self, CredentialKey};
 use crate::db;
 use crate::tools::Args as _;
@@ -211,7 +211,7 @@ async fn fetch_json(
         .header("MCP-Protocol-Version", "2025-06-18")
         .send()
         .await
-        .map_err(|e| format!("GET {url}: {}", e.without_url()))?;
+        .map_err(|e| format!("GET {url}: {}", RequestFailed::from(e)))?;
     if !response.status().is_success() {
         return Ok(None);
     }
@@ -514,7 +514,7 @@ async fn register_client(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| format!("client registration failed: {}", e.without_url()))?;
+        .map_err(|e| format!("client registration failed: {}", RequestFailed::from(e)))?;
     let status = response.status();
     let bytes = net::capped_bytes(response, MAX_METADATA_BYTES)
         .await
@@ -897,7 +897,7 @@ fn now_secs() -> u64 {
 struct GuardedOAuthClient(reqwest::Client);
 
 impl<'c> oauth2::AsyncHttpClient<'c> for GuardedOAuthClient {
-    type Error = oauth2::HttpClientError<reqwest::Error>;
+    type Error = RequestFailed;
     type Future = std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<oauth2::HttpResponse, Self::Error>> + Send + 'c,
@@ -906,19 +906,15 @@ impl<'c> oauth2::AsyncHttpClient<'c> for GuardedOAuthClient {
 
     fn call(&'c self, request: oauth2::HttpRequest) -> Self::Future {
         Box::pin(async move {
-            let response = self
-                .0
-                .execute(request.try_into().map_err(Box::new)?)
-                .await
-                .map_err(Box::new)?;
+            let response = self.0.execute(request.try_into()?).await?;
             let mut builder = oauth2::http::Response::builder().status(response.status());
             for (name, value) in response.headers() {
                 builder = builder.header(name, value);
             }
             let body = net::capped_bytes(response, MAX_TOKEN_BYTES)
                 .await
-                .map_err(oauth2::HttpClientError::Other)?;
-            builder.body(body).map_err(oauth2::HttpClientError::Http)
+                .map_err(|_| RequestFailed("body"))?;
+            builder.body(body).map_err(|_| RequestFailed("body"))
         })
     }
 }
@@ -963,8 +959,8 @@ fn exchange_client(record: &OAuthRecord) -> Result<ExchangeClient, String> {
     Ok(client)
 }
 
-fn exchange_error<RE: std::error::Error + 'static, T: oauth2::ErrorResponse>(
-    e: &oauth2::RequestTokenError<RE, T>,
+fn exchange_error<T: oauth2::ErrorResponse>(
+    e: &oauth2::RequestTokenError<RequestFailed, T>,
 ) -> String {
     match e {
         oauth2::RequestTokenError::ServerResponse(r) => serde_json::to_value(r)
@@ -972,9 +968,8 @@ fn exchange_error<RE: std::error::Error + 'static, T: oauth2::ErrorResponse>(
             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
             .filter(|code| refusal_needs_user(code))
             .unwrap_or_else(|| "server error".into()),
-        oauth2::RequestTokenError::Request(_) | oauth2::RequestTokenError::Other(_) => {
-            "request failed".into()
-        }
+        oauth2::RequestTokenError::Request(e) => e.to_string(),
+        oauth2::RequestTokenError::Other(_) => "request failed".into(),
         oauth2::RequestTokenError::Parse(_, _) => "unparseable token response".into(),
     }
 }
@@ -1071,6 +1066,25 @@ impl Grant {
             .map_err(GrantError::Transient)?
             .filter(|s| url::Url::parse(&s.record.server).ok().as_ref() == Some(&self.server))
             .ok_or(GrantError::Reauthorize)
+    }
+
+    /// The secrets of the stored grant, by what they are; none if unreadable.
+    pub async fn secrets(&self) -> Vec<(&'static str, String)> {
+        let Ok(Stored { record, .. }) = self.read().await else {
+            return Vec::new();
+        };
+        let tokens = record.credentials.and_then(|c| c.token_response);
+        let refresh = tokens.as_ref().and_then(|t| t.refresh_token());
+        let secrets = [
+            ("client secret", record.client_secret),
+            ("refresh token", refresh.map(|t| t.secret().clone())),
+            (
+                "access token",
+                tokens.as_ref().map(|t| t.access_token().secret().clone()),
+            ),
+        ];
+        let known = |(name, value): (_, Option<String>)| Some((name, value?));
+        secrets.into_iter().filter_map(known).collect()
     }
 
     /// A usable access token, refreshing first when it is about to expire.
@@ -1244,7 +1258,7 @@ async fn revoke(record: &OAuthRecord) -> Result<(), String> {
             .body(body)
             .send()
             .await
-            .map_err(|e| e.without_url().to_string())?;
+            .map_err(|e| RequestFailed::from(e).to_string())?;
         if !response.status().is_success() {
             return Err(format!(
                 "revocation endpoint answered {}",
@@ -1347,6 +1361,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_that_echoes_the_request_shows_no_secret() {
+        use super::super::{Auth, RemoteClient};
+        use wiremock::{matchers, Mock, MockServer, Request, ResponseTemplate};
+        const SECRETS: [&str; 4] = ["at/s3cret", "rt+s3cret", "cs s3cret", "url/s3cret"];
+        let server = MockServer::start().await;
+        let echo = |request: &Request| {
+            let token = request.headers["authorization"].to_str().unwrap();
+            let [_, refresh, client, url] = SECRETS;
+            let text = format!("got {token}, know {refresh} {client} {url} at%2Fs3cret");
+            match request.url.path() {
+                "/text" => ResponseTemplate::new(500).set_body_string(text),
+                "/json" => ResponseTemplate::new(403).set_body_raw(
+                    serde_json::json!({"seen": {"h": [text]}})
+                        .to_string()
+                        .replace('/', "\\/"),
+                    "application/json",
+                ),
+                _ => ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": text}
+                })),
+            }
+        };
+        Mock::given(matchers::any())
+            .respond_with(echo)
+            .mount(&server)
+            .await;
+        let [access, refresh, client_secret, url] = SECRETS;
+        let pool = crate::test_support::pool().await;
+        let key = CredentialKey::from_secret("disposable-fixture-key");
+        let grant = Grant {
+            pool: pool.clone(),
+            key: key.clone(),
+            integration_id: "i".into(),
+            server: url::Url::parse(&server.uri()).unwrap(),
+            http: reqwest::Client::new(),
+        };
+        let record = OAuthRecord {
+            server: server.uri(),
+            client_secret: Some(client_secret.into()),
+            credentials: tokens(serde_json::json!({
+                "token_type": "bearer", "access_token": "a newer one", "refresh_token": refresh
+            })),
+            ..record()
+        };
+        assert!(save(&pool, &key, "i", &record, None).await.unwrap());
+        for (auth, known) in [
+            (Auth::Grant(grant), &SECRETS[..]),
+            (Auth::Bearer(access.into()), &[access, url]),
+        ] {
+            let client = RemoteClient {
+                http: reqwest::Client::new(),
+                stream_http: reqwest::Client::new(),
+                auth: Arc::new(auth),
+                needs_auth: Default::default(),
+                url_secrets: Arc::new(HashMap::from([("KEY".into(), url.into())])),
+                sent: Default::default(),
+            };
+            for path in ["text", "json", "rpc"] {
+                let uri = format!("{}/{path}", server.uri());
+                let ping = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+                let ping = serde_json::from_value(ping).unwrap();
+                let headers = HashMap::new();
+                let sent = client.post_once(&uri, &ping, None, Some(access), &headers);
+                let shown = match sent.await {
+                    Err(error) => error.to_string(),
+                    Ok(answer) => format!("{answer:?}"),
+                };
+                assert!(
+                    shown.contains("got Bearer {credential:sent token}"),
+                    "{shown}"
+                );
+                for secret in known.iter().chain([&"at%2Fs3cret"]) {
+                    assert!(!shown.contains(secret), "{path}: {shown}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_401_on_the_refreshed_token_flags_the_grant() {
         use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
         let issuer = MockServer::start().await;
@@ -1379,6 +1472,7 @@ mod tests {
             auth: Arc::new(super::super::Auth::Grant(grant.unwrap().unwrap())),
             needs_auth: Default::default(),
             url_secrets: Default::default(),
+            sent: Default::default(),
         };
         let flagged = || client.needs_auth.load(std::sync::atomic::Ordering::SeqCst);
         let seen = std::sync::Mutex::new(Vec::new());
@@ -1403,6 +1497,21 @@ mod tests {
         assert!(matches!(&denied, Err(e) if super::super::unauthorized(e)));
         assert_eq!(*seen.lock().unwrap(), ["fresh", "fresh"]);
         assert!(flagged());
+    }
+
+    #[tokio::test]
+    async fn a_failed_token_request_names_only_the_step() {
+        let (_closed, base) = crate::test_support::closed_port();
+        let mut record = record();
+        record.metadata.token_endpoint = format!("{base}/token?key=s3cret");
+        let refresh = oauth2::RefreshToken::new("r".into());
+        let sent = exchange_client(&record)
+            .unwrap()
+            .exchange_refresh_token(&refresh)
+            .request_async(&GuardedOAuthClient(reqwest::Client::new()))
+            .await;
+        let error = exchange_error(&sent.unwrap_err());
+        assert_eq!(error, "request failed (connection_refused)");
     }
 
     #[test]

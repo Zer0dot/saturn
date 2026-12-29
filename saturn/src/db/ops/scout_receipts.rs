@@ -1,4 +1,5 @@
 use crate::db::{AttachedBy, Skill};
+use crate::prefix::facts::Scouted;
 use crate::prefix::{notice, NoticeKind};
 use genai::chat::ChatMessage;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -39,17 +40,11 @@ async fn parent_if_live(
 async fn receipt(
     conn: &mut SqliteConnection,
     parent_id: &str,
-    action: &str,
+    action: Scouted,
     skill_name: &str,
     rationale: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    let skill_name = notice::quoted_name(skill_name);
-    let detail = if let Some(rationale) = rationale {
-        let rationale = notice::quoted(rationale, 500);
-        format!("[Skill scout] {action} `{skill_name}` — {rationale}")
-    } else {
-        format!("[Skill scout] {action} `{skill_name}`")
-    };
+    let detail = action.say(skill_name, rationale);
     notice::queue_on(conn, parent_id, NoticeKind::Scout, &detail).await
 }
 
@@ -91,7 +86,7 @@ pub async fn scout_recommend_skill(
     if !exists {
         return Err(sqlx::Error::RowNotFound);
     }
-    receipt(&mut tx, parent, "recommended", name, Some(reason)).await?;
+    receipt(&mut tx, parent, Scouted::Recommended, name, Some(reason)).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -118,7 +113,7 @@ pub async fn scout_attach_skill(
     }
     let changed = scout_attach(&mut tx, parent_id, skill_name, at).await?;
     if changed {
-        receipt(&mut tx, parent_id, "attached", skill_name, None).await?;
+        receipt(&mut tx, parent_id, Scouted::Attached, skill_name, None).await?;
     }
     tx.commit().await?;
     Ok(Some(changed))
@@ -173,7 +168,14 @@ pub async fn scout_detach_skill(
     if deleted != 1 {
         return Ok(ScoutDetachOutcome::InvalidRun);
     }
-    receipt(&mut tx, parent_id, "detached", skill_name, Some(rationale)).await?;
+    receipt(
+        &mut tx,
+        parent_id,
+        Scouted::Detached,
+        skill_name,
+        Some(rationale),
+    )
+    .await?;
     tx.commit().await?;
     Ok(ScoutDetachOutcome::Detached)
 }
@@ -222,7 +224,11 @@ pub async fn scout_index_skill(
     receipt(
         &mut tx,
         parent_id,
-        if creating { "created" } else { "updated" },
+        if creating {
+            Scouted::Created
+        } else {
+            Scouted::Updated
+        },
         &skill.name,
         None,
     )
@@ -239,20 +245,22 @@ pub async fn list_recent_scout_detaches(
 ) -> Result<Vec<(String, String, i64)>, sqlx::Error> {
     let queued: Vec<(String, i64)> = sqlx::query_as(
         "SELECT body, created_at FROM pending_notices
-         WHERE agent_id = ? AND body LIKE '[Skill scout] detached `%'
+         WHERE agent_id = ? AND instr(body, ?) = 1
          ORDER BY seq DESC LIMIT ?",
     )
     .bind(parent_id)
+    .bind(Scouted::Detached.lead())
     .bind(limit)
     .fetch_all(pool)
     .await?;
     let stored: Vec<(String, i64)> = sqlx::query_as(
         "SELECT message_json, created_at FROM agent_history
          WHERE agent_id = ? AND from_label = 'system'
-         AND message_json LIKE '%[Skill scout] detached `%'
+         AND instr(message_json, ?)
          ORDER BY seq DESC LIMIT ?",
     )
     .bind(parent_id)
+    .bind(Scouted::Detached.lead())
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -261,9 +269,8 @@ pub async fn list_recent_scout_detaches(
         Some((message.content.first_text()?.to_owned(), at))
     });
     let detach = |(text, at): (String, i64)| {
-        let rest = text.strip_prefix("[Skill scout] detached `")?;
-        let (name, rationale) = rest.split_once("` — ")?;
-        Some((name.to_string(), rationale.to_string(), at))
+        let (name, rationale) = Scouted::Detached.read(&text)?;
+        Some((name.to_owned(), rationale?.to_owned(), at))
     };
     let recent = queued.into_iter().chain(stored).filter_map(detach);
     Ok(recent.take(limit as usize).collect())

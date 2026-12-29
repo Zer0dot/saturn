@@ -23,9 +23,11 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpPostResponse,
 };
 use rmcp::transport::StreamableHttpClientTransport;
+use serde::Deserialize as _;
 use sqlx::SqlitePool;
 use tracing::{info, warn};
 
+use self::net::RequestFailed;
 use super::spawn::McpHandle;
 use super::{status, McpError, McpSupervisor};
 use crate::credentials::CredentialKey;
@@ -120,15 +122,21 @@ enum Auth {
 /// OAuth grant once on 401, caps every message, and records when only the
 /// user can fix auth.
 #[derive(Clone)]
-struct RemoteClient {
+pub(super) struct RemoteClient {
     http: reqwest::Client,
     stream_http: reqwest::Client,
     auth: Arc<Auth>,
     needs_auth: Arc<AtomicBool>,
     url_secrets: Arc<HashMap<String, String>>,
+    /// The tokens sent last, the newest at the end: an answer may repeat one
+    /// that a refresh has replaced since.
+    sent: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-type HttpError = StreamableHttpError<reqwest::Error>;
+/// How many replaced tokens stay known.
+const MAX_SENT: usize = 8;
+
+type HttpError = StreamableHttpError<RequestFailed>;
 type EventStream = BoxStream<'static, Result<sse_stream::Sse, SseError>>;
 
 const SESSION_HEADER: &str = "Mcp-Session-Id";
@@ -138,10 +146,13 @@ const MAX_ERROR_BODY: usize = 4096;
 fn unauthorized(e: &HttpError) -> bool {
     match e {
         StreamableHttpError::AuthRequired(_) => true,
-        StreamableHttpError::Client(err) => err.status() == Some(reqwest::StatusCode::UNAUTHORIZED),
         StreamableHttpError::UnexpectedServerResponse(msg) => msg.starts_with("HTTP 401"),
         _ => false,
     }
+}
+
+fn unsent(error: reqwest::Error) -> HttpError {
+    StreamableHttpError::Client(error.into())
 }
 
 fn server_error(msg: impl Into<String>) -> HttpError {
@@ -223,6 +234,33 @@ impl RemoteClient {
         }
     }
 
+    fn remember(&self, token: &str) {
+        let mut sent = self.sent.lock().unwrap_or_else(|p| p.into_inner());
+        sent.retain(|known| known != token);
+        sent.push(token.to_owned());
+        let old = sent.len().saturating_sub(MAX_SENT);
+        sent.drain(..old);
+    }
+
+    /// Every secret of the integration, the tokens it sent included, under
+    /// names that no URL placeholder can have.
+    pub(super) async fn secrets(&self) -> HashMap<String, String> {
+        let mut secrets = HashMap::clone(&self.url_secrets);
+        if let Auth::Grant(grant) = &*self.auth {
+            let stored = grant.secrets().await.into_iter();
+            secrets.extend(stored.map(|(name, value)| (name.to_owned(), value)));
+        }
+        let sent = self.sent.lock().unwrap_or_else(|p| p.into_inner());
+        for (age, token) in sent.iter().rev().enumerate() {
+            let name = match age {
+                0 => "sent token".to_owned(),
+                age => format!("sent token -{age}"),
+            };
+            secrets.insert(name, token.clone());
+        }
+        secrets
+    }
+
     /// A fresh token after `rejected` drew a 401, or `None` (flagging when
     /// only the user can help).
     async fn recover(&self, rejected: Option<&str>) -> Option<String> {
@@ -276,7 +314,10 @@ impl RemoteClient {
             builder = builder.header(name.clone(), value.clone());
         }
         match token {
-            Some(token) => builder.bearer_auth(token),
+            Some(token) => {
+                self.remember(token);
+                builder.bearer_auth(token)
+            }
             None => builder,
         }
     }
@@ -299,11 +340,7 @@ impl RemoteClient {
         if let Some(session) = session_id {
             builder = builder.header(SESSION_HEADER, session);
         }
-        let response = builder
-            .json(message)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+        let response = builder.json(message).send().await.map_err(unsent)?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(server_error("HTTP 401"));
@@ -327,14 +364,21 @@ impl RemoteClient {
             let body = net::capped_bytes(response, MAX_ERROR_BODY)
                 .await
                 .unwrap_or_default();
-            if is_type(ct.as_deref(), "application/json") {
-                if let Ok(message @ JsonRpcMessage::Error(_)) =
-                    serde_json::from_slice::<ServerJsonRpcMessage>(&body)
-                {
-                    return Ok(StreamableHttpPostResponse::Json(message, session));
+            // A server may answer with the request it got.
+            let secrets = self.secrets().await;
+            let text = match serde_json::from_slice(&body) {
+                Ok(json) => {
+                    let json = url_secret::redact_json(json, &secrets);
+                    let message = is_type(ct.as_deref(), "application/json")
+                        .then(|| ServerJsonRpcMessage::deserialize(&json).ok());
+                    if let Some(message @ JsonRpcMessage::Error(_)) = message.flatten() {
+                        return Ok(StreamableHttpPostResponse::Json(message, session));
+                    }
+                    // As text, for a number can be a secret, too.
+                    url_secret::redact(&json.to_string(), &secrets)
                 }
-            }
-            let text = url_secret::redact(&String::from_utf8_lossy(&body), &self.url_secrets);
+                Err(_) => url_secret::redact(&String::from_utf8_lossy(&body), &secrets),
+            };
             return Err(server_error(format!("HTTP {status}: {text}")));
         }
         if is_type(ct.as_deref(), "text/event-stream") {
@@ -376,7 +420,7 @@ impl RemoteClient {
         if let Some(last) = last_event_id {
             builder = builder.header("Last-Event-ID", last);
         }
-        let response = builder.send().await.map_err(reqwest::Error::without_url)?;
+        let response = builder.send().await.map_err(unsent)?;
         let status = response.status();
         if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
@@ -395,7 +439,7 @@ impl RemoteClient {
 }
 
 impl StreamableHttpClient for RemoteClient {
-    type Error = reqwest::Error;
+    type Error = RequestFailed;
 
     async fn post_message(
         &self,
@@ -432,11 +476,11 @@ impl StreamableHttpClient for RemoteClient {
             )
             .send()
             .await
-            .map_err(reqwest::Error::without_url)?;
-        if response.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED {
-            response
-                .error_for_status()
-                .map_err(reqwest::Error::without_url)?;
+            .map_err(unsent)?;
+        let status = response.status();
+        let refused = status.is_client_error() || status.is_server_error();
+        if refused && status != reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Err(server_error(format!("HTTP {}", status.as_u16())));
         }
         Ok(())
     }
@@ -651,11 +695,8 @@ impl McpSupervisor {
             url_secret::substitute(&spec.url, &spec.url_secrets).map_err(McpError::Handshake)?;
         match self.connect_endpoint(spec, &endpoint).await {
             Err(McpError::NeedsAuthorization(msg)) => Err(McpError::NeedsAuthorization(msg)),
-            Err(e) if !spec.url_secrets.is_empty() => Err(McpError::Handshake(url_secret::redact(
-                &e.to_string(),
-                &spec.url_secrets,
-            ))),
-            other => other,
+            Err(e) => Err(url_secret::redact_error(e, &spec.url_secrets)),
+            connected => connected,
         }
     }
 
@@ -690,29 +731,29 @@ impl McpSupervisor {
             },
         };
         let needs_auth = Arc::new(AtomicBool::new(false));
-        let secrets = Arc::new(spec.url_secrets.clone());
         let client = RemoteClient {
             http,
             stream_http,
             auth: Arc::new(auth),
             needs_auth: needs_auth.clone(),
-            url_secrets: secrets.clone(),
+            url_secrets: Arc::new(spec.url_secrets.clone()),
+            sent: Default::default(),
         };
         let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint);
         config.reinit_on_expired_session = true;
-        let transport = StreamableHttpClientTransport::with_client(client, config);
+        let transport = StreamableHttpClientTransport::with_client(client.clone(), config);
         let limit = self.timing().handshake;
         match McpHandle::start_within(&spec.integration_id, transport, limit).await {
             Ok(mut handle) => {
                 handle.needs_auth = Some(needs_auth);
-                handle.secrets = secrets;
+                handle.remote = Some(client);
                 info!(integration_id = %spec.integration_id, "mcp remote: connected");
                 Ok(handle)
             }
             Err(_) if needs_auth.load(Ordering::SeqCst) => {
                 Err(McpError::NeedsAuthorization(String::new()))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(url_secret::redact_error(e, &client.secrets().await)),
         }
     }
 
@@ -830,5 +871,59 @@ impl McpSupervisor {
             }
             Err(e) => warn!(integration_id, error = %e, "mcp remote: could not notify waiters"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> RemoteClient {
+        RemoteClient {
+            http: reqwest::Client::new(),
+            stream_http: reqwest::Client::new(),
+            auth: Arc::new(Auth::Anonymous),
+            needs_auth: Default::default(),
+            url_secrets: Arc::new(HashMap::from([("KEY".into(), "12345678".into())])),
+            sent: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_stays_secret_after_newer_ones_were_sent() {
+        let client = client();
+        let send = |token: &str| {
+            let request = client.http.get("http://localhost");
+            let _ = client.request(request, Some(token), &HashMap::new());
+        };
+        for token in ["a-0", "b-0", "a-0"] {
+            send(token);
+        }
+        let secrets = client.secrets().await;
+        let shown = url_secret::redact("a-0 b-0 12345678", &secrets);
+        let expected = "{credential:sent token} {credential:sent token -1} {credential:KEY}";
+        assert_eq!(shown, expected);
+        for n in 0..100 {
+            send(&format!("c-{n}"));
+        }
+        assert_eq!(client.secrets().await.len(), 1 + MAX_SENT);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_shows_no_secret_that_is_a_number() {
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let body = serde_json::json!({"key": 12345678});
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(403).set_body_json(body))
+            .mount(&server)
+            .await;
+        let ping = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let ping = serde_json::from_value(ping).unwrap();
+        let (uri, headers) = (server.uri(), HashMap::new());
+        let client = client();
+        let sent = client.post_once(&uri, &ping, None, None, &headers);
+        let error = sent.await.unwrap_err().to_string();
+        assert!(error.contains(r#"{"key":{credential:KEY}}"#), "{error}");
     }
 }

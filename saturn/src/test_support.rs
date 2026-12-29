@@ -6,6 +6,8 @@ use futures::FutureExt;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::{subscriber::DefaultGuard, Dispatch};
 
 /// Fresh migrated in-memory database on a single connection, with the
 /// sentinel `system` user seeded as `tests/common::test_pool` does.
@@ -66,4 +68,66 @@ async fn pool_is_migrated_and_seeds_agents() {
         .await
         .unwrap();
     assert_eq!(system.as_deref(), Some("system"));
+}
+
+/// Log lines captured by [`captured_warnings`].
+#[derive(Clone, Default)]
+pub(crate) struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Log {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Captures the warnings of this thread until the guards drop.
+pub(crate) fn captured_warnings() -> (Log, (Dispatch, DefaultGuard)) {
+    let log = Log::default();
+    let writer = log.clone();
+    // With one dispatcher alive, a sibling test on a thread without a
+    // subscriber could disable a callsite; a second one prevents that.
+    let second = Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (log, (second, guard))
+}
+
+/// A base URL that refuses connections while the socket is held: bound but
+/// not listening, so nothing else can take the port.
+pub(crate) fn closed_port() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    (socket, base)
+}
+
+/// Accepts one connection, writes `reply` once the client spoke, hangs up.
+pub(crate) async fn hangs_up(reply: &'static [u8]) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; 1 << 16];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket.write_all(reply).await.unwrap();
+        socket.shutdown().await.unwrap();
+        // Closing with unread input would reset the connection instead.
+        let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+    });
+    base
 }

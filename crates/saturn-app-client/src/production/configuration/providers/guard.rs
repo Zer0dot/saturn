@@ -88,6 +88,18 @@ impl Guards {
         }
         true
     }
+    /// Records an outcome no request reports; one in flight reports its own.
+    pub fn report(&mut self, id: &str, result: Result<String, String>) {
+        let target = self.targets.entry(id.into()).or_default();
+        if target.pending {
+            return;
+        }
+        *target = TargetState {
+            note: result.as_ref().ok().cloned(),
+            error: result.err(),
+            ..Default::default()
+        };
+    }
     pub fn discard(&mut self, id: &str) -> bool {
         if self.targets.get(id).is_none_or(|target| target.pending) {
             return false;

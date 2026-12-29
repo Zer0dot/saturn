@@ -218,12 +218,17 @@ async fn owned_rewind_transaction_rechecks_sender_and_row_uuid() {
     let sql = "UPDATE messages SET sender_id = 'not-owner' WHERE id = ?";
     exec(&pool, sql, &[&message.id]).await;
     let before = history(&pool, &agent.id).await;
-    assert!(
-        db::revert_owned_history_from_anchor(&pool, &agent.id, &anchor, &message.id, "owner")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(db::revert_owned_history_from_anchor(
+        &pool,
+        &Default::default(),
+        &agent.id,
+        &anchor,
+        &message.id,
+        "owner"
+    )
+    .await
+    .unwrap()
+    .is_none());
     assert_eq!(history(&pool, &agent.id).await, before);
 }
 

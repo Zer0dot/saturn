@@ -416,7 +416,7 @@ mod tests {
         let anchor = db::get_history_row_id_by_seq(&pool, &id, last)
             .await
             .unwrap();
-        db::revert_history_from_row_id(&pool, &id, &anchor.unwrap())
+        db::revert_history_from_row_id(&pool, &Default::default(), &id, &anchor.unwrap())
             .await
             .unwrap();
         let reverted = row(&pool, &id).await;

@@ -52,7 +52,7 @@ async fn s03_provider_failures_and_operator_retry_v2_v3_v18() {
 }
 
 /// Runs `news` before a turn, or during its first round when `busy`.
-async fn while_talking(
+pub(super) async fn while_talking(
     talk: &mut Talk,
     busy: bool,
     news: impl Future<Output = ()> + Send + 'static,
@@ -168,8 +168,8 @@ async fn s04_notices_while_idle_and_while_executing_v2_v3_v19() {
     }
 }
 
-/// The lines of user messages that start as a notice does.
-fn tagged_lines(talk: &Talk) -> usize {
+/// Every line of the user messages in the newest request.
+pub(super) fn user_lines(talk: &Talk) -> Vec<String> {
     fn texts<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
         match value {
             Value::String(text) => out.push(text),
@@ -185,12 +185,17 @@ fn tagged_lines(talk: &Talk) -> usize {
     let lines = found
         .iter()
         .flat_map(|text| text.split(['\n', '\r', '\u{2028}']));
-    let tagged = |line: &&str| {
+    lines.map(str::to_owned).collect()
+}
+
+/// The lines of user messages that start as a notice does.
+pub(super) fn tagged_lines(talk: &Talk) -> usize {
+    let tagged = |line: &&String| {
         let blank = |c: char| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{202e}');
         let line = line.replace(blank, "").to_lowercase();
         line.starts_with("[runtime]")
     };
-    lines.filter(tagged).count()
+    user_lines(talk).iter().filter(tagged).count()
 }
 
 #[tokio::test]
@@ -247,10 +252,41 @@ async fn s55_what_others_write_does_not_pass_for_a_notice() {
     }
 }
 
+/// A scout reviews `parent` and makes the calls `changes`.
+pub(super) async fn scouted(
+    world: &World,
+    parent: &str,
+    review: Review,
+    changes: Vec<(&str, Value)>,
+) {
+    let (state, pool) = (&world.state, &world.state.pool);
+    let row = agent_row(pool, parent).await;
+    let rig = ToolRig::with_config(pool, (*state.config).clone());
+    let is_skill_scout = matches!(review, Review::Skill);
+    let scout = spawn_scout_fork(
+        review,
+        pool,
+        &state.events,
+        &state.interrupt_map,
+        &state.config.workspace,
+        &row,
+        60,
+    );
+    let scout = scout.await.unwrap();
+    let ctx = ToolContext {
+        ephemeral_parent_id: Some(parent),
+        is_skill_scout,
+        ..rig.ctx(&scout)
+    };
+    for (tool, args) in changes {
+        execute_tool(&ctx, tool, &args).await.ok();
+    }
+}
+
 /// Both scouts review `parent` and make every change they have a tool for;
 /// returns the receipts the parent is due, in order.
-async fn review(world: Arc<World>, parent: String, topic: &str) -> Vec<String> {
-    let (state, pool) = (&world.state, &world.state.pool);
+pub(super) async fn review(world: Arc<World>, parent: String, topic: &str) -> Vec<String> {
+    let pool = &world.state.pool;
     for (name, origin) in [("ruler", None), ("gauge", Some("ruler"))] {
         let sql = "INSERT INTO tool_packages (name, revision, description, input_schema, \
                    requirements, idle_since, archive, forked_from, fork_revision) \
@@ -261,8 +297,6 @@ async fn review(world: Arc<World>, parent: String, topic: &str) -> Vec<String> {
     }
     let skill = format!("skill-{topic}");
     let (ruler, gauge) = (format!("ruler{topic}"), format!("gauge{topic}"));
-    let row = agent_row(pool, &parent).await;
-    let rig = ToolRig::with_config(pool, (*state.config).clone());
     let steps = [
         (
             Review::Skill,
@@ -322,26 +356,12 @@ async fn review(world: Arc<World>, parent: String, topic: &str) -> Vec<String> {
     ];
     let mut receipts = Vec::new();
     for (review, changes) in steps {
-        let is_skill_scout = matches!(review, Review::Skill);
-        let scout = spawn_scout_fork(
-            review,
-            pool,
-            &state.events,
-            &state.interrupt_map,
-            &state.config.workspace,
-            &row,
-            60,
-        );
-        let scout = scout.await.unwrap();
-        let ctx = ToolContext {
-            ephemeral_parent_id: Some(&parent),
-            is_skill_scout,
-            ..rig.ctx(&scout)
-        };
-        for (tool, args, receipt) in changes {
-            execute_tool(&ctx, tool, &args).await.ok();
-            receipts.push(receipt);
-        }
+        let (changes, due): (Vec<_>, Vec<_>) = changes
+            .into_iter()
+            .map(|(tool, args, receipt)| ((tool, args), receipt))
+            .unzip();
+        scouted(&world, &parent, review, changes).await;
+        receipts.extend(due);
     }
     receipts
 }

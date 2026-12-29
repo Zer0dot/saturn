@@ -233,11 +233,11 @@ async fn snapshot_fork(pool: &SqlitePool, source: &db::Agent) -> db::Agent {
 
 /// A persistent copy of `source`, then a promoted fork of it.
 async fn copy_and_promote(pool: &SqlitePool, source: &db::Agent) -> [db::Agent; 2] {
-    let copy = db::duplicate_persistent_agent(pool, source, "Copy", None)
+    let copy = db::duplicate_persistent_agent(pool, &Default::default(), source, "Copy", None)
         .await
         .unwrap();
     let fork = snapshot_fork(pool, source).await;
-    let promoted = db::materialize_persistent_fork(pool, &fork, "Promoted")
+    let promoted = db::materialize_persistent_fork(pool, &Default::default(), &fork, "Promoted")
         .await
         .unwrap();
     [copy, promoted]

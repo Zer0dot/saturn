@@ -638,9 +638,15 @@ async fn duplicate_and_promoted_fork_preserve_history_origin_and_task_labels() {
         origins.map(str::to_owned).collect()
     };
 
-    let duplicate = db::duplicate_persistent_agent(pool, &source, "origin-copy-duplicate", None)
-        .await
-        .unwrap();
+    let duplicate = db::duplicate_persistent_agent(
+        pool,
+        &Default::default(),
+        &source,
+        "origin-copy-duplicate",
+        None,
+    )
+    .await
+    .unwrap();
     let copied = history(&api, &duplicate.id).await;
     assert_eq!(origins(&copied), ["compaction", "agent", "runtime"]);
     assert!(copied[1]["content"]
@@ -670,9 +676,10 @@ async fn duplicate_and_promoted_fork_preserve_history_origin_and_task_labels() {
         .await
         .unwrap();
     }
-    let promoted = db::materialize_persistent_fork(pool, &fork, "origin-copy-promoted")
-        .await
-        .unwrap();
+    let promoted =
+        db::materialize_persistent_fork(pool, &Default::default(), &fork, "origin-copy-promoted")
+            .await
+            .unwrap();
     let copied = history(&api, &promoted.id).await;
     let expected = ["compaction", "agent", "compaction", "schedule", "runtime"];
     assert_eq!(origins(&copied), expected);

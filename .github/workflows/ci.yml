@@ -269,6 +269,8 @@ jobs:
       - run: cargo test --test agents lifecycle::relative_workspace_root_reaps_terminated_leaf
       - run: cargo test --test agents lifecycle::termination_reclaims_blocks_and_preserves_a_live_workspace
       - run: cargo test --lib tools::read_file::tests::cancelled_file_tool_finishes_mutation_before_termination_cleanup
+      - run: cargo test --lib workspace::tests::no_directory_step_follows_a_symlink
+      - run: cargo test --test agents lifecycle::termination_removes_read_only_trees_but_nothing_they_link_to
 
   # Third cargo root: neither job above reaches it, so without this its
   # tests never run on a PR.
