@@ -3,29 +3,6 @@ use crate::events::EventBus;
 use crate::test_support::{agent, pool};
 use crate::tools::http_integration::communication_grants;
 use serde_json::json;
-use std::collections::BTreeSet;
-
-/// Skipping the snapshot also skips user restrictions, so growing this set
-/// widens what runs unjudged; shrinking it stalls agents without a judge.
-const WITHOUT_AUTHORITY: [&str; 17] = [
-    "read_file",
-    "search_files",
-    "read_upload",
-    "ask_user",
-    "search_agents",
-    "list_pending_callbacks",
-    "shell_read",
-    "shell_list",
-    "search_integrations",
-    "list_http_integrations",
-    "list_schedules",
-    "list_watchers",
-    "list_common_integrations",
-    "get_timezone",
-    "browse_skills",
-    "read_skill",
-    "browse_tools",
-];
 
 struct Fixture {
     pool: SqlitePool,
@@ -68,16 +45,6 @@ impl Fixture {
             mcp_tools: None,
         }
     }
-}
-
-#[test]
-fn tools_that_skip_the_authority_snapshot_are_pinned() {
-    let flagged: BTreeSet<&str> = crate::tools::builtin_tool_names()
-        .iter()
-        .copied()
-        .filter(|name| crate::tools::spec(name).unwrap().safe_without_authority)
-        .collect();
-    assert_eq!(flagged, BTreeSet::from(WITHOUT_AUTHORITY));
 }
 
 #[test]

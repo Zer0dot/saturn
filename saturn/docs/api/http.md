@@ -633,8 +633,11 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `revision` | Send the last-read `revision`; on 409 re-read. While human input is pending, partial edits get 409; replacing both contexts retires it |
 | `owner` | The echo detects a session change. The active scope belongs to the selected conversation's current task |
 | Grants | Permit only within their terms; never override restrictions, hard blocks or safety judgment. Permanent grants need a direct Settings edit |
+| Restrictions | Limits on what agents do. Like grants, context that both judges (Jev and the LLM) weigh, told to deny a call that breaks one. They never send a call to the LLM judge or block it by themselves |
+| Calls judged without full authorization context or chat | Calls that static rules allow or block, and offline sandbox builds, are not judged. A Communication send to a consented destination is judged on its body and, if any are stored, the restrictions of both scopes with the service it goes to, without grants or chat; a fixed acknowledgment is not judged. Launch rechecks of changed watchers and MCP servers see neither |
+| Transcript the judges read | The acting agent's 12 newest messages (fewer past ~12,000 characters) plus up to 3 older human messages (no scene results; of an answer to an agent's question, only the last answer). Message parts, and older human messages, are redacted and cut to 1,200 characters. Older human messages are left out if only they would exceed a judge's context |
 | Secrets | Do not store them: context goes to the configured models |
-| Auto mode | The Approval Scout reads batches of human messages, not tool calls |
+| Auto mode | The Approval Scout reads batches of human messages, not tool calls, and files grants and restrictions |
 | `prefilter` | Optional Jev pass (off by default) that may skip irrelevant input |
 | Human input while Auto is off | Not scouted; it clears standing and task grants, keeping restrictions |
 
@@ -687,8 +690,8 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 |---|---|
 | Rule chain | Built-in secret/state denies → `deny` → recursive `rm` outside the workspace → container mount of `/` → `allow`/`allow_tools` → judged |
 | Jev, TypeSafe's hosted risk scorer (needs a `jev` key) | Scores block probability `p`: 5 s + 1 s per 2,000 tokens, ≤30 s; 429/529 retried ×3 |
-| Jev, second layer on | `p < jev_allow_below` allows, unless the user set restrictions or a risk is stated; else, or on Jev failure, the LLM decides |
-| Jev, second layer off | `p ≥ jev_block_at`, a stated risk or Jev failure blocks; user restrictions do not force a block |
+| Jev, second layer on | `p < jev_allow_below` allows, unless a risk is stated; else, or on Jev failure, the LLM decides |
+| Jev, second layer off | `p ≥ jev_block_at`, a stated risk or Jev failure blocks |
 | No `jev` key | The LLM judges everything; second layer off → everything blocks |
 | Stated risks | Parsed from the command and told to the judges as a fact: `git clean -f`; `git reset --hard`; `git checkout`/`restore` of a whole directory, `git checkout -f`, `git switch --discard-changes`; recursive `chmod` that lets others write; `docker`/`podman` mounts of a home directory, or of a relative path in `shell_write` or after a `cd` that cannot be followed. Whatever `p` is, the LLM decides, or with the second layer off the call blocks. Re-judging a pinned launcher whose files changed states no risks |
 | Masking | Known token formats, URL passwords and values under credential names are masked before any judge sees them; a value with `/` only when it is 20+ mixed-case characters with a digit and its name is not just `key` |

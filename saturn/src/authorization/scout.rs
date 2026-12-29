@@ -27,6 +27,8 @@ Reply only with a JSON array, exactly one object for each input in order, all fi
 source: zero-based input index.
 task: same for continuation, new for an unrelated task or replacement (including after completion), end for completion or cancellation. New and end retire all prior task grants, not restrictions.
 add: grant for a concrete user request or explicit permission, restriction for a limit/stop/revocation, both for a constrained request, none for inert chatter or no clear grant. Never grant on end. Grants apply only to this task, even if permanence is requested; global grants and relaxing global restrictions require Settings.
+A restriction must limit an action an agent could take with a tool (e.g. run, write, delete, install, access, spend, send, publish or merge). File a message that limits nothing agents do as none, not restriction or uncertain: how to word or format replies ("keep your responses concise"), scheduling chatter ("I'll be back tomorrow"), readiness or status notes ("I have the API key ready").
+A concrete request that also contains limiting wording of any kind (no, not, never, don't, only, except, unless, without, stop, cancel, revoke) is both, never grant, even if that wording limits only style ("Fix the login bug, don't write long explanations").
 Use global_restriction instead of restriction only for explicit standing limits across tasks. For combined task grant and global restriction use both_global_restriction. Neither grants globally.
 revoke_active and revoke_global: zero-based indexes into the corresponding initial grants arrays withdrawn or narrowed by this input. Record the new limit as a restriction too. Never use these arrays for restrictions. For a stop applying to earlier inputs in this batch use end as well.
 Only for explicit same-task amendment of a single constrained request, include an optional field "amend":{"action":"exact shared action word","target":"exact prior target phrase"} and use add grant or both. Require one unambiguous target and explicit affirmative permission for the previously forbidden action in the new human text. The unique original task supplies the target if implicit. No bare yes, changed target, negation, question, or unrelated amendment. Preserve all other limits. Leave revoke arrays empty for amendments.
@@ -500,6 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn a_request_with_a_style_limit_is_granted_only_when_filed_as_both() {
+        let mut state = snapshot();
+        state.active.grants.push("ship it".into());
+        let row = input("id", "Fix the login bug, don't write long explanations.");
+        let file = |add| {
+            let reply = json!([decision(0, "same", add)]).to_string();
+            changes(&reply, &state, std::slice::from_ref(&row))
+        };
+        assert!(file("grant").is_none(), "a limit may have been missed");
+        let result = file("both").unwrap();
+        assert!(result.revoke.is_empty() && !result.new_task && !result.retire);
+        let filed = result
+            .add
+            .iter()
+            .map(|e| (e.text == row.text, e.restriction));
+        assert_eq!(filed.collect::<Vec<_>>(), [(true, false), (true, true)]);
+    }
+
+    #[test]
     fn task_boundaries_keep_only_restrictions_and_current_grants() {
         let rows = [
             input("a", "ship A but never merge"),
@@ -575,6 +596,46 @@ mod tests {
             let mut bad = change.clone();
             bad[key] = value;
             assert!(parse(bad).is_none());
+        }
+    }
+
+    /// Records the scout's instructions and files the input as `none`.
+    #[derive(Default)]
+    struct Policy(std::sync::Mutex<String>);
+    impl Completer for Policy {
+        fn model(&self) -> &str {
+            "policy"
+        }
+        fn context_tokens(&self) -> usize {
+            32000
+        }
+        fn complete(&self, prompt: Prompt) -> BoxFuture<'_, Result<String, CallError>> {
+            *self.0.lock().unwrap() = prompt.system;
+            Box::pin(async { Ok(json!([decision(0, "same", "none")]).to_string()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_scout_is_told_that_only_limits_on_agent_actions_are_restrictions() {
+        let model = Arc::new(Policy::default());
+        let models = Source {
+            model: Some(model.clone()),
+            jev: None,
+        };
+        let style = input("a", "keep your responses concise");
+        let result = run(&models, &snapshot(), &[style], false).await.unwrap();
+        assert!(result.add.is_empty() && !result.new_task && !result.retire);
+        let policy = model.0.lock().unwrap();
+        for rule in [
+            "A restriction must limit an action an agent could take with a tool",
+            "File a message that limits nothing agents do as none, not restriction or uncertain",
+            "keep your responses concise",
+            "scheduling chatter",
+            "I have the API key ready",
+            "is both, never grant, even if that wording limits only style",
+            "Fix the login bug, don't write long explanations",
+        ] {
+            assert!(policy.contains(rule), "{rule}");
         }
     }
 

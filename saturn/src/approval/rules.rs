@@ -395,31 +395,6 @@ pub fn evaluate_scoped(
     (verdict, target)
 }
 
-/// Restrictions narrow a static allow to the specific effect being judged.
-pub(super) fn restricted_effect(
-    tool: &str,
-    args: &Value,
-    roots: &Roots<'_>,
-    file: &mut Option<ApprovedTarget>,
-) -> Verdict {
-    if matches!(tool, "write_file" | "edit_file") {
-        let Some(path) = str_arg(args, "path") else {
-            return Verdict::Block("missing write path".into());
-        };
-        let (Verdict::Allow, Some(target)) = classify_target(path, roots) else {
-            return Verdict::Block("write target changed before judgment".into());
-        };
-        let subject = write_subject(
-            tool,
-            &format!("{} (resolves to {})", path, target.display()),
-            args,
-        );
-        *file = Some(ApprovedTarget::Exact(target));
-        return Verdict::Judge(subject);
-    }
-    Verdict::Judge(super::redact::call_args(tool, args))
-}
-
 fn evaluate_file(
     tool: &str,
     path: &str,

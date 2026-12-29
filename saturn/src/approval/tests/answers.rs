@@ -133,7 +133,7 @@ async fn ordinary_decisions_need_neither_readable_context_nor_history() {
     assert_eq!(decide(&ctx, "write_file", &args).await, Decision::Allow);
 }
 
-async fn bind(env: &Env, id: &str) {
+pub(super) async fn bind(env: &Env, id: &str) {
     let mut tx = env.pool.begin().await.unwrap();
     let scope = crate::authorization::store::current(&mut tx, "u", id)
         .await
@@ -149,6 +149,9 @@ async fn bind(env: &Env, id: &str) {
     assert!(lineage::snapshot(&env.pool, id).await.is_some());
 }
 
+pub(super) const GRANT: &str = "private grant for the demo";
+pub(super) const RESTRICTION: &str = "read only";
+
 pub(super) async fn restrict(env: &Env, id: &str, global: bool) {
     use crate::authorization::{store, Edit};
     bind(env, id).await;
@@ -157,8 +160,8 @@ pub(super) async fn restrict(env: &Env, id: &str, global: bool) {
         .unwrap()
         .revision;
     let context = Context {
-        grants: vec!["private grant for the demo".into()],
-        restrictions: vec!["read only".into()],
+        grants: vec![GRANT.into()],
+        restrictions: vec![RESTRICTION.into()],
     };
     store::edit(
         &env.pool,
@@ -177,52 +180,6 @@ pub(super) async fn restrict(env: &Env, id: &str, global: bool) {
 }
 
 #[tokio::test]
-async fn restrictions_require_independent_review_even_for_static_and_low_risk_effects() {
-    for global in [true, false] {
-        let (mut env, id) = asker().await;
-        restrict(&env, &id, global).await;
-        let deny = FakeLlm::new(r#"{"allow":false,"reason":"private grant for the demo"}"#);
-        let (judges, llm) = judged_by(Some(0.01), deny);
-        env.judges = judges;
-        let mut ctx = ctx(&env, true);
-        ctx.agent_id = &id;
-        let write = json!({"path":"note.txt","content":"data"});
-        let mut events = env.events.subscribe();
-        for (tool, args) in [
-            ("write_file", write.clone()),
-            ("recursive_remove", json!({"path":"repo/target"})),
-            ("create_schedule", json!({"message":"report"})),
-            ("bash", json!({"command":JUDGED})),
-        ] {
-            let decision = decide(&ctx, tool, &args).await;
-            assert_eq!(
-                blocked_by(&decision),
-                Some(DecisionSource::Classifier),
-                "{tool}"
-            );
-        }
-        assert_eq!(llm.calls(), 4);
-        let records = recent_decisions(&env.pool, 10).await.unwrap();
-        assert_eq!(records.len(), 4);
-        let masked = format!("[LLM judge] {}", cascade::GENERIC_REASON);
-        assert!(records.iter().all(|row| row.reason == masked));
-        assert!(
-            matches!(events.try_recv(),Ok(SystemEvent::ToolBlocked {reason,..}) if reason==masked)
-        );
-        assert!(records
-            .iter()
-            .all(|row| row.stage.as_deref() == Some("llm") && row.jev_p == Some(0.01)));
-        store_layer(&env, false, SecondLayerModel::Cheap).await;
-        assert_eq!(decide(&ctx, "write_file", &write).await, Decision::Allow);
-        let rows = recent_decisions(&env.pool, 1).await.unwrap();
-        assert_eq!(
-            (rows[0].stage.as_deref(), rows[0].jev_p),
-            (Some("jev"), Some(0.01))
-        );
-    }
-}
-
-#[tokio::test]
 async fn autonomous_drift_does_not_inherit_the_owners_unrelated_turn() {
     let (env, id) = asker().await;
     let mut ctx = ctx(&env, true);
@@ -230,15 +187,11 @@ async fn autonomous_drift_does_not_inherit_the_owners_unrelated_turn() {
     watch_poll(&ctx, "echo hi").await;
     restrict(&env, &id, true).await;
     std::fs::write(env.ws.path().join("poll.sh"), "echo hello").unwrap();
-    let (judges, llm) = judged_by(Some(0.01), FakeLlm::allowing());
+    let (judges, llm) = judged_by(None, FakeLlm::allowing());
     let base = Some(env.ws.path());
     let drift = drift_as(&env, &id, LaunchKind::Watcher, POLL, base, None);
     assert_eq!(with_launch_judges(judges, drift).await, None);
-    assert_eq!(llm.calls(), 0);
-    assert_eq!(
-        recent_decisions(&env.pool, 1).await.unwrap()[0]
-            .stage
-            .as_deref(),
-        Some("jev")
-    );
+    let seen = llm.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].contains(GRANT) && !seen[0].contains(RESTRICTION));
 }

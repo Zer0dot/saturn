@@ -10,6 +10,21 @@ use saturn_app_client::surfaces::work::{WorkMap, WorkMapModel};
 use saturn_app_client::work_graph::WorkAgent;
 use std::collections::BTreeSet;
 
+#[cfg(not(test))]
+use saturn_app_client::dom::{store, stored};
+#[cfg(test)]
+use tests::{store, stored};
+
+const PLACE_STORAGE_KEY: &str = "saturn_ui_work_map_place";
+
+fn stored_place() -> Place {
+    let value = stored(PLACE_STORAGE_KEY);
+    [Place::Left, Place::Right]
+        .into_iter()
+        .find(|place| value.as_deref() == Some(place.name()))
+        .unwrap_or(Place::Inline)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Dock {
     place: Signal<Place>,
@@ -20,7 +35,7 @@ pub(super) fn use_dock() -> Dock {
     let work = try_use_context::<Signal<WorkState>>();
     let graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
-    let place = use_signal(|| Place::Inline);
+    let place = use_signal(stored_place);
     // A snapshot can contain an edge before it contains a row for the selected
     // endpoint. Keep that identity check reactive without rerunning the walk for
     // a rename, a fetch ticket, or a second callback along an existing arrow.
@@ -111,6 +126,12 @@ impl Dock {
     pub(super) fn on_left(self) -> bool {
         (self.place)() == Place::Left && self.model.read().is_some()
     }
+
+    fn move_to(mut self, deck: Deck, target: Place) {
+        deck.show_lane(target);
+        self.place.set(target);
+        store(PLACE_STORAGE_KEY, target.name());
+    }
 }
 
 pub(super) fn use_slots(
@@ -119,14 +140,13 @@ pub(super) fn use_slots(
     navigate: Callback<String, bool>,
 ) -> (Element, Element) {
     let deck = use_context::<Deck>();
-    let mut place = dock.place;
     let model = (dock.model)();
     let highlight = switch.target();
     let select = use_callback(move |id| {
         switch.from_work_map(|| navigate.call(id));
     });
     let popup = window::use_window(model.clone(), highlight.clone(), select);
-    let current = place();
+    let current = (dock.place)();
     let view = model.map(|model| {
         if popup.is_open() {
             return rsx! {
@@ -158,10 +178,7 @@ pub(super) fn use_slots(
                             if target != current {
                                 button {
                                     r#type: "button", popovertarget: "work-placement", popovertargetaction: "hide",
-                                    onclick: move |_| {
-                                        deck.show_lane(target);
-                                        place.set(target);
-                                    }, "{label}"
+                                    onclick: move |_| dock.move_to(deck, target), "{label}"
                                 }
                             }
                         }
@@ -182,9 +199,11 @@ mod tests {
     use super::*;
     use crate::models::{AgentNode, AgentStatus as RuntimeStatus};
     use dioxus::dioxus_core::NoOpMutations;
+    use saturn_app_client::surfaces::shell::use_agent_switch;
     use saturn_app_client::surfaces::shell::AgentStatus;
     use saturn_app_client::work_graph::{WorkEdge, WorkGraph, WorkSnapshot};
     use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
     use std::thread::LocalKey;
 
     type Inputs = (
@@ -201,13 +220,24 @@ mod tests {
         static RENDERS: Cell<usize> = const { Cell::new(0) };
         pub(super) static GROUP_RUNS: Cell<usize> = const { Cell::new(0) };
         pub(super) static MODEL_RUNS: Cell<usize> = const { Cell::new(0) };
+        static STORAGE: RefCell<HashMap<String, String>> = RefCell::default();
+        static SLOTS: Cell<Option<(Dock, Deck)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn stored(key: &str) -> Option<String> {
+        STORAGE.with_borrow(|storage| storage.get(key).cloned())
+    }
+
+    pub(super) fn store(key: &str, value: &str) -> bool {
+        STORAGE.with_borrow_mut(|storage| storage.insert(key.into(), value.into()));
+        true
     }
 
     pub(super) fn count(runs: &'static LocalKey<Cell<usize>>) {
         runs.with(|runs| runs.set(runs.get() + 1));
     }
 
-    fn root() -> Element {
+    fn provide_inputs() -> (Signal<WorkState>, Signal<GraphState>, Signal<UiState>) {
         let work = use_signal(|| WorkState {
             graph: WorkGraph::from_snapshot(WorkSnapshot {
                 agents: ["a", "b"]
@@ -240,16 +270,87 @@ mod tests {
             selected_node: Some("a".into()),
             ..Default::default()
         });
-        let chat_draft = use_signal(String::new);
         use_context_provider(|| work);
         use_context_provider(|| graph);
         use_context_provider(|| ui);
+        (work, graph, ui)
+    }
+
+    fn root() -> Element {
+        let (work, graph, ui) = provide_inputs();
+        let chat_draft = use_signal(String::new);
         let dock = use_dock();
         INPUTS.with(|slot| *slot.borrow_mut() = Some((work, graph, ui, chat_draft, dock.place)));
         OUTPUT.with(|slot| *slot.borrow_mut() = dock.model.read().clone());
         let _ = chat_draft.read();
         RENDERS.with(|renders| renders.set(renders.get() + 1));
         rsx! {}
+    }
+
+    fn slots_root() -> Element {
+        provide_inputs();
+        let deck = saturn_app_client::scenes::use_deck(None, None);
+        let switch = use_agent_switch("test-shell", use_callback(|_| {}));
+        let dock = use_dock();
+        SLOTS.set(Some((dock, deck)));
+        let (inline, workspace) = use_slots(dock, switch, use_callback(|_| true));
+        rsx! {
+            main { {inline} }
+            {workspace}
+        }
+    }
+
+    fn mount() -> (VirtualDom, String) {
+        let mut dom = VirtualDom::new(slots_root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        (dom, html)
+    }
+
+    /// The side whose lane holds the map, or inline when it sits in the chat.
+    fn shown(html: &str) -> Place {
+        let (chat, _) = html.split_once("</main>").unwrap();
+        let inline = chat.contains("Work map options");
+        let lanes: Vec<_> = [
+            (Place::Left, "Left widgets"),
+            (Place::Right, "Right widgets"),
+        ]
+        .into_iter()
+        .filter(|(_, title)| html.contains(title))
+        .collect();
+        assert_eq!(lanes.len() + usize::from(inline), 1, "{html}");
+        lanes.first().map_or(Place::Inline, |(side, _)| *side)
+    }
+
+    #[test]
+    fn the_first_render_after_a_remount_shows_the_map_where_it_was_last_moved() {
+        STORAGE.take();
+        let (mut dom, html) = mount();
+        assert_eq!(shown(&html), Place::Inline);
+        for target in [Place::Left, Place::Right, Place::Inline] {
+            let (dock, deck) = SLOTS.get().unwrap();
+            step(&mut dom, || dock.move_to(deck, target));
+            assert_eq!(shown(&dioxus_ssr::render(&dom)), target);
+            let html;
+            (dom, html) = mount();
+            assert_eq!(shown(&html), target);
+        }
+    }
+
+    #[test]
+    fn only_a_stored_side_docks_the_map_and_anything_else_is_inline() {
+        for (value, place) in [
+            ("left", Place::Left),
+            ("", Place::Inline),
+            ("LEFT", Place::Inline),
+            ("detached", Place::Inline),
+            ("wings", Place::Inline),
+            ("right", Place::Right),
+            ("\"right\"", Place::Inline),
+        ] {
+            store(PLACE_STORAGE_KEY, value);
+            assert_eq!(shown(&mount().1), place, "{value:?}");
+        }
     }
 
     fn output() -> Output {

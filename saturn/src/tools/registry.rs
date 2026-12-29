@@ -43,8 +43,6 @@ pub struct Spec {
     /// A call may change the agent's integrations; its round then tells it what
     /// changed in its tools.
     pub mutates_integrations: bool,
-    /// Runs without the caller's authorization snapshot.
-    pub safe_without_authority: bool,
 }
 
 /// Rows read `name => handler, tier, modifiers…`. A bare module uses
@@ -61,7 +59,6 @@ macro_rules! tools {
     (@set $s:ident scout) => { $s.fork = Fork::Scout };
     (@set $s:ident self_gated) => { $s.fork = Fork::SelfGated };
     (@set $s:ident mutates) => { $s.mutates_integrations = true };
-    (@set $s:ident without_authority) => { $s.safe_without_authority = true };
     ($($name:literal => $h:tt, $tier:ident $(, $modifier:ident)*;)*) => {
         &[$({
             #[allow(unused_mut)]
@@ -72,7 +69,6 @@ macro_rules! tools {
                 tier: Tier::$tier,
                 fork: Fork::Open,
                 mutates_integrations: false,
-                safe_without_authority: false,
             };
             $(tools!(@set spec $modifier);)*
             spec
@@ -84,15 +80,15 @@ macro_rules! tools {
 static TOOLS: &[Spec] = tools! {
     "spawn_agent" => spawn_agent, Static;
     "send_message" => send_message, Static;
-    "search_agents" => search_agents, Static, without_authority;
-    "ask_user" => ask_user, Static, no_forks, without_authority;
+    "search_agents" => search_agents, Static;
+    "ask_user" => ask_user, Static, no_forks;
     "request_tool_approval" => (
         request_tool_approval,
         |_| fail("Tool approval requires the active turn's blocked call")
     ), Static, no_forks;
     "ask_agent" => ask_agent, Static;
     // A fork answers with its output; its own ask isn't its to manage.
-    "list_pending_callbacks" => list_pending_callbacks, Static, no_forks, without_authority;
+    "list_pending_callbacks" => list_pending_callbacks, Static, no_forks;
     "defer_callback_reminders" => defer_callback_reminders, Static, no_forks;
     // Approval obligation a one-turn fork would never see answered.
     "request_github_repo" => request_github_repo, Static, no_forks;
@@ -113,17 +109,17 @@ static TOOLS: &[Spec] = tools! {
     "publish_app" => publish_app, Command, no_forks;
     "publish_scene" => publish_scene, Static, no_forks;
     "processes" => processes, Static;
-    "read_file" => read_file, File, without_authority;
-    "search_files" => search_files, Static, without_authority;
-    "read_upload" => read_upload, Static, without_authority;
+    "read_file" => read_file, File;
+    "search_files" => search_files, Static;
+    "read_upload" => read_upload, Static;
     "edit_file" => edit_file, File, no_forks;
     "write_file" => write_file, File, no_forks;
     "search_web" => web_search, Static;
-    "search_integrations" => search_integrations, Static, without_authority;
+    "search_integrations" => search_integrations, Static;
     "show_integrations" => (show_integrations::tool, run_show_integrations), Static, no_forks;
     "attach_integration" => attach_integration, Static, no_forks, mutates;
     "create_http_integration" => create_http_integration, HttpConfig, no_forks, mutates;
-    "list_http_integrations" => list_http_integrations, Static, no_forks, without_authority;
+    "list_http_integrations" => list_http_integrations, Static, no_forks;
     "update_http_integration" => update_http_integration, HttpConfig, no_forks, mutates;
     "delete_http_integration" => delete_http_integration, Static, no_forks, mutates;
     "create_inbound_webhook" => create_inbound_webhook, Static, no_forks, mutates;
@@ -131,22 +127,22 @@ static TOOLS: &[Spec] = tools! {
     "create_remote_mcp_integration" => (create_remote_mcp_integration::tool, run_remote_mcp),
         HttpConfig, no_forks, mutates;
     "create_schedule" => create_schedule, Static, no_forks, mutates;
-    "list_schedules" => list_schedules, Static, no_forks, without_authority;
+    "list_schedules" => list_schedules, Static, no_forks;
     "update_schedule" => update_schedule, Static, no_forks, mutates;
     "delete_schedule" => delete_schedule, Static, no_forks, mutates;
     "create_watcher" => create_watcher, Command, no_forks;
-    "list_watchers" => list_watchers, Static, no_forks, without_authority;
+    "list_watchers" => list_watchers, Static, no_forks;
     "update_watcher" => update_watcher, Command, no_forks;
     "delete_watcher" => delete_watcher, Static, no_forks;
-    "list_common_integrations" => list_common_integrations, Static, no_forks, without_authority;
+    "list_common_integrations" => list_common_integrations, Static, no_forks;
     "install_common_integration" => (install_common_integration::tool, run_install_common),
         Command, no_forks, mutates;
     "uninstall_common_integration" => uninstall_common_integration, Static, no_forks, mutates;
-    "get_timezone" => get_timezone, Static, without_authority;
+    "get_timezone" => get_timezone, Static;
     // No fork-of-fork (mirrors ask_agent); browse/read_skill stay available.
     "use_skill" => use_skill, Static, no_forks;
-    "browse_skills" => browse_skills, Static, without_authority;
-    "read_skill" => read_skill, Static, without_authority;
+    "browse_skills" => browse_skills, Static;
+    "read_skill" => read_skill, Static;
     "create_skill" => create_skill, Static, scout;
     "fork_skill" => fork_skill, Static, no_forks;
     "update_skill" => update_skill, Static, scout;
@@ -155,12 +151,12 @@ static TOOLS: &[Spec] = tools! {
     "detach_skill" => detach_skill, Static, scout;
     "recommend_skill" => recommend_skill, Static, scout;
     "recursive_remove" => (recursive_remove_tool, run_recursive_remove), Static, no_forks;
-    "shell_read" => [shell], Static, without_authority;
+    "shell_read" => [shell], Static;
     "shell_write" => [shell], Command;
     "shell_kill" => [shell], Static;
-    "shell_list" => [shell], Static, without_authority;
+    "shell_list" => [shell], Static;
     "save_tool" => [tool_package], Call, self_gated;
-    "browse_tools" => [tool_package], Static, without_authority;
+    "browse_tools" => [tool_package], Static;
     "use_tool" => [tool_package], Call;
     "attach_tool" => [tool_package], Static, self_gated;
     "detach_tool" => [tool_package], Static, self_gated;

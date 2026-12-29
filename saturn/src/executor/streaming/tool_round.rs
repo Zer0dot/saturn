@@ -203,30 +203,20 @@ impl ExecutorContext {
                             .map_err(ToolResult::Error);
                     }
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let protected = if name == "bash" && tools::agent_ns::is_native() {
+                    if name == "bash" && tools::agent_ns::is_native() {
                         let judges = crate::approval::JudgeSource::default();
                         let gate = self.approval_ctx(agent, &judges, transcript, mcp_names);
-                        Box::pin(tools::protected_build::prepare(
+                        let build = Box::pin(tools::protected_build::prepare(
                             &gate,
                             &tool_ctx.config.bash,
                             tool_ctx.sandbox,
                             &dispatch_args,
                         ))
-                        .await
-                    } else {
-                        None
-                    };
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let protected = if let Some(build) = protected {
-                        use crate::authorization::lineage;
-                        let authority = lineage::snapshot(&self.pool, &agent.id).await;
-                        if !crate::approval::restricted(authority.as_ref()) {
+                        .await;
+                        if let Some(build) = build {
                             return Ok(ToolInvocation::Protected(build));
                         }
-                        Some(build)
-                    } else {
-                        None
-                    };
+                    }
                     let candidate = if approval_user.is_some() {
                         DeniedWrite::capture(&tool_ctx, name, &dispatch_args).await
                     } else {
@@ -242,13 +232,7 @@ impl ExecutorContext {
                     ))
                     .await;
                     match decision {
-                        crate::approval::Decision::Allow => {
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
-                            if let Some(build) = protected {
-                                return Ok(ToolInvocation::Protected(build));
-                            }
-                            Ok(ToolInvocation::Current(scope))
-                        }
+                        crate::approval::Decision::Allow => Ok(ToolInvocation::Current(scope)),
                         blocked => Err(ToolResult::Error(
                             blocked_writes.blocked(blocked, scope, candidate),
                         )),

@@ -218,7 +218,7 @@ impl BlockedWrites {
                     source: DecisionSource::Classifier,
                     ..
                 }
-            ) && !scope.restriction_only && matches!(&scope.file, Some(ApprovedTarget::Exact(path)) if path == call.pin.path())
+            ) && matches!(&scope.file, Some(ApprovedTarget::Exact(path)) if path == call.pin.path())
         });
         let migrated = candidate.is_some();
         let id = self.0.record(

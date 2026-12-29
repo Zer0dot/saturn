@@ -5,6 +5,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 mod answers;
+mod chat;
 mod drift;
 mod evidence;
 mod gates;

@@ -553,10 +553,6 @@ pub struct Authority {
     pub facts: Vec<String>,
 }
 
-pub(crate) fn restricted(snapshot: Option<&AuthorizationSnapshot>) -> bool {
-    snapshot.is_some_and(|s| !s.active.restrictions.is_empty() || !s.global.restrictions.is_empty())
-}
-
 impl Authority {
     fn from_snapshot(snapshot: Option<AuthorizationSnapshot>) -> Self {
         snapshot.map_or_else(Self::default, |snapshot| Self {
@@ -1786,7 +1782,6 @@ pub(crate) struct CallScope {
     pub file: Option<ApprovedTarget>,
     pub http: Option<EffectPin>,
     communication: bool,
-    pub(crate) restriction_only: bool,
 }
 
 #[cfg(feature = "approval-eval")]
@@ -1839,27 +1834,6 @@ async fn prepare_scoped(
             .is_some_and(crate::tools::http_integration::is_communication_sender),
         ..Default::default()
     };
-    let needs_context = match verdict {
-        // Inspection and clarification must work while authority is unavailable;
-        // skipping the snapshot also skips restrictions.
-        rules::Verdict::Allow => {
-            !crate::tools::spec(tool).is_some_and(|s| s.safe_without_authority)
-        }
-        rules::Verdict::Block(_) => false,
-        rules::Verdict::Judge(_) => true,
-    };
-    let authorization = if needs_context {
-        lineage::snapshot(ctx.pool, ctx.agent_id).await
-    } else {
-        None
-    };
-    let restrictions = restricted(authorization.as_ref());
-    let verdict = if restrictions && matches!(verdict, rules::Verdict::Allow) {
-        scope.restriction_only = true;
-        rules::restricted_effect(tool, args, &roots, &mut scope.file)
-    } else {
-        verdict
-    };
     let prepared = match verdict {
         rules::Verdict::Allow => Prepared::Allow,
         rules::Verdict::Block(reason) => Prepared::Settled(Decision::Block {
@@ -1875,12 +1849,12 @@ async fn prepare_scoped(
                 scope.communication && !ctx.mcp_tools.is_some_and(|tools| tools.contains_key(tool))
             });
             if let Some(row) = sender {
-                let gated =
-                    communication_gate(ctx, row, args, &dispatch, restrictions, &mut scope).await;
+                let gated = communication_gate(ctx, row, args, &dispatch, &mut scope).await;
                 if let Some(prepared) = gated {
                     return (prepared, scope);
                 }
             }
+            let authorization = lineage::snapshot(ctx.pool, ctx.agent_id).await;
             let mut authority = Authority::from_snapshot(authorization);
             #[cfg(feature = "approval-eval")]
             if let Dispatch::Fixture(grants) = dispatch {
@@ -1902,14 +1876,13 @@ async fn prepare_scoped(
 }
 
 /// Settles or narrows a Communication send: a protected pattern blocks, and a
-/// destination the user consented to is reviewed on its body alone. `None`
-/// judges it like any other call.
+/// destination the user consented to is reviewed on its body and the stored
+/// restrictions, without grants or chat. `None` judges it like any other call.
 async fn communication_gate(
     ctx: &ApprovalCtx<'_>,
     row: &crate::db::Integration,
     args: &Value,
     dispatch: &Dispatch<'_>,
-    restrictions: bool,
     scope: &mut CallScope,
 ) -> Option<Prepared> {
     let (_, body) = crate::tools::http_integration::communication_text(row, args)?;
@@ -1943,17 +1916,20 @@ async fn communication_gate(
     };
     tracing::debug!(consent, "approval: Communication destination consent");
     scope.http.as_ref()?;
-    // Body-only safety review cannot weigh restrictions on the send.
-    if restrictions {
-        return Some(Prepared::Settled(fail_closed(
-            "cannot verify the send against user restrictions",
-        )));
+    if communication_fixed_ack(body) {
+        return Some(Prepared::Allow);
     }
-    Some(if communication_fixed_ack(body) {
-        Prepared::Allow
-    } else {
-        Prepared::Judge(classifier::communication_content_prompt(body))
-    })
+    let authority = Authority::from_snapshot(lineage::snapshot(ctx.pool, ctx.agent_id).await);
+    let url = row.config.get("url").and_then(Value::as_str);
+    let url = url.and_then(|url| url::Url::parse(url).ok());
+    let service = url.as_ref().and_then(url::Url::host_str);
+    Some(Prepared::Judge(
+        classifier::communication_content_prompt(body).with_restrictions(
+            service.unwrap_or("unknown"),
+            &authority.global.restrictions,
+            &authority.active.restrictions,
+        ),
+    ))
 }
 
 fn communication_fixed_ack(body: &str) -> bool {

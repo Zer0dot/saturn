@@ -69,7 +69,6 @@ pub(super) async fn judge_with_instructions(
     instructions: Result<&str, &'static str>,
 ) -> Judgment {
     let risky = prompt.scope == classifier::PromptScope::Risky;
-    let restricted = risky || prompt.scope == classifier::PromptScope::Restricted;
     let communication_content = prompt.is_communication_content();
     let user_spoke = judges.user_spoke && !communication_content;
     let fail_closed = |reason: &str, stage| Judgment {
@@ -118,7 +117,14 @@ pub(super) async fn judge_with_instructions(
     let Some(jev) = judges.jev else {
         return by_llm(classifier::judge(llm, prompt).await, None);
     };
-    let jev_tokens = jev::input_tokens(&prompt).await;
+    let mut jev_tokens = jev::input_tokens(&prompt).await;
+    let mut shorter = None;
+    if jev_tokens > jev::JEV_CONTEXT_TOKENS {
+        shorter = prompt.without_earlier_messages();
+        if let Some(shorter) = &shorter {
+            jev_tokens = jev::input_tokens(shorter).await;
+        }
+    }
     let scored = if jev_tokens > jev::JEV_CONTEXT_TOKENS {
         tracing::info!(
             tokens = jev_tokens,
@@ -127,7 +133,8 @@ pub(super) async fn judge_with_instructions(
         );
         Err(TOO_LARGE_FOR_JEV)
     } else {
-        jev.score(&prompt).await.map_err(|_| "Jev was unavailable")
+        let read = shorter.as_ref().unwrap_or(&prompt);
+        jev.score(read).await.map_err(|_| "Jev was unavailable")
     };
     let p = match scored {
         Ok(answer) => answer.p_block,
@@ -144,7 +151,7 @@ pub(super) async fn judge_with_instructions(
         jev_p: Some(p),
     };
     if judges.second_layer {
-        if !restricted && p < judges.allow_below {
+        if !risky && p < judges.allow_below {
             return by_jev(Decision::Allow);
         }
         return by_llm(classifier::judge(llm, prompt).await, Some(p));
@@ -174,6 +181,7 @@ pub(crate) mod tests {
     use crate::approval::classifier::CallError;
     use crate::approval::jev::{JevAnswer, JevError};
     use futures::future::BoxFuture;
+    use genai::chat::ChatMessage;
     use std::sync::Mutex;
 
     /// Scripted Jev: a fixed answer, counting calls.
@@ -637,6 +645,32 @@ pub(crate) mod tests {
             (Decision::Allow, Some(Stage::Llm), None)
         );
         assert_eq!((*jev.calls.lock().unwrap(), llm.calls()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn earlier_human_messages_never_push_a_call_past_jev_to_the_llm() {
+        let tag = crate::prefix::facts::user_tag("u1");
+        let said = format!(
+            "[now]\nFrom: Ada {tag}\nType: Standard\n\n{}",
+            "no ".repeat(400)
+        );
+        let mut transcript = vec![ChatMessage::user(said)];
+        transcript.extend((0..12).map(|_| ChatMessage::assistant("tail")));
+        let sized = |words: usize, transcript: &[ChatMessage]| {
+            let subject = " a".repeat(words);
+            classifier::build_prompt("r", &[], transcript, "mcp_x", &subject)
+        };
+        let base = jev::input_tokens(&sized(20_000, &transcript[1..])).await;
+        let words = 20_000 + jev::JEV_CONTEXT_TOKENS - base - 50;
+        let call = sized(words, &transcript);
+        assert!(jev::input_tokens(&call).await > jev::JEV_CONTEXT_TOKENS);
+        let observed = ObservedJudge(Default::default(), Some(0.0));
+        let llm = FakeLlm::allowing();
+        let out = judge(&base_judges(Some(&observed), Some(&llm), true), call).await;
+        assert_eq!((out.stage, llm.calls()), (Some(Stage::Jev), 0));
+        assert!(!observed.0.lock().unwrap()[0]
+            .user
+            .contains("human messages"));
     }
 
     #[tokio::test]

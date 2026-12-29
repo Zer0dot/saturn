@@ -73,7 +73,7 @@ fn callback_payload_log_preview(purpose: Option<&str>, payload: &str) -> String 
 /// Frames a user's ask_user answer with the original question+options so the
 /// agent sees the full Q&A on wake. Precedence: non-empty `sub_questions` →
 /// batched block; else single question → Q/O/A (credentials redacted); else raw answer.
-fn frame_ask_user_answer(
+pub(crate) fn frame_ask_user_answer(
     question: Option<&str>,
     options: Option<&[String]>,
     sub_questions: Option<&[crate::db::SubQuestion]>,

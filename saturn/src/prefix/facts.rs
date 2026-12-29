@@ -532,6 +532,20 @@ pub(crate) fn user_tag(id: &str) -> String {
     format!("(human user:{id})")
 }
 
+/// Whether `message`, as history keeps it, came from a user. Its second line
+/// ends in the tag, which older rows have without an id; names cannot pose.
+/// Notes on files hold names that nothing sanitized, so they never count.
+pub(crate) fn from_human(message: &str) -> bool {
+    let mut lines = message.lines();
+    let headed = lines.next().is_some_and(|time| {
+        let file = ["[File: ", "[Historical text attachment: "];
+        time.starts_with('[') && !file.iter().any(|note| time.starts_with(note))
+    });
+    let sender = lines.next().and_then(|line| line.strip_prefix("From: "));
+    let tag = sender.and_then(|from| from.rsplit_once(" (human user")?.1.strip_suffix(')'));
+    headed && tag.is_some_and(|id| id.is_empty() || id.starts_with(':') && !id.contains('('))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
