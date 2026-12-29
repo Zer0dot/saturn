@@ -486,8 +486,9 @@ pub(super) async fn disable_for_script_drift(
     cfg: &WatcherConfig,
     integration_id: &str,
     now_secs: i64,
-    reason: &str,
+    refusal: &crate::approval::LaunchRefusal,
 ) {
+    let reason = &refusal.reason;
     let summary = format!("auto mode refused this poll: {reason}");
     let diag = db::WatcherPollDiag {
         outcome: "error",
@@ -496,11 +497,15 @@ pub(super) async fn disable_for_script_drift(
     };
     let entry = crate::util::truncate(&summary, STDERR_ENTRY_CAP);
     record_error(pool, integration_id, cfg, now_secs, entry, &diag, true).await;
+    let (review, which) = match refusal.change {
+        Some(change) => (change.trim_end_matches('.'), "the changed"),
+        None => ("Review the change", "the same"),
+    };
     notify_owner(pool, integration_id, |id, name| {
         format!(
             "[watcher-auto-disabled:{id}] Watcher '{name}' was disabled because {reason}. \
-             Review the change, then call `update_watcher(integration_id=\"{id}\", \
-             poll_command=<the same command>, enabled=true)` to have it re-approved."
+             {review}, then call `update_watcher(integration_id=\"{id}\", \
+             poll_command=<{which} command>, enabled=true)` to have it re-approved."
         )
     })
     .await;
@@ -806,7 +811,8 @@ mod tests {
         let owner = crate::test_support::agent(&pool, "owner").await;
         let cfg = cfg_with(30);
         let row = fixtures::watcher(&pool, &owner.id, &json!(cfg)).await;
-        disable_for_script_drift(&pool, &cfg, &row.id, 1_000, "poll.sh changed").await;
+        let drift = "poll.sh changed".into();
+        disable_for_script_drift(&pool, &cfg, &row.id, 1_000, &drift).await;
         let stored = db::get_integration(&pool, &row.id).await.unwrap().unwrap();
         let stored: WatcherConfig = serde_json::from_value(stored.config).unwrap();
         assert!(!stored.enabled);
@@ -820,6 +826,19 @@ mod tests {
              poll_command=<the same command>, enabled=true)` to have it re-approved.",
             id = row.id
         );
-        assert_eq!(notices(&pool, &owner, &row).await, [expected]);
+        assert_eq!(
+            notices(&pool, &owner, &row).await,
+            std::slice::from_ref(&expected)
+        );
+        let denied = crate::approval::LaunchRefusal {
+            reason: "a rule blocks it".into(),
+            change: Some("Mount less."),
+        };
+        disable_for_script_drift(&pool, &cfg, &row.id, 2_000, &denied).await;
+        let expected = expected
+            .replace("poll.sh changed", "a rule blocks it")
+            .replace("Review the change", "Mount less")
+            .replace("the same", "the changed");
+        assert!(notices(&pool, &owner, &row).await.contains(&expected));
     }
 }

@@ -15,12 +15,17 @@ fn run_script(path: &str) -> Option<Output> {
 
 #[track_caller]
 fn assert_passed(out: Output, what: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
         "{what} unit tests failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+        stderr,
     );
+    // Without verbosity a script prints only its `OK (skipped=N)` total.
+    for skipped in stderr.lines().filter(|line| line.contains("skipped")) {
+        eprintln!("{what}: {skipped}");
+    }
 }
 
 /// The test imports `agent-ns.py`, so a syntax error in it fails here too.

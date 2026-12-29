@@ -44,14 +44,26 @@ Boots image `${IMAGE_REF}` (built from `${MONOREPO_SHA}`).
 
 ## Licenses & source
 
-This release bundles:
+Saturn is MIT licensed. This release also bundles:
 
-- **libkrun** `${LIBKRUN_REF}` — Apache-2.0. Source: https://github.com/containers/libkrun/tree/${LIBKRUN_REF} (macOS includes the patch at `share/licenses/libkrun/libkrun-pl031-realtime.patch` inside the bundle).
-- **libkrunfw** `${LIBKRUNFW_VERSION}` — GPL-2.0-only (packages the Linux kernel as a library). Complete corresponding source: https://github.com/libkrun/libkrunfw/tree/v${LIBKRUNFW_VERSION} (kernel tarball + config referenced by its Makefile).
-- **mkfs.ext4** from e2fsprogs `${E2FSPROGS_VERSION}` — GPL-2.0. Source: the Ubuntu 22.04 `e2fsprogs` source package.
-- **Caddy** `${CADDY_VERSION}` (native bundles) — Apache-2.0. Source: https://github.com/caddyserver/caddy/tree/v${CADDY_VERSION}
+- **libkrun** `${LIBKRUN_REF}` (launchers) — Apache-2.0. Source: https://github.com/containers/libkrun/tree/${LIBKRUN_REF} (macOS includes the patch at `share/licenses/libkrun/libkrun-pl031-realtime.patch` inside the bundle).
+- **libkrunfw** `${LIBKRUNFW_VERSION}` (launchers) — LGPL-2.1-only, containing the Linux kernel (GPL-2.0-only). Complete corresponding source: https://github.com/libkrun/libkrunfw/tree/v${LIBKRUNFW_VERSION} (kernel tarball + config referenced by its Makefile).
+- **glibc** (launchers) — LGPL-2.1-or-later, linked statically into the guest init that libkrun embeds. `licenses/MANIFEST.txt` in each launcher links the source of the exact version: Ubuntu 22.04's on Linux, Debian 12's on macOS.
+- **passt** `${PASST_VERSION}` (Linux launcher) — GPL-2.0-or-later and BSD-3-Clause. Source: ${PASST_SNAPSHOT_URL}
+- **gvproxy** `${GVPROXY_VERSION}` (macOS launcher) — Apache-2.0. Source: https://github.com/containers/gvisor-tap-vsock/tree/${GVPROXY_VERSION}. `licenses/gvproxy/THIRD-PARTY-NOTICES.txt` covers its Go modules.
+- **mkfs.ext4, e2fsck, resize2fs** from e2fsprogs — GPL-2.0, libraries LGPL-2.0 and MIT. Linux `${E2FSPROGS_VERSION}`, source: https://launchpad.net/ubuntu/+source/e2fsprogs/${E2FSPROGS_VERSION}. macOS `${MAC_E2FSPROGS_VERSION}`, source: ${E2FSPROGS_URL}
+- **Linux desktop window** (Linux launcher): WebKitGTK, GTK, GStreamer and glibc (LGPL), Mesa (MIT), bubblewrap (LGPL), xdg-dbus-proxy (LGPL) and their dependencies, from Ubuntu 22.04 packages. `usr/share/licenses/desktop/` holds the license of each package and `sources.txt`, which links the exact source of each one.
+- **AppImage runtime** `${TYPE2_RUNTIME_VERSION}` (AppImage only) — MIT, statically linking libfuse (LGPL-2.1), squashfuse, zstd, zlib and musl. Source and build scripts: https://github.com/AppImage/type2-runtime/tree/${TYPE2_RUNTIME_VERSION}
+- **Caddy** `${CADDY_VERSION}` (native bundles) — Apache-2.0. Source: https://github.com/caddyserver/caddy/tree/v${CADDY_VERSION}. `licenses/caddy-THIRD-PARTY-NOTICES.txt` covers its Go modules.
+- **Rust crates** (every binary and the web client) — permissive licenses, plus `option-ext` and, in the container image, `colored` under MPL-2.0. `THIRD-PARTY-NOTICES.txt` lists each crate with its license and repository; `rust-std-COPYRIGHT.html` covers the Rust standard library.
+- **Icons** (web client) — MIT and Apache-2.0, credited in `licenses/icon-credits.md` (native bundles).
 
 License texts ship inside the bundles under `usr/share/licenses/` (Linux launcher),
-`share/licenses/` (macOS launcher) and `licenses/` (native). A copy of any
-bundled GPL component's complete corresponding source is also available on
-written request to zer0dot.dev@gmail.com for three years from this release.
+`share/licenses/` (macOS launcher) and `licenses/` (native bundles). The container
+image, with Caddy, RTK (Apache-2.0) and the GitHub CLI (MIT) inside, keeps them in
+`/usr/share/licenses/saturn`, and those of its Ubuntu and Node.js packages in
+`/usr/share/doc`.
+
+**Written offer:** for three years from this release, anyone can get the complete
+corresponding source of any GPL or LGPL component in it, for no more than the cost
+of sending it. Write to zer0dot.dev@gmail.com and name the version.

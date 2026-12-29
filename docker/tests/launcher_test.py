@@ -18,6 +18,7 @@ import stat
 from types import SimpleNamespace
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -280,6 +281,11 @@ class ProcessIdentityProbe(unittest.TestCase):
         self.assertIn("'tap0' not in {name for _, name in socket.if_nameindex()}", inspect.getsource(probe.main))
 
 
+# In CI these tests run regardless, so a Python without pidfd fails them.
+needs_pidfd = unittest.skipUnless(hasattr(os, 'pidfd_open') or 'CI' in os.environ,
+                                  f'{sys.executable} has no pidfd support')
+
+
 class CorePid1HandleAudit(unittest.TestCase):
     def mocks(self, stack, *, root=20, cwd=20, descriptors=('0', '1', '2'),
               start=100, final_start=100, tty=0, dead=False, safe_stdio=True):
@@ -298,12 +304,14 @@ class CorePid1HandleAudit(unittest.TestCase):
         stack.enter_context(mock.patch.object(probe.select, 'select', return_value=([6] if dead else [], [], [])))
         return stack.enter_context(mock.patch.object(probe.os, 'close'))
 
+    @needs_pidfd
     def test_core_positive_audit_pins_kernel_identity_and_only_null_stdio(self):
         with ExitStack() as stack:
             closed = self.mocks(stack)
             probe.check_worker_init_handles({'pid': 123, 'start_time': 100})
         self.assertEqual(closed.call_args_list, [mock.call(6), mock.call(7), mock.call(8)])
 
+    @needs_pidfd
     def test_core_positive_audit_rejects_stale_dead_core_roots_and_outer_handles(self):
         for options in ({'start': 99}, {'final_start': 101}, {'dead': True}, {'tty': 1},
                         {'cwd': 21}, {'root': 99, 'cwd': 99}, {'descriptors': ('0', '1', '2', '3')},

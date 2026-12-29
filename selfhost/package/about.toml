@@ -1,0 +1,27 @@
+# cargo-about (https://crates.io/crates/cargo-about): licenses a shipped crate
+# may use, preferred first. third-party-notices.sh fails on any other.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "BSL-1.0",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+workarounds = ["chrono", "ring", "rustix"]
+
+[aws-lc-sys]
+accepted = ["OpenSSL"]
+
+[colored]
+accepted = ["MPL-2.0"]
+
+[option-ext]
+accepted = ["MPL-2.0"]

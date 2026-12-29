@@ -258,7 +258,10 @@ mod tests {
     #[test]
     fn sources_reject_trusted_ancestors_hardlinks_and_sockets() {
         use std::os::unix::net::UnixListener;
-        let root = scratch();
+        // Not `scratch()`: a deep TMPDIR overflows the socket path cap.
+        let root = PathBuf::from(format!("/tmp/saturn-mounts-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let trusted = root.join("core");
         let share = root.join("share");
         std::fs::create_dir_all(&trusted).unwrap();
@@ -271,8 +274,9 @@ mod tests {
         std::fs::remove_file(share.join("alias")).unwrap();
         let _socket = UnixListener::bind(share.join("docker.sock")).unwrap();
         assert!(validate_sources(&[m.clone()], std::slice::from_ref(&trusted)).is_err());
-        m.host = root;
+        m.host = root.clone();
         assert!(validate_sources(&[m], &[trusted]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

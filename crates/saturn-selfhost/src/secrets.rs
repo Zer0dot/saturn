@@ -111,7 +111,7 @@ impl std::fmt::Debug for Secrets {
     }
 }
 
-fn random_hex32() -> Result<String> {
+pub(crate) fn random_hex32() -> Result<String> {
     let mut buf = [0u8; 32];
     // getrandom 0.4: `fill` draws from the OS CSPRNG. Errors only on a broken
     // platform RNG, which we surface rather than fall back to anything weaker.

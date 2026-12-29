@@ -7,7 +7,7 @@ Rules for every Rust test in this repo. Reviewers block on violations.
   HTTP responses. Never assert on source or prompt text (`include_str!` of a
   `.rs` file, substring checks on code). Ordering/atomicity invariants get a
   witness test instead (inject a failure, observe what survived).
-- Name tests by domain behaviour (`priority_signal_fires_before_publication`),
+- Name tests by domain behaviour (`priority_signal_fires_before_message_publication`),
   and put them in the matching `saturn/tests/<domain>/` directory.
 
 ## Shared kit
@@ -58,6 +58,14 @@ Parser, protocol or dispatcher/callback changes extend the model test
 - `.github/workflows/mutants.yml`: weekly cargo-mutants on scoped modules, only
   code changed since its last green run, capped at 2 hours.
 - Surviving mutants and fuzz crashes become issues, not PR gates.
+
+## Tests that need a tool
+- Print `skipping: <reason>` and return, so a contributor without the tool still
+  gets a green run. List the tool in [CONTRIBUTING.md](CONTRIBUTING.md#test-prerequisites).
+- CI must not skip: fail there instead, by `CI` or a `SATURN_REQUIRE_*` variable
+  the job sets (`pinned_caddy` in `saturn/tests/operator_caddy.rs`).
+- Wait for a released file lock instead of asserting it is free at once. A child
+  that a parallel test forks holds a copy until its exec.
 
 ## Flakes and ignored tests
 - Fix in the same PR, or `#[ignore = "flaky: #<issue>"]` with an issue filed.

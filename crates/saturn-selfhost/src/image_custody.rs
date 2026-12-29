@@ -356,6 +356,7 @@ pub fn lock_for_removal(path: &Path) -> Result<Option<(File, Option<File>)>> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
 
     struct Scratch(PathBuf);
 
@@ -385,6 +386,26 @@ mod tests {
             .unwrap()
     }
 
+    fn is_busy(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    }
+
+    /// Retries a released lock or lease: a child forked by a parallel test
+    /// holds copies of our descriptors until its exec closes them.
+    fn once_released<T>(attempt: impl Fn() -> Result<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match attempt() {
+                Err(error) if is_busy(&error) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     #[test]
     fn fresh_image_is_formatted_then_reopened_under_custody() {
         let path = Scratch::new();
@@ -396,7 +417,7 @@ mod tests {
         file.read_exact(&mut magic).unwrap();
         assert_eq!(magic, [0x53, 0xef]);
         drop(image);
-        assert!(boot(&path.0, Some(1)).is_ok());
+        once_released(|| boot(&path.0, Some(1)));
     }
 
     #[test]
@@ -411,8 +432,8 @@ mod tests {
         assert!(adopt(&path.0).is_err());
         assert!(!path.0.join(IMAGE).exists());
         drop(writer);
-        adopt(&path.0).unwrap();
-        let snapshot = boot(&path.0, None).unwrap();
+        once_released(|| adopt(&path.0));
+        let snapshot = once_released(|| boot(&path.0, None));
         assert!(snapshot.volume.starts_with("v1:legacy:"));
         let mut copy = File::open(snapshot.attach_path()).unwrap();
         let old = fs::metadata(&original).unwrap();
@@ -427,7 +448,7 @@ mod tests {
         assert!(boot(&path.0, None).is_err());
         assert!(lock_for_removal(&path.0).is_err());
         drop(snapshot);
-        assert!(boot(&path.0, None).is_ok());
+        once_released(|| boot(&path.0, None));
     }
 
     #[test]
@@ -445,7 +466,7 @@ mod tests {
         create_private(&abandoned.join(IMAGE))
             .write_all(b"abandoned bytes")
             .unwrap();
-        adopt(&path.0).unwrap();
+        once_released(|| adopt(&path.0));
         assert!(!abandoned.exists());
         assert_eq!(fs::read(&original).unwrap(), b"original bytes");
         assert_eq!(fs::read(path.0.join(IMAGE)).unwrap(), b"original bytes");
@@ -456,8 +477,8 @@ mod tests {
     fn nuke_stage_cleanup_uses_only_the_locked_volumes_identity() {
         let path = Scratch::new();
         create_private(&path.0.join(LEGACY));
-        adopt(&path.0).unwrap();
-        let image = boot(&path.0, None).unwrap();
+        once_released(|| adopt(&path.0));
+        let image = once_released(|| boot(&path.0, None));
         let run = path.0.join("run");
         let own = image.stage_path(&run).unwrap();
         let sibling = run.join(format!("boot-volume-{}", nonce().unwrap()));
@@ -466,7 +487,7 @@ mod tests {
             crate::bootenv::stage(dir, &[("KEY".into(), "private-test-data".into())]).unwrap();
         }
         drop(image);
-        let (_dir, image) = lock_for_removal(&path.0).unwrap().unwrap();
+        let (_dir, image) = once_released(|| lock_for_removal(&path.0)).unwrap();
         cleanup_for_removal(&run, image.as_ref()).unwrap();
         assert!(!own.exists());
         assert!(sibling.join("env.sh").is_file());
@@ -476,8 +497,8 @@ mod tests {
     fn guest_attach_path_stays_on_the_locked_inode() {
         let path = Scratch::new();
         create_private(&path.0.join(LEGACY));
-        adopt(&path.0).unwrap();
-        let image = boot(&path.0, None).unwrap();
+        once_released(|| adopt(&path.0));
+        let image = once_released(|| boot(&path.0, None));
         image.file.set_len(1 << 30).unwrap();
         let attached = fs::metadata(image.attach_path()).unwrap();
         fs::rename(path.0.join(IMAGE), path.0.join("moved")).unwrap();

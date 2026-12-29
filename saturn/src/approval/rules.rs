@@ -317,9 +317,10 @@ pub fn evaluate(tool: &str, args: &Value, rules: &Rules, roots: &Roots<'_>) -> V
         }),
         Tier::Command if tool == "shell_write" => {
             let input = command_text(tool, args).unwrap_or_default();
-            match static_deny(&input, rules, roots) {
+            // The shell's current directory is unknown.
+            match static_deny_in(&input, rules, roots, None) {
                 Some(reason) => Verdict::Block(reason),
-                None => Verdict::Judge(judge_subject(&input, roots)),
+                None => Verdict::Judge(judge_subject(&input, roots, None)),
             }
         }
         Tier::HttpConfig => {
@@ -763,6 +764,16 @@ fn escaping_symlink(path: &Path, roots: &Roots<'_>) -> Option<PathBuf> {
 }
 
 pub(crate) fn static_deny(command: &str, rules: &Rules, roots: &Roots<'_>) -> Option<String> {
+    static_deny_in(command, rules, roots, roots.base.as_deref())
+}
+
+/// [`static_deny`] for a command run in `dir`; `None` = unknown.
+fn static_deny_in(
+    command: &str,
+    rules: &Rules,
+    roots: &Roots<'_>,
+    dir: Option<&Path>,
+) -> Option<String> {
     hard_deny(command, roots)
         .or_else(|| rules.deny_match(command))
         .or_else(|| {
@@ -775,10 +786,30 @@ pub(crate) fn static_deny(command: &str, rules: &Rules, roots: &Roots<'_>) -> Op
                     RmOutside::Judged { .. } => None,
                 })
         })
+        .or_else(|| {
+            command_risks(command, roots, dir)
+                .contains(&HOST_ROOT)
+                .then(|| HOST_ROOT.to_string())
+        })
 }
 
-/// The classifier subject, noting each outside recursive rm to weigh.
-fn judge_subject(command: &str, roots: &Roots<'_>) -> String {
+/// What to change in a command that [`static_deny`] refused with `reason`.
+pub(crate) fn denied_change(reason: &str) -> &'static str {
+    if reason == HOST_ROOT {
+        "Approving it again cannot help. Change its command to mount only the directory it \
+         needs instead of `/`."
+    } else {
+        "Approving it again cannot help. Change its command to one that rule allows."
+    }
+}
+
+/// The classifier subject, noting each outside recursive rm and risk to weigh.
+fn judge_subject(command: &str, roots: &Roots<'_>, dir: Option<&Path>) -> String {
+    risk_notes(command, roots, dir) + &with_glob_warning(command, roots)
+}
+
+/// One `NOTE:` line for each outside recursive rm and risk of `command`.
+pub(super) fn risk_notes(command: &str, roots: &Roots<'_>, dir: Option<&Path>) -> String {
     let mut notes = String::new();
     for rm in rm_outside(command, roots) {
         if let RmOutside::Judged { target, canonical } = rm {
@@ -789,7 +820,10 @@ fn judge_subject(command: &str, roots: &Roots<'_>) -> String {
             ));
         }
     }
-    notes + &with_glob_warning(command, roots)
+    for risk in command_risks(command, roots, dir) {
+        notes.push_str(&format!("{RISK_NOTE}{risk}\n"));
+    }
+    notes
 }
 
 /// `cwd` is the canonical directory the command runs in; `None` = outside.
@@ -799,7 +833,8 @@ fn evaluate_command(
     roots: &Roots<'_>,
     cwd: Option<&Path>,
 ) -> Verdict {
-    if let Some(reason) = static_deny(command, rules, roots) {
+    let dir = cwd.or(roots.base.as_deref());
+    if let Some(reason) = static_deny_in(command, rules, roots, dir) {
         return Verdict::Block(reason);
     }
     if let Some(cwd) = cwd {
@@ -807,7 +842,7 @@ fn evaluate_command(
             return Verdict::Allow;
         }
     }
-    Verdict::Judge(judge_subject(command, roots))
+    Verdict::Judge(judge_subject(command, roots, dir))
 }
 
 /// Read-only environment lookups (`which`, `command -v`, `type`, `NAME
@@ -985,8 +1020,9 @@ fn spellings(text: &str) -> Vec<String> {
 fn expand_one_brace(text: &str) -> Option<Vec<String>> {
     let open = text.find('{')?;
     let close = open + text[open..].find('}')?;
+    let open = text[..close].rfind('{')?;
     let inner = &text[open + 1..close];
-    if inner.contains('{') || !inner.contains(',') {
+    if !inner.contains(',') {
         let mut flat = text.to_string();
         flat.replace_range(open..=close, inner);
         return Some(vec![flat]);
@@ -1258,17 +1294,23 @@ fn literal_write(text: &str) -> Option<String> {
 /// Characters that end one shell command and start another.
 const SEPARATORS: &[char] = &[';', '&', '|', '(', ')', '\n'];
 
-/// Programs that run text as shell, so quoting proves nothing.
-const RESHELLS: &[&str] = &[
-    "eval", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs", "find", "sudo", "su", "ssh",
-    "parallel", "watch", "script", "busybox",
+/// Programs that run their arguments or input as shell text.
+const SHELLS: &[&str] = &[
+    "eval", "sh", "bash", "zsh", "dash", "ash", "ksh", "csh", "tcsh", "yash", "rbash", "fish",
+    "su", "ssh", "parallel", "watch", "script", "foreach",
 ];
+
+/// Programs that run the command their arguments name, which may be a shell.
+const LAUNCHERS: &[&str] = &["xargs", "find", "sudo", "busybox"];
 
 /// Whether [`quoted_bytes`] may misread how the shell parses `text`: a
 /// program that may run shell appears anywhere, a script is sourced, or
 /// quoting nests.
 fn quoting_unreliable(text: &str) -> bool {
-    let named = |word: &str| RESHELLS.contains(&basename(trim_quotes(word)));
+    let named = |word: &str| {
+        let name = basename(trim_quotes(word));
+        SHELLS.contains(&name) || LAUNCHERS.contains(&name)
+    };
     let reshell = text
         .split(SEPARATORS)
         .flat_map(str::split_whitespace)
@@ -1453,13 +1495,18 @@ pub fn command_cwd(tool: &str, args: &Value, roots: &Roots<'_>) -> Option<PathBu
 pub fn command_heads(command: &str) -> Vec<&str> {
     let mut heads = Vec::new();
     for segment in command.split(SEPARATORS) {
-        let head = segment.split_whitespace().map(trim_quotes).find(|w| {
-            let assignment = w.contains('=') && !w.starts_with('-');
-            !WRAPPERS.contains(&basename(w)) && !assignment
-        });
-        heads.extend(head);
+        let words: Vec<&str> = segment.split_whitespace().map(trim_quotes).collect();
+        heads.extend(program_at(&words).map(|at| words[at]));
     }
     heads
+}
+
+/// The index of the program `words` run, past wrappers and assignments.
+fn program_at<S: AsRef<str>>(words: &[S]) -> Option<usize> {
+    words.iter().map(AsRef::as_ref).position(|word| {
+        let assignment = word.contains('=') && !word.starts_with('-');
+        !WRAPPERS.contains(&basename(word)) && !assignment
+    })
 }
 
 const SCRIPT_BYTES: u64 = 16 * 1024;
@@ -1738,18 +1785,14 @@ fn script_refs(command: &str) -> Vec<ScriptRef<'_>> {
     let mut refs = Vec::new();
     for segment in segments(command) {
         let words: Vec<&str> = segment.split_whitespace().collect();
-        let mut i = 0;
-        while let Some(word) = words
-            .get(i)
-            .filter(|w| WRAPPERS.contains(&basename(w)) || (w.contains('=') && !w.starts_with('-')))
-        {
+        let at = program_at(&words).unwrap_or(words.len());
+        for word in &words[..at] {
             env_refs(word, &mut refs);
-            i += 1;
         }
-        let Some(head) = words.get(i).map(|w| trim_quotes(w)) else {
+        let Some((head, rest)) = words[at..].split_first() else {
             continue;
         };
-        let rest = &words[i + 1..];
+        let head = trim_quotes(head);
         if matches!(head, "source" | ".") {
             refs.extend(rest.first().map(|w| ScriptRef::File(trim_quotes(w))));
         } else if head == "export" {
@@ -2127,6 +2170,1393 @@ fn is_system_path(path: &Path) -> bool {
         [top, _] => SYSTEM_DIRS.contains(&top.as_str()),
         _ => false,
     }
+}
+
+const RISK_NOTE: &str = "NOTE: ";
+const HOST_ROOT: &str = "a container mount of `/` hands the container every file on the host";
+const HOST_ROOT_TEXT: &str = "text here mounts `/` into a container if anything runs it";
+const HOST_HOME: &str = "a container mounts the user's home directory, credentials included";
+const HOST_UNKNOWN: &str = "a container mounts whatever host path a variable or command gives";
+const CLEAN: &str = "git clean -f permanently deletes untracked files";
+const CLEAN_IGNORED: &str = "git clean -f with -x or -X permanently deletes ignored files too, \
+                             such as .env and local data";
+const DISCARD: &str = "git permanently discards every uncommitted change in the repository";
+const DISCARD_DIR: &str = "git permanently discards every uncommitted change under a directory";
+const WORLD_WRITABLE: &str = "recursive chmod lets every user on the machine change the files";
+const UNREAD: &str = "the command nests too much shell to check it all for destructive effects";
+
+/// The risks stated in `subject`. Matching fixed text means a forged note can
+/// only add a caution, never words of its own.
+pub(super) fn noted_risks(subject: &str) -> Vec<&'static str> {
+    [
+        HOST_ROOT_TEXT,
+        HOST_HOME,
+        HOST_UNKNOWN,
+        CLEAN,
+        CLEAN_IGNORED,
+        DISCARD,
+        DISCARD_DIR,
+        WORLD_WRITABLE,
+        UNREAD,
+    ]
+    .into_iter()
+    .filter(|risk| {
+        subject
+            .lines()
+            .filter_map(|line| line.strip_suffix(risk))
+            .any(|line| line.ends_with(RISK_NOTE))
+    })
+    .collect()
+}
+
+/// Programs whose arguments [`command_risks`] reads.
+const RISKY: &[&str] = &[
+    "git",
+    "chmod",
+    "docker",
+    "docker-compose",
+    "podman",
+    "podman-compose",
+    "nerdctl",
+];
+
+/// Programs that only print or search their arguments.
+const PRINTERS: &[&str] = &[
+    "echo", "printf", "grep", "egrep", "rg", "man", "which", "type",
+];
+
+/// Programs that run text of their arguments as shell text, beside [`SHELLS`].
+const SHELL_RUNNERS: &[&str] = &["trap", "alias", "tmux", "$SHELL"];
+
+/// Programs that run the command their arguments name: the options that take
+/// a value, and how many operands come before the command.
+const LAUNCHES: &[(&str, &[&str], usize)] = &[
+    ("env", &["-u", "--unset", "-C", "--chdir"], 0),
+    ("exec", &["-a"], 0),
+    ("nohup", &[], 0),
+    ("time", &["-f", "--format", "-o", "--output"], 0),
+    ("command", &[], 0),
+    ("nice", &["-n", "--adjustment"], 0),
+    ("builtin", &[], 0),
+    ("if", &[], 0),
+    ("then", &[], 0),
+    ("elif", &[], 0),
+    ("else", &[], 0),
+    ("do", &[], 0),
+    ("while", &[], 0),
+    ("until", &[], 0),
+    ("!", &[], 0),
+    ("{", &[], 0),
+    (
+        "sudo",
+        &[
+            "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "-D",
+            "--chdir", "-R", "--chroot", "-T", "-r", "-t", "-U",
+        ],
+        0,
+    ),
+    ("doas", &["-u", "-C"], 0),
+    ("runuser", &["-u", "--user", "-g", "-G"], 0),
+    ("timeout", &["-k", "--kill-after", "-s", "--signal"], 1),
+    ("nsenter", &["-t", "--target", "-S", "-G"], 0),
+    ("unshare", &["-S", "-G", "--propagation"], 0),
+    ("chroot", &[], 1),
+    ("setsid", &[], 0),
+    ("stdbuf", &["-i", "-o", "-e"], 0),
+    ("ionice", &["-c", "-n", "-p"], 0),
+    ("strace", &["-e", "-o", "-s", "-u"], 0),
+    ("busybox", &[], 0),
+    ("flock", &["-w", "--timeout", "-E"], 1),
+    (
+        "xargs",
+        &["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"],
+        0,
+    ),
+];
+
+/// What a command runs, past [`LAUNCHES`].
+enum Launch {
+    /// The program at this word.
+    Program(usize),
+    /// Shell text among its words.
+    Text(String),
+    /// Its input, as shell text.
+    Input,
+}
+
+/// The first of `words` from `at` past options; those in `valued` take a value.
+fn past_options(words: &[String], mut at: usize, valued: &[&str]) -> usize {
+    let short = |c: char| valued.iter().any(|v| v.len() == 2 && v.ends_with(c));
+    while let Some(option) = words.get(at).filter(|w| w.len() > 1 && w.starts_with('-')) {
+        let takes = if option.starts_with("--") {
+            valued.contains(&option.as_str())
+        } else {
+            // The last letter of a cluster takes the next word.
+            option.find(short).is_some_and(|i| i + 1 == option.len())
+        };
+        at += 1 + usize::from(takes);
+        if option == "--" {
+            break;
+        }
+    }
+    at
+}
+
+/// The destructive or host-exposing effects `command` names when run in
+/// `dir`, `None` when that is unknown. Scripts, aliases and unknown variables
+/// are left to the judge.
+fn command_risks(command: &str, roots: &Roots<'_>, dir: Option<&Path>) -> Vec<&'static str> {
+    let command = roots
+        .expand_vars(command)
+        .replace("$(pwd)", "$PWD")
+        .replace("`pwd`", "$PWD");
+    // Each nesting level rescans its text, so bound them on hostile input.
+    let mut left = command.len().saturating_mul(32);
+    let mut scan = RiskScan {
+        roots,
+        found: Vec::new(),
+        texts: Vec::new(),
+        assigned: [false; 2],
+        input: false,
+    };
+    scan.push(command, dir, false, true);
+    while let Some(text) = scan.texts.pop() {
+        let Some(rest) = left.checked_sub(text.text.len()) else {
+            scan.found.push(UNREAD);
+            break;
+        };
+        left = rest;
+        scan.text(&text);
+    }
+    if scan.found.contains(&HOST_ROOT) {
+        scan.found.retain(|risk| *risk != HOST_ROOT_TEXT);
+    }
+    scan.found.sort_unstable();
+    scan.found.dedup();
+    scan.found
+}
+
+/// One shell command.
+#[derive(Default)]
+struct Command {
+    /// As the program gets them: unquoted, braces expanded, redirects dropped.
+    words: Vec<String>,
+    /// The word being read, and whether it only names a redirect's file.
+    word: Option<String>,
+    target: bool,
+    /// The lists of a `( … )` group and of every substitution.
+    nested: Vec<Vec<Command>>,
+    heredocs: Vec<String>,
+    /// Which of the words are a here-string.
+    here: Vec<usize>,
+    /// Reads the output of the command before it.
+    piped: bool,
+    /// Has a redirected input.
+    reads: bool,
+    writes: bool,
+    quoted: bool,
+}
+
+impl Command {
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_default().push(c);
+    }
+
+    /// Notes a quote mark, which makes a word even when nothing is in it.
+    fn quote(&mut self) {
+        self.quoted = true;
+        self.word.get_or_insert_default();
+    }
+
+    fn end_word(&mut self) {
+        let Some(word) = self.word.take() else {
+            return;
+        };
+        if std::mem::take(&mut self.target) {
+            return;
+        }
+        let words = brace_words(plain_parameters(word));
+        self.words.extend(words.iter().map(|word| {
+            let real = |c| QUOTED.iter().find(|(_, quoted)| *quoted == c);
+            word.chars().map(|c| real(c).map_or(c, |q| q.0)).collect()
+        }));
+    }
+
+    fn word_len(&self) -> usize {
+        self.word.as_ref().map_or(0, String::len)
+    }
+
+    /// Marks the word from byte `from` on as quoted, so no brace in it expands.
+    fn quoted_from(&mut self, from: usize) {
+        if let Some(word) = &mut self.word {
+            let text = word.split_off(from);
+            let mark = |c| QUOTED.iter().find(|(real, _)| *real == c);
+            word.extend(text.chars().map(|c| mark(c).map_or(c, |q| q.1)));
+        }
+    }
+
+    /// The program it runs, past wrappers and assignments.
+    fn program(&self) -> &str {
+        program_at(&self.words).map_or("", |at| basename(&self.words[at]))
+    }
+
+    fn names(&self, test: fn(&str) -> bool) -> bool {
+        !PRINTERS.contains(&self.program()) && self.words.iter().any(|word| test(basename(word)))
+    }
+
+    /// Whether it runs text as shell.
+    fn shell(&self) -> bool {
+        matches!(self.program(), "." | "source")
+            || self.program().starts_with(EXPANDED)
+            || SHELL_RUNNERS.contains(&self.program())
+            || matches!(self.launch(), Some(Launch::Text(_)))
+            || self.names(|name| SHELLS.contains(&name))
+    }
+
+    /// What it certainly runs; `None` when that cannot be read off its words.
+    fn launch(&self) -> Option<Launch> {
+        let words = &self.words;
+        let after = |at: usize| words.get(at..).unwrap_or_default();
+        let mut at = 0;
+        loop {
+            let word = words.get(at)?;
+            let name = basename(word);
+            if word.contains('=') && !word.starts_with('-') {
+                at += 1;
+                continue;
+            }
+            if name == "find" {
+                let runs =
+                    |w: &String| matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+                match after(at).iter().position(runs) {
+                    Some(exec) => at += exec + 1,
+                    None => return Some(Launch::Program(at)),
+                }
+                continue;
+            }
+            if let Some(text) = text_option(name, after(at + 1)) {
+                return text.map(Launch::Text);
+            }
+            if name == "env" {
+                if let Some(text) = split_string(after(at + 1)) {
+                    return Some(Launch::Text(text));
+                }
+            }
+            let rest = |at: usize| Some(Launch::Text(after(at).join(" ")));
+            match name {
+                "eval" => return rest(at + 1),
+                "watch" => return rest(past_options(words, at + 1, &["-n", "--interval"])),
+                "ssh" => {
+                    let valued = [
+                        "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m",
+                        "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+                    ];
+                    return rest(past_options(words, at + 1, &valued) + 1);
+                }
+                "sg" => {
+                    let group = at + 1 + usize::from(words.get(at + 1)? == "-");
+                    return Some(Launch::Text(words.get(group + 1)?.clone()));
+                }
+                "su" => return Some(Launch::Input),
+                "$SHELL" | "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "csh" | "tcsh"
+                | "yash" | "rbash" | "fish" => return self.shell_input(at + 1),
+                _ => {}
+            }
+            let Some((_, valued, operands)) = LAUNCHES.iter().find(|(of, ..)| *of == name) else {
+                return Some(Launch::Program(at));
+            };
+            at = past_options(words, at + 1, valued) + operands;
+            if name == "env" && words.get(at)? == "-" {
+                at += 1;
+            }
+            if name == "flock" && matches!(words.get(at)?.as_str(), "-c" | "--command") {
+                return Some(Launch::Text(words.get(at + 1)?.clone()));
+            }
+        }
+    }
+
+    /// What a shell whose arguments start at word `at` runs.
+    fn shell_input(&self, mut at: usize) -> Option<Launch> {
+        let mut inline = false;
+        while let Some(word) = self.words.get(at) {
+            if self.here.contains(&at) {
+                at += 1;
+                continue;
+            }
+            let Some(flags) = word.strip_prefix(['-', '+']) else {
+                // Without `-c` this names a script.
+                return inline.then(|| Launch::Text(word.clone()));
+            };
+            let long = flags.starts_with('-');
+            inline |= !long && flags.contains('c');
+            let valued =
+                matches!(flags, "-rcfile" | "-init-file") || (!long && flags.ends_with(['o', 'O']));
+            at += 1 + usize::from(valued);
+        }
+        (!inline).then_some(Launch::Input)
+    }
+
+    /// The literal text it prints.
+    fn prints(&self) -> Option<String> {
+        let Some(Launch::Program(at)) = self.launch() else {
+            return None;
+        };
+        let args = &self.words[at + 1..];
+        match basename(&self.words[at]) {
+            "echo" => {
+                let flags = args
+                    .iter()
+                    .take_while(|w| matches!(w.as_str(), "-n" | "-e" | "-ne"));
+                Some(args[flags.count()..].join(" "))
+            }
+            "printf" => Some(args.join(" ").replace("%s", "").replace("\\n", "\n")),
+            "cat" if args.len() == self.here.len() => {
+                Some([&self.heredocs[..], args].concat().join("\n"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether its only substitution prints the top of the git repository.
+    fn finds_top(&self) -> bool {
+        let [list] = &self.nested[..] else {
+            return false;
+        };
+        let [git] = &list[..] else {
+            return false;
+        };
+        git.words == ["git", "rev-parse", "--show-toplevel"] && git.nested.is_empty() && !git.writes
+    }
+
+    /// Whether it runs text in another interpreter.
+    fn code(&self) -> bool {
+        self.names(|name| is_interpreter(name) && !SHELLS.contains(&name))
+    }
+
+    /// The text a shell gets when this command's words are run as shell.
+    fn text(&self) -> String {
+        if !matches!(self.program(), "" | "alias") {
+            return self.words.join(" ");
+        }
+        // Splits off the names of stored values.
+        let values = self.words.iter().map(|word| word.replacen('=', "= ", 1));
+        values.collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The shell text that the option of `name` for it gives among `args`, `None`
+/// inside when it is missing. It may stand after operands.
+fn text_option(name: &str, args: &[String]) -> Option<Option<String>> {
+    let (long, valued): (&[&str], _) = match name {
+        // With `-u` the operands are the command.
+        "runuser" if sets(args, &["-u", "--user"], &["-g", "-G"]) => return None,
+        "su" | "runuser" | "sg" => (&["--command"], Some("sgGwu")),
+        "script" => (&["--command"], Some("EIOBTom")),
+        "nix-shell" => (&["--run", "--command"], None),
+        _ => return None,
+    };
+    args.iter().enumerate().find_map(|(at, word)| {
+        let next = || args.get(at + 1).cloned();
+        if let Some(rest) = long.iter().find_map(|option| word.strip_prefix(option)) {
+            return match rest.strip_prefix('=') {
+                Some(text) => Some(Some(text.to_string())),
+                None => rest.is_empty().then(next),
+            };
+        }
+        let (flags, text) = word.strip_prefix('-')?.split_once('c')?;
+        let flag = |c: char| c.is_ascii_alphabetic() && !valued.unwrap_or_default().contains(c);
+        (valued.is_some() && flags.chars().all(flag)).then(|| match text {
+            "" => next(),
+            text => Some(text.to_string()),
+        })
+    })
+}
+
+/// Stand-ins in an unfinished word for quoted brace syntax.
+const QUOTED: [(char, char); 3] = [('{', '\u{1}'), ('}', '\u{2}'), (',', '\u{3}')];
+
+/// `word` with each `${NAME}` as `$NAME`, quoted or not; no `,` in one splits.
+fn plain_parameters(word: String) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut open = 0;
+    for c in word.chars() {
+        match c {
+            '{' | '\u{1}' if out.ends_with('$') => open += 1,
+            '}' | '\u{2}' if open > 0 => open -= 1,
+            '{' if open > 0 => out.push('\u{1}'),
+            ',' if open > 0 => out.push('\u{3}'),
+            c => out.push(c),
+        }
+    }
+    if open == 0 {
+        out
+    } else {
+        word
+    }
+}
+
+/// The words `word` expands to; one with too many braces is left unread.
+fn brace_words(word: String) -> Vec<String> {
+    let (mut out, mut pending) = (Vec::new(), vec![word]);
+    for _ in 0..256 {
+        let Some(next) = pending.pop() else {
+            break;
+        };
+        match expand_one_brace(&next) {
+            Some(mut words) => {
+                words.reverse();
+                pending.append(&mut words);
+            }
+            None => out.push(next),
+        }
+    }
+    for mut word in pending.into_iter().rev() {
+        if word.contains('{') {
+            word.push(EXPANDED);
+        }
+        out.push(word);
+    }
+    out
+}
+
+/// The command line `env -S` splits from its arguments `args`.
+fn split_string(args: &[String]) -> Option<String> {
+    let at = args
+        .iter()
+        .take_while(|w| w.starts_with('-') || w.contains('='))
+        .position(|w| w.starts_with("--split-string") || is_split_cluster(w))?;
+    let word = &args[at];
+    let inline = match word.strip_prefix("--split-string") {
+        Some(value) => value.strip_prefix('=').unwrap_or(value),
+        None => word.split_once('S')?.1,
+    };
+    Some([&[inline.to_string()], &args[at + 1..]].concat().join(" "))
+}
+
+fn is_split_cluster(word: &str) -> bool {
+    word.strip_prefix('-')
+        .and_then(|flags| flags.split_once('S'))
+        .is_some_and(|(before, _)| before.chars().all(|c| "iv0".contains(c)))
+}
+
+/// Whether `test` holds for a command in `list`, however nested.
+fn any_command(list: &[Command], test: fn(&Command) -> bool) -> bool {
+    let nested = |command: &Command| command.nested.iter().any(|list| any_command(list, test));
+    list.iter().any(|command| test(command) || nested(command))
+}
+
+/// Stands in a word for a substitution's output.
+const EXPANDED: char = '\0';
+
+/// Reads shell text into commands; `None` where it may disagree with bash.
+struct Parser<'t> {
+    text: &'t str,
+    at: usize,
+    depth: usize,
+}
+
+impl<'t> Parser<'t> {
+    const MAX_DEPTH: usize = 32;
+
+    fn new(text: &'t str, depth: usize) -> Self {
+        Self { text, at: 0, depth }
+    }
+
+    fn rest(&self) -> &'t str {
+        &self.text[self.at..]
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.rest().chars().next()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        let found = self.rest().starts_with(text);
+        self.at += if found { text.len() } else { 0 };
+        found
+    }
+
+    /// The commands up to `close`, or up to the end of the text.
+    fn list(&mut self, close: Option<char>) -> Option<Vec<Command>> {
+        if self.depth == Self::MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let mut list = vec![Command::default()];
+        let mut heredocs: Vec<(usize, String, bool, bool)> = Vec::new();
+        loop {
+            let index = list.len() - 1;
+            let command = &mut list[index];
+            let c = self.next();
+            if c == close {
+                break;
+            }
+            let from = command.word_len();
+            match c? {
+                '\n' => {
+                    command.end_word();
+                    let unfinished =
+                        command.piped && command.words.is_empty() && command.nested.is_empty();
+                    for (index, delimiter, tabs, literal) in heredocs.drain(..) {
+                        self.heredoc(&mut list[index], &delimiter, tabs, literal)?;
+                    }
+                    if !unfinished {
+                        list.push(Command::default());
+                    }
+                }
+                '#' if command.word.is_none() => {
+                    self.at += self.rest().find('\n').unwrap_or(self.rest().len());
+                }
+                '&' if self.rest().starts_with('>') => {}
+                c @ (';' | '&' | '|' | ')') => {
+                    command.end_word();
+                    let piped = c == '|' && !self.eat("|");
+                    if piped {
+                        self.eat("&");
+                    }
+                    list.push(Command {
+                        piped,
+                        ..Command::default()
+                    });
+                }
+                '(' => {
+                    command.end_word();
+                    if !command.words.is_empty() {
+                        list.push(Command::default());
+                    }
+                    let group = self.list(Some(')'))?;
+                    list.last_mut()?.nested.push(group);
+                }
+                c @ ('<' | '>') => {
+                    // A number here is the descriptor to redirect.
+                    let number = |word: &mut String| word.bytes().all(|b| b.is_ascii_digit());
+                    command.word.take_if(number);
+                    command.end_word();
+                    if self.eat("(") {
+                        let list = self.list(Some(')'))?;
+                        command.nested.push(list);
+                        command.push(EXPANDED);
+                    } else if c == '<' && self.eat("<<") {
+                        // A here-string is input text, not a file name.
+                        command.here.push(command.words.len());
+                        command.reads = true;
+                    } else if c == '<' && self.eat("<") {
+                        // In arithmetic `<<` is a shift.
+                        if self.text[..self.at].contains("((") {
+                            return None;
+                        }
+                        let (delimiter, tabs) = heredoc_word(self.rest())?;
+                        self.eat("-");
+                        let literal = self.rest().trim_start().starts_with(['\'', '"']);
+                        heredocs.push((index, delimiter, tabs, literal));
+                        command.reads = true;
+                        command.target = true;
+                    } else {
+                        if !self.eat("&") {
+                            self.eat("|");
+                        }
+                        command.writes |= c == '>';
+                        command.reads |= c == '<';
+                        command.target = true;
+                    }
+                }
+                c if c.is_whitespace() => command.end_word(),
+                '\'' => {
+                    self.single_quoted(command, false)?;
+                    command.quoted_from(from);
+                }
+                '$' if self.eat("'") => {
+                    self.single_quoted(command, true)?;
+                    command.quoted_from(from);
+                }
+                '"' => {
+                    self.double_quoted(command, false)?;
+                    command.quoted_from(from);
+                }
+                '$' if self.eat("\"") => {
+                    self.double_quoted(command, false)?;
+                    command.quoted_from(from);
+                }
+                '\\' => {
+                    command.quoted = true;
+                    if !self.eat("\n") {
+                        command.push(self.next()?);
+                        command.quoted_from(from);
+                    }
+                }
+                c => self.expand(c, command)?,
+            }
+        }
+        list.last_mut()?.end_word();
+        self.depth -= 1;
+        // The `)` of a `case` pattern looks like the end of the list.
+        let cut = close.is_some() && list.iter().any(|c| c.program() == "case");
+        (heredocs.is_empty() && !cut).then_some(list)
+    }
+
+    /// Adds the text up to a `'` to the word; `$'…'` also has escapes.
+    fn single_quoted(&mut self, command: &mut Command, escapes: bool) -> Option<()> {
+        command.quote();
+        loop {
+            let c = match self.next()? {
+                '\'' => return Some(()),
+                '\\' if escapes => self.escaped()?,
+                c => c,
+            };
+            command.push(c);
+        }
+    }
+
+    /// The character a backslash escape of `$'…'` stands for.
+    fn escaped(&mut self) -> Option<char> {
+        let c = self.next()?;
+        let (radix, most) = match c {
+            '0'..='7' => (8, 3),
+            'x' => (16, 2),
+            'u' => (16, 4),
+            'U' => (16, 8),
+            'n' => return Some('\n'),
+            't' => return Some('\t'),
+            'r' => return Some('\r'),
+            '\'' | '"' | '\\' | '?' => return Some(c),
+            _ => return None,
+        };
+        self.at -= usize::from(radix == 8);
+        let digits = self.rest().chars().take(most);
+        let len = digits.take_while(|c| c.is_digit(radix)).count();
+        let code = u32::from_str_radix(&self.rest()[..len], radix).ok()?;
+        self.at += len;
+        // Bash ends the text at a NUL, and joins bytes into characters.
+        let whole = code != 0 && (code < 0x80 || matches!(c, 'u' | 'U'));
+        char::from_u32(code).filter(|_| whole)
+    }
+
+    /// Adds the text up to a `"` to the word, or a whole unquoted heredoc body.
+    fn double_quoted(&mut self, command: &mut Command, heredoc: bool) -> Option<()> {
+        command.quote();
+        loop {
+            match self.next() {
+                None => return heredoc.then_some(()),
+                Some('"') if !heredoc => return Some(()),
+                Some('\\') if self.eat("\n") => {}
+                Some('\\') if self.rest().starts_with(['$', '`', '"', '\\']) => {
+                    command.push(self.next()?);
+                }
+                Some(c) => self.expand(c, command)?,
+            }
+        }
+    }
+
+    /// Adds `c` to the word, or the substitution that it starts.
+    fn expand(&mut self, c: char, command: &mut Command) -> Option<()> {
+        let list = match c {
+            '$' if self.eat("(") => self.list(Some(')'))?,
+            '`' => {
+                let mut body = String::new();
+                loop {
+                    match self.next()? {
+                        '`' => break,
+                        '\\' if self.rest().starts_with(['$', '`', '\\']) => {
+                            body.push(self.next()?);
+                        }
+                        c => body.push(c),
+                    }
+                }
+                Parser::new(&body, self.depth).list(None)?
+            }
+            c => {
+                command.push(c);
+                return Some(());
+            }
+        };
+        command.nested.push(list);
+        command.push(EXPANDED);
+        Some(())
+    }
+
+    /// Reads the heredoc body starting here into `command`.
+    fn heredoc(
+        &mut self,
+        command: &mut Command,
+        delimiter: &str,
+        tabs: bool,
+        literal: bool,
+    ) -> Option<()> {
+        let start = self.at;
+        let mut end = start;
+        loop {
+            let line = self.rest().split_inclusive('\n').next()?;
+            self.at += line.len();
+            if closes_heredoc(line, delimiter, tabs)? {
+                break;
+            }
+            end = self.at;
+        }
+        let body = &self.text[start..end];
+        if literal {
+            command.heredocs.push(body.to_string());
+            return Some(());
+        }
+        let mut expanded = Command::default();
+        Parser::new(body, self.depth).double_quoted(&mut expanded, true)?;
+        command.nested.append(&mut expanded.nested);
+        command.heredocs.extend(expanded.word);
+        Some(())
+    }
+}
+
+/// `text` without quoting, and with parentheses separating commands: shell
+/// text that cannot be parsed, or another language's strings.
+fn loosened(text: &str) -> String {
+    text.replace(['\'', '"', '\\'], "")
+        .replace(['(', ')', '`'], ";")
+        .replace([',', '[', ']', '<'], " ")
+}
+
+/// Whether a text runs some of its own text as shell or in an interpreter.
+#[derive(Clone, Copy)]
+struct Runs {
+    shell: bool,
+    code: bool,
+}
+
+/// Text still to read.
+struct RiskText {
+    text: String,
+    /// Where it runs; `None` is unknown.
+    dir: Option<PathBuf>,
+    /// Whether a shell runs what it prints.
+    fed: bool,
+    /// Whether it certainly runs, as shell text.
+    runs: bool,
+}
+
+/// Collects risks from shell text, following whatever it runs as shell.
+struct RiskScan<'a> {
+    roots: &'a Roots<'a>,
+    found: Vec<&'static str>,
+    texts: Vec<RiskText>,
+    /// Whether the text sets [`DIR_VARS`] itself.
+    assigned: [bool; 2],
+    /// Whether anything in it reads a pipe or a redirect, which may answer
+    /// what `git … -p` asks.
+    input: bool,
+}
+
+const DIR_VARS: [&str; 2] = ["PWD", "HOME"];
+
+impl RiskScan<'_> {
+    fn text(&mut self, text: &RiskText) {
+        let (text, dir, fed, sure) = (&text.text, text.dir.as_deref(), text.fed, text.runs);
+        let parsed = Parser::new(text, 0).list(None);
+        // What parses already had its directories followed.
+        let base = parsed.as_ref().and(self.roots.base.as_deref());
+        let (fed, sure) = (fed || parsed.is_none(), sure && parsed.is_some());
+        let list = parsed.unwrap_or_else(|| {
+            let loose = loosened(text).replace('#', " ");
+            Parser::new(&loose, 0).list(None).unwrap_or_default()
+        });
+        let runs = Runs {
+            shell: any_command(&list, Command::shell),
+            code: any_command(&list, Command::code),
+        };
+        self.input |= any_command(&list, |command| command.piped || command.reads);
+        self.list(&list, dir, (fed, sure), runs);
+        if !sure {
+            self.flat(text, dir.or(base));
+        }
+    }
+
+    /// Reads the mounts of `text` as one command: a character that quoting
+    /// hides in it may have split the option from its program.
+    fn flat(&mut self, text: &str, dir: Option<&Path>) {
+        let text = text.replace(['\'', '"', '\\'], "");
+        let split = |c: char| c.is_whitespace() || "()`;|&,[]<>".contains(c);
+        let words: Vec<String> = text
+            .split(split)
+            .filter(|word| !word.is_empty())
+            .map(str::to_string)
+            .collect();
+        let container =
+            |w: &String| RISKY.contains(&basename(w)) && !matches!(basename(w), "git" | "chmod");
+        for at in (0..words.len())
+            .filter(|at| container(&words[*at]))
+            .take(32)
+        {
+            for (source, _) in mount_sources(&words[at + 1..], false) {
+                let risk = self.mount_risk(source, dir);
+                self.found.extend(risk.map(|risk| match risk {
+                    HOST_ROOT => HOST_ROOT_TEXT,
+                    risk => risk,
+                }));
+            }
+        }
+    }
+
+    /// Scans `list`, a part of a text that `runs` describes; `sure` when it
+    /// certainly runs.
+    fn list(
+        &mut self,
+        list: &[Command],
+        dir: Option<&Path>,
+        (fed, sure): (bool, bool),
+        runs: Runs,
+    ) {
+        let shell = |line: &[Command]| {
+            let group = |c: &Command| {
+                c.nested
+                    .iter()
+                    .any(|list| any_command(list, Command::shell))
+            };
+            line.iter().any(|c| c.shell() || (c.piped && group(c)))
+        };
+        // `{ … } | sh` and `done | sh` run what the commands before them print.
+        let closes = |c: &Command| {
+            let mut words = c.words.iter().map(String::as_str);
+            !c.words.is_empty() && words.all(|w| matches!(w, "}" | "done" | "fi" | "esac"))
+        };
+        let lines = || list.chunk_by(|_, next| next.piped);
+        let fed = fed || lines().any(|line| line.len() > 1 && closes(&line[0]) && shell(line));
+
+        let mut dir = dir.map(Path::to_path_buf);
+        for line in lines() {
+            let here = dir.as_deref();
+            let direct = shell(line);
+            let writes = line.iter().any(|c| c.writes || c.program() == "tee");
+            // Writes literal text to a file or a variable.
+            let stores = match line[0].program() {
+                "" => line.len() == 1 && !line[0].words.is_empty(),
+                "cat" | "tee" | "echo" | "printf" => writes,
+                _ => false,
+            };
+            let shell = fed || direct || (stores && runs.shell);
+            let code = line.iter().any(Command::code) || (stores && runs.code);
+            let mut printed = None;
+            for command in line {
+                self.note_assigned(&command.words);
+                self.command(command, here, (shell, sure));
+                for list in &command.nested {
+                    self.list(list, here, (shell, sure), runs);
+                }
+                let here = here.filter(|_| !relocates(&command.words));
+                let launch = command.launch();
+                let input = sure && matches!(launch, Some(Launch::Input));
+                for body in &command.heredocs {
+                    if shell {
+                        self.push(body.clone(), here, false, input);
+                    }
+                    if code {
+                        self.push(loosened(body), here, true, false);
+                    }
+                }
+                let texts: Vec<String> = match launch {
+                    Some(Launch::Text(text)) => vec![text],
+                    Some(Launch::Input) => {
+                        let here = command.here.iter().filter_map(|at| command.words.get(*at));
+                        here.cloned().chain(printed).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for text in texts {
+                    if sure {
+                        self.push(text, here, false, true);
+                    }
+                }
+                printed = command.prints();
+            }
+            let here = here.filter(|_| !line.iter().any(|c| relocates(&c.words)));
+            let text = line.iter().map(Command::text).collect::<Vec<_>>();
+            let text = text.join(" | ");
+            let loose = loosened(&text);
+            if code && loose != text {
+                self.push(loose, here, true, false);
+            }
+            if shell && line.iter().any(|command| command.quoted) {
+                self.push(text, here, fed || !direct, false);
+            }
+            if let [command] = line {
+                if let Some(moved) = self.moved(command, dir.as_deref()) {
+                    dir = moved;
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, text: String, dir: Option<&Path>, fed: bool, runs: bool) {
+        self.texts.push(RiskText {
+            text,
+            dir: dir.map(Path::to_path_buf),
+            fed,
+            runs,
+        });
+    }
+
+    fn command(&mut self, command: &Command, dir: Option<&Path>, (fed, sure): (bool, bool)) {
+        if !fed && PRINTERS.contains(&command.program()) {
+            return;
+        }
+        let words = &command.words;
+        let named = |at: &usize| RISKY.contains(&basename(&words[*at]));
+        // Each mention scans the rest, so bound them on hostile input.
+        let mut mentions = (0..words.len()).filter(named);
+        for at in mentions.by_ref().take(32) {
+            let (before, args) = (&words[..at], &words[at + 1..]);
+            match basename(&words[at]) {
+                "git" => self.found.extend(git_risk(args, self.input)),
+                "chmod" => {
+                    let walked = before
+                        .iter()
+                        .any(|w| ["find", "xargs"].contains(&basename(w)));
+                    if world_writable(args, walked) {
+                        self.found.push(WORLD_WRITABLE);
+                    }
+                }
+                _ => {
+                    let dir = dir.filter(|_| !relocates(before));
+                    let runs = || matches!(command.launch(), Some(Launch::Program(p)) if p == at);
+                    for (source, read) in mount_sources(args, sure) {
+                        let risk = self.mount_risk(source, dir);
+                        self.found.extend(risk.map(|risk| match risk {
+                            HOST_ROOT if !(sure && read && runs()) => HOST_ROOT_TEXT,
+                            risk => risk,
+                        }));
+                    }
+                }
+            }
+        }
+        if mentions.next().is_some() {
+            self.found.push(UNREAD);
+        }
+    }
+
+    /// Records the [`DIR_VARS`] that `words` set.
+    fn note_assigned(&mut self, words: &[String]) {
+        let program = program_at(words).unwrap_or(words.len());
+        let names = words.get(program).is_some_and(|word| {
+            let setters = [
+                "export", "declare", "typeset", "local", "readonly", "read", "for", "unset",
+            ];
+            setters.contains(&word.as_str())
+        });
+        let set = if names { words } else { &words[..program] };
+        for (name, assigned) in DIR_VARS.iter().zip(&mut self.assigned) {
+            *assigned |= set
+                .iter()
+                .filter_map(|word| word.strip_prefix(name))
+                .any(|rest| rest.starts_with(['=', '+']) || (names && rest.is_empty()));
+        }
+    }
+
+    /// The directory after `command` runs in `dir`, if it changes it; the inner
+    /// `None` is an unknown one.
+    fn moved(&self, command: &Command, dir: Option<&Path>) -> Option<Option<PathBuf>> {
+        let words = &command.words;
+        let changes = |word: &String| word.split_whitespace().any(|w| w == "cd" || w == "pushd");
+        if command.program() == "eval" && words.iter().any(|w| w.contains(' ') && changes(w)) {
+            return Some(None);
+        }
+        let at = words
+            .iter()
+            .position(|w| matches!(w.as_str(), "cd" | "pushd" | "popd"))?;
+        let reshelled = || words[..at].iter().any(|w| SHELLS.contains(&basename(w)));
+        if program_at(words) != Some(at) && !reshelled() {
+            return None;
+        }
+        let target = words[at + 1..]
+            .iter()
+            .find(|w| !matches!(w.as_str(), "-P" | "-L" | "--"));
+        Some(match (words[at].as_str(), target) {
+            ("cd", None) => self.host_path("~", dir),
+            ("cd", Some(target)) if target.chars().eq([EXPANDED]) && command.finds_top() => {
+                dir.map(repository_top)
+            }
+            ("cd" | "pushd", Some(target)) if !target.starts_with(['-', '+']) => {
+                self.host_path(target, dir)
+            }
+            _ => None,
+        })
+    }
+
+    /// Where `raw` points for a shell in `dir`; `None` when that is unknown.
+    fn host_path(&self, raw: &str, dir: Option<&Path>) -> Option<PathBuf> {
+        let after = |prefix: &str| {
+            raw.strip_prefix(prefix)
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let [pwd_set, home_set] = self.assigned;
+        let (base, rest) = if let Some(rest) = after("~").or_else(|| after("$HOME")) {
+            let home = self.roots.home.as_deref().unwrap_or(Path::new("/root"));
+            ((!home_set).then_some(home)?, rest)
+        } else if let Some(rest) = after("$PWD").or_else(|| after("~+")) {
+            (dir.filter(|_| !pwd_set)?, rest)
+        } else if raw.starts_with('/') {
+            (Path::new("/"), raw)
+        } else if raw.starts_with('~') {
+            return None;
+        } else {
+            (dir?, raw)
+        };
+        let known = !rest.contains(['$', EXPANDED]);
+        known.then(|| base.join(rest.trim_start_matches('/')))
+    }
+
+    /// Whether mounting `source` exposes the whole host or a whole home
+    /// directory, or may.
+    fn mount_risk(&self, source: &str, dir: Option<&Path>) -> Option<&'static str> {
+        // Left of the `{}` that `find` replaces.
+        if source.is_empty() {
+            return Some(HOST_UNKNOWN);
+        }
+        let Some(path) = self.host_path(source, dir) else {
+            let parts: Vec<&str> = source.split('/').filter(|part| !part.is_empty()).collect();
+            if source.starts_with('/') && matches!(parts[..], ["home" | "Users", _]) {
+                return Some(HOST_HOME);
+            }
+            // Any other name is a volume.
+            let path = source.contains('/') || source.starts_with(['.', '~', '$', EXPANDED]);
+            return path.then_some(HOST_UNKNOWN);
+        };
+        let path = safe_canonicalize(&path).unwrap_or_else(|_| settled(&path));
+        let names = normal_names(&path);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let holds_home = self.roots.home.iter().any(|home| {
+            let canonical = safe_canonicalize(home);
+            home.starts_with(&path) || canonical.is_ok_and(|home| home.starts_with(&path))
+        });
+        match names.as_slice() {
+            [] | ["proc", _, "root"] => Some(HOST_ROOT),
+            ["root"] | ["home" | "Users"] | ["home" | "Users", _] => Some(HOST_HOME),
+            _ => holds_home.then_some(HOST_HOME),
+        }
+    }
+}
+
+/// Whether what `words` launch may run in another directory.
+fn relocates(words: &[String]) -> bool {
+    const ELSEWHERE: &[&str] = &[
+        "ssh",
+        "su",
+        "runuser",
+        "chroot",
+        "nsenter",
+        "systemd-run",
+        "-execdir",
+        "-okdir",
+    ];
+    let named = |name: &str| words.iter().any(|word| basename(word) == name);
+    let option = |flags: &[char]| {
+        words.iter().any(|word| match word.strip_prefix('-') {
+            Some(long) if long.starts_with('-') => {
+                ["-ch", "-login"].iter().any(|name| long.starts_with(name))
+            }
+            Some(cluster) => cluster.contains(flags),
+            None => false,
+        })
+    };
+    ELSEWHERE.iter().any(|name| named(name))
+        || (named("env") && option(&['C']))
+        || (named("sudo") && option(&['D', 'i', 'R']))
+}
+
+/// The top of the repository around `dir`, or `dir` when there is none: git
+/// then prints nothing, and `cd ""` stays.
+fn repository_top(dir: &Path) -> PathBuf {
+    let top = dir.ancestors().find(|dir| dir.join(".git").exists());
+    top.unwrap_or(dir).to_path_buf()
+}
+
+/// `path` with links followed and `..` applied, past parts that do not exist.
+fn settled(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            out.pop();
+            continue;
+        }
+        out.push(part);
+        if let Ok(real) = std::fs::canonicalize(&out) {
+            out = real;
+        }
+    }
+    out
+}
+
+/// Whether `args` give one of `options`: a short one alone or in a cluster,
+/// or an abbreviation of a long one. Those in `valued` take a value.
+fn sets(args: &[String], options: &[&str], valued: &[&str]) -> bool {
+    let short = |of: &[&str], c: char| of.iter().any(|o| o.len() == 2 && o.ends_with(c));
+    let mut value = false;
+    for arg in args.iter().take_while(|arg| *arg != "--") {
+        if std::mem::take(&mut value) {
+            continue;
+        }
+        if arg.starts_with("--") {
+            if options.iter().any(|option| option.starts_with(arg)) {
+                return true;
+            }
+            value = valued.contains(&arg.as_str());
+        } else if let Some(cluster) = arg.strip_prefix('-') {
+            let end = cluster.find(|c| short(valued, c));
+            let flags = &cluster[..end.unwrap_or(cluster.len())];
+            if flags.chars().any(|c| short(options, c)) {
+                return true;
+            }
+            value = end.is_some_and(|end| end + 1 == cluster.len());
+        }
+    }
+    false
+}
+
+/// The risk of `git` run with `args`, past its global options; `input` when
+/// something may answer its questions.
+fn git_risk(args: &[String], input: bool) -> Option<&'static str> {
+    let mut at = 0;
+    while args.get(at)?.starts_with('-') {
+        at += match args[at].as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => 2,
+            _ => 1,
+        };
+    }
+    let (global, rest) = (&args[..at], &args[at + 1..]);
+    // `-p` asks about each change.
+    let picks = || !input && sets(rest, &["-p", "--patch"], &["-s", "--source"]);
+    let whole = || rest.iter().any(|path| whole_tree(path)) && !picks();
+    match args[at].as_str() {
+        "clean" => {
+            let given = |options| sets(rest, options, &["-e", "--exclude"]);
+            let unforced = global
+                .iter()
+                .any(|arg| arg.to_lowercase().contains("clean.requireforce"));
+            let dry = given(&["-n", "--dry-run"]) && !given(&["--no-dry-run"]);
+            let ignored = given(&["-x", "-X"]);
+            let deletes = (unforced || given(&["-f", "--force"])) && !dry;
+            deletes.then_some(if ignored { CLEAN_IGNORED } else { CLEAN })
+        }
+        "reset" => sets(rest, &["--hard"], &[]).then_some(DISCARD),
+        "checkout" | "switch" => {
+            let forced = ["-f", "--force", "--discard-changes"];
+            match sets(rest, &forced, &["-b", "-B", "-c", "-C"]) {
+                true => Some(DISCARD),
+                false => whole().then_some(DISCARD_DIR),
+            }
+        }
+        "restore" => {
+            let given = |options| sets(rest, options, &["-s", "--source"]);
+            let index_only = given(&["-S", "--staged"]) && !given(&["-W", "--worktree"]);
+            (!index_only && whole()).then_some(DISCARD_DIR)
+        }
+        _ => None,
+    }
+}
+
+/// A pathspec for every file: `.`, `*`, `:/`, `:(top)`, or a parent of them.
+fn whole_tree(path: &str) -> bool {
+    let path = match path.strip_prefix(":(") {
+        Some(magic) => magic.split_once(')').map_or(magic, |(_, path)| path),
+        None => path.strip_prefix(':').unwrap_or(path),
+    };
+    path.split('/')
+        .all(|part| matches!(part, "" | "." | ".." | "*" | "**"))
+}
+
+/// A recursive mode change that lets others write; `walked` when `find` or
+/// `xargs` supplies the files.
+fn world_writable(args: &[String], walked: bool) -> bool {
+    let Some(mode) = args.iter().find(|arg| !arg.starts_with('-')) else {
+        return false;
+    };
+    if !walked && !sets(args, &["-R", "--recursive"], &[]) {
+        return false;
+    }
+    let octal = mode.trim_start_matches(['=', '+']);
+    if octal.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return octal.bytes().last().is_some_and(|last| last & 2 != 0);
+    }
+    let mut open = false;
+    for clause in mode.split(',') {
+        let Some(at) = clause.find(['+', '-', '=']) else {
+            return false;
+        };
+        let (who, changes) = clause.split_at(at);
+        if !who.contains(['o', 'a']) {
+            continue;
+        }
+        let mut grants = true;
+        for c in changes.chars() {
+            match c {
+                '+' => grants = true,
+                '-' => grants = false,
+                '=' => (grants, open) = (true, false),
+                // `u` copies the owner's bits, which normally include write.
+                'w' | 'u' => open = grants,
+                _ => {}
+            }
+        }
+    }
+    open
+}
+
+/// The host paths and volume names a container run or create mounts, and
+/// whether each is certainly one of its own options. Only the words of an
+/// `exact` command end at the image.
+fn mount_sources(args: &[String], mut exact: bool) -> Vec<(&str, bool)> {
+    /// Options before the subcommand that take a value.
+    const GLOBAL: &[&str] = &[
+        "-H",
+        "-a",
+        "-c",
+        "-f",
+        "-l",
+        "-n",
+        "-p",
+        "--address",
+        "--ansi",
+        "--cgroup-manager",
+        "--config",
+        "--connection",
+        "--context",
+        "--env-file",
+        "--file",
+        "--host",
+        "--identity",
+        "--log-level",
+        "--namespace",
+        "--parallel",
+        "--profile",
+        "--progress",
+        "--project-directory",
+        "--project-name",
+        "--root",
+        "--runroot",
+        "--runtime",
+        "--storage-driver",
+        "--storage-opt",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+        "--url",
+    ];
+    let mut at = 0;
+    loop {
+        let next = past_options(args, at, GLOBAL).min(args.len());
+        let known =
+            |w: &String| !w.starts_with('-') || w.contains('=') || GLOBAL.contains(&w.as_str());
+        exact &= args[at..next].iter().all(known);
+        at = next;
+        match args.get(at).map(String::as_str) {
+            Some("compose" | "container") => at += 1,
+            _ => break,
+        }
+    }
+    let mut sources = Vec::new();
+    let run = |arg: &String| arg == "run" || arg == "create";
+    let Some(run) = args[at..].iter().position(run) else {
+        return sources;
+    };
+    exact &= run == 0;
+    at += run + 1;
+    let mut read = true;
+    while let Some(arg) = args.get(at).map(String::as_str) {
+        at += 1;
+        if !arg.starts_with('-') || matches!(arg, "-" | "--") {
+            // An unread word may hold options, or nothing.
+            read &= !arg.contains(['$', EXPANDED]);
+            if exact && read {
+                break;
+            }
+            sources.extend(mount_field(arg).map(|source| (source, read)));
+            continue;
+        }
+        let next = args.get(at).map(String::as_str);
+        let (source, takes) = run_option(arg, next);
+        sources.extend(source.map(|source| (source, read)));
+        if !takes {
+            continue;
+        }
+        at += 1;
+        // An option not known here may be a flag, and the next word its own.
+        if let Some(own) = next.filter(|w| arg.starts_with("--") && w.starts_with('-')) {
+            if own != "--" {
+                exact = false;
+                let (source, _) = run_option(own, args.get(at).map(String::as_str));
+                sources.extend(source.map(|source| (source, read)));
+            }
+        }
+    }
+    sources
+}
+
+/// What the option `arg` of a container run mounts, and whether it takes
+/// `next` as its value.
+fn run_option<'a>(arg: &'a str, next: Option<&'a str>) -> (Option<&'a str>, bool) {
+    const FLAGS: &[&str] = &[
+        "--build",
+        "--detach",
+        "--disable-content-trust",
+        "--env-host",
+        "--help",
+        "--http-proxy",
+        "--init",
+        "--interactive",
+        "--no-TTY",
+        "--no-deps",
+        "--no-healthcheck",
+        "--no-hostname",
+        "--no-hosts",
+        "--oom-kill-disable",
+        "--privileged",
+        "--publish-all",
+        "--quiet",
+        "--quiet-build",
+        "--quiet-pull",
+        "--read-only",
+        "--read-only-tmpfs",
+        "--remove-orphans",
+        "--replace",
+        "--rm",
+        "--rmi",
+        "--rootfs",
+        "--service-ports",
+        "--sig-proxy",
+        "--tls-verify",
+        "--tty",
+        "--unsetenv-all",
+        "--use-aliases",
+        "--use-api-socket",
+    ];
+    let volume = |value: Option<&'a str>| Some(value?.split_once(':')?.0);
+    if arg.starts_with("--") {
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        let source = match name {
+            "--volume" => volume(inline.or(next)),
+            "--mount" => inline.or(next).and_then(mount_field),
+            _ => None,
+        };
+        return (source, inline.is_none() && !FLAGS.contains(&name));
+    }
+    let mut value = arg[1..]
+        .trim_start_matches(|c| "ditPqT".contains(c))
+        .chars();
+    let option = value.next();
+    let inline = Some(value.as_str()).filter(|value| !value.is_empty());
+    let given = inline.map(|value| value.strip_prefix('=').unwrap_or(value));
+    let source = volume(given.or(next)).filter(|_| option == Some('v'));
+    (source, option.is_some() && inline.is_none())
+}
+
+/// The source that a `--mount` value or one of its fields names.
+fn mount_field(mount: &str) -> Option<&str> {
+    let mut fields = mount.split(',').map(|field| field.trim_matches('"'));
+    fields.find_map(|field| {
+        let (key, value) = field.split_once('=')?;
+        let source = |name: &&str| key.eq_ignore_ascii_case(name);
+        ["source", "src"].iter().any(source).then_some(value)
+    })
 }
 
 #[cfg(test)]

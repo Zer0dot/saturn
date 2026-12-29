@@ -1,8 +1,7 @@
 //! WebSocket client for viz-server multiplayer presence.
 //!
-//! Connects to `ws://<host>:3100/ws`, sends cursor/focus updates, receives
-//! remote users' presence data. The browser sends the `saturn_user` cookie
-//! automatically (same-origin).
+//! Sends cursor/focus updates and receives remote users' presence data. The
+//! browser sends the login and operator cookies itself (same origin).
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -19,9 +18,7 @@ use crate::models::{
     UsersState,
 };
 
-/// Derive the viz-server WebSocket URL from the current page location.
-/// In dev (localhost:8080 via dx serve), falls back to ws://localhost:3100/ws.
-/// Behind a reverse proxy (Caddy/ngrok), uses the proxy's host with /ws path.
+/// The socket of this page's canvas, on the page's own host.
 fn viz_ws_url() -> String {
     let window = web_sys::window().unwrap();
     let location = window.location();

@@ -46,13 +46,20 @@ stamp="${BUILD_DIR}/libkrun.stamp"
 # NET=1 exports krun_add_net_unixstream (the passt device that disables TSI);
 # bumping this recipe must invalidate the cache, so key the stamp on the flags too.
 libkrun_stamp_key="${LIBKRUN_REF} BLK=1 NET=1"
-if [ ! -f "${stamp}" ] || [ "$(cat "${stamp}")" != "${libkrun_stamp_key}" ]; then
-    rm -rf "${BUILD_DIR}/libkrun-src"
-    git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${BUILD_DIR}/libkrun-src"
+# The license notices read the source even when the build is cached.
+libkrun_src="${BUILD_DIR}/libkrun-${LIBKRUN_REF}"
+[ -d "${libkrun_src}" ] || git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${libkrun_src}"
+# The glibc linked into libkrun's guest init, recorded in the cached prefix.
+glibc_notice="${PREFIX}/glibc"
+if [ ! -f "${glibc_notice}/source.txt" ] || [ ! -f "${stamp}" ] || [ "$(cat "${stamp}")" != "${libkrun_stamp_key}" ]; then
     # libkrun's Makefile expects cargo output at <src>/target — a CARGO_TARGET_DIR
     # from the environment (the wrapper sets one for OUR crate) breaks its cp.
-    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" BLK=1 NET=1 PREFIX="${PREFIX}"
-    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" install BLK=1 NET=1 PREFIX="${PREFIX}"
+    env -u CARGO_TARGET_DIR make -C "${libkrun_src}" BLK=1 NET=1 PREFIX="${PREFIX}"
+    env -u CARGO_TARGET_DIR make -C "${libkrun_src}" install BLK=1 NET=1 PREFIX="${PREFIX}"
+    mkdir -p "${glibc_notice}"
+    cp /usr/share/doc/libc6-dev/copyright "${glibc_notice}/copyright"
+    dpkg-query -W -f='https://launchpad.net/ubuntu/+source/glibc/${source:Version}\n' libc6-dev \
+        >"${glibc_notice}/source.txt"
     echo "${libkrun_stamp_key}" >"${stamp}"
 fi
 
@@ -60,7 +67,7 @@ echo "→ passt ${PASST_VERSION} (source)"
 passt_stamp="${BUILD_DIR}/passt.stamp"
 passt_bin="${BUILD_DIR}/passt/passt"
 # Curl's default retry set excludes transient receive failures.
-if [ ! -f "${passt_stamp}" ] || [ "$(cat "${passt_stamp}")" != "${PASST_VERSION}" ]; then
+if [ ! -d "${BUILD_DIR}/passt/LICENSES" ] || [ ! -f "${passt_stamp}" ] || [ "$(cat "${passt_stamp}")" != "${PASST_VERSION}" ]; then
     tgz="${BUILD_DIR}/passt-src.tar.gz"
     curl -fL --retry 3 --retry-all-errors -o "${tgz}" "${PASST_SNAPSHOT_URL}"
     echo "${PASST_SNAPSHOT_SHA256}  ${tgz}" | sha256sum -c -
@@ -73,6 +80,7 @@ if [ ! -f "${passt_stamp}" ] || [ "$(cat "${passt_stamp}")" != "${PASST_VERSION}
     env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/passt-src" passt
     mkdir -p "${BUILD_DIR}/passt"
     cp "${BUILD_DIR}/passt-src/passt" "${passt_bin}"
+    cp -r "${BUILD_DIR}/passt-src/LICENSES" "${BUILD_DIR}/passt/LICENSES"
     echo "${PASST_VERSION}" >"${passt_stamp}"
 fi
 
@@ -87,7 +95,8 @@ echo "→ assemble AppDir"
 rm -rf "${APPDIR}"
 mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/lib" "${APPDIR}/usr/sbin" \
     "${APPDIR}/usr/share/licenses/libkrun" "${APPDIR}/usr/share/licenses/libkrunfw" \
-    "${APPDIR}/usr/share/licenses/passt" "${APPDIR}/usr/share/licenses/e2fsprogs"
+    "${APPDIR}/usr/share/licenses/passt" "${APPDIR}/usr/share/licenses/e2fsprogs" \
+    "${APPDIR}/usr/share/licenses/appimage-runtime" "${APPDIR}/usr/share/licenses/glibc"
 
 cp "${TARGET_DIR}/release/saturn-selfhost" "${APPDIR}/usr/bin/saturn-selfhost"
 # passt: the binary finds it via APPDIR; its only dep is glibc (bundle-denied).
@@ -127,31 +136,38 @@ for lib in "${APPDIR}"/usr/lib/*.so*; do
 done
 
 echo "→ licenses + manifest"
-# Fetched at the pinned ref, not copied from the clone: on a warm prefix cache
-# the libkrun build (and its clone) is skipped entirely.
-libkrun_repo_path="${LIBKRUN_REPO#https://github.com/}"
-curl -fL --retry 3 --retry-all-errors -o "${APPDIR}/usr/share/licenses/libkrun/LICENSE" \
-    "https://raw.githubusercontent.com/${libkrun_repo_path}/${LIBKRUN_REF}/LICENSE"
-curl -fL --retry 3 --retry-all-errors -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
-    "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE" ||
-    curl -fL --retry 3 --retry-all-errors -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
-        "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE-GPL-2.0-only"
-# passt LICENSES from the extracted source tree (present on a cold build; on a
-# warm passt cache the tree may be gone, so tolerate absence).
-if [ -d "${BUILD_DIR}/passt-src/LICENSES" ]; then
-    cp -r "${BUILD_DIR}/passt-src/LICENSES/." "${APPDIR}/usr/share/licenses/passt/"
-elif [ -f "${BUILD_DIR}/passt-src/COPYING" ]; then
-    cp "${BUILD_DIR}/passt-src/COPYING" "${APPDIR}/usr/share/licenses/passt/COPYING"
-fi
-cp /usr/share/doc/e2fsprogs/copyright "${APPDIR}/usr/share/licenses/e2fsprogs/copyright"
+licenses="${APPDIR}/usr/share/licenses"
+# The guest init embeds the jsmn parser, whose license is in its header file.
+cp "${libkrun_src}/LICENSE" "${libkrun_src}/src/init_blob/init/jsmn.h" "${licenses}/libkrun/"
+cp "${glibc_notice}"/* "${licenses}/glibc/"
+for license in LICENSE-GPL-2.0-only LICENSE-LGPL-2.1-only; do
+    curl -fL --retry 3 --retry-all-errors -o "${licenses}/libkrunfw/${license}" \
+        "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/${license}"
+done
+curl -fL --retry 3 --retry-all-errors -o "${licenses}/appimage-runtime/LICENSE" \
+    "https://raw.githubusercontent.com/AppImage/type2-runtime/${TYPE2_RUNTIME_VERSION}/LICENSE"
+cp -r "${BUILD_DIR}/passt/LICENSES/." "${licenses}/passt/"
+cp "${REPO_ROOT}/LICENSE" "${licenses}/saturn-LICENSE"
+notices="${licenses}/THIRD-PARTY-NOTICES.txt"
+"${SCRIPT_DIR}/third-party-notices.sh" usr/bin/saturn-selfhost \
+    "${REPO_ROOT}/crates/saturn-selfhost/Cargo.toml" "${ARCH}-unknown-linux-gnu" \
+    --features libkrun >"${notices}"
+"${SCRIPT_DIR}/third-party-notices.sh" usr/lib/libkrun.so.1 \
+    "${libkrun_src}/src/libkrun/Cargo.toml" "${ARCH}-unknown-linux-gnu" \
+    --features "blk net" >>"${notices}"
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "${licenses}/rust-std-COPYRIGHT.html"
+cp /usr/share/doc/e2fsprogs/copyright "${licenses}/e2fsprogs/copyright"
 e2fsprogs_version="$(dpkg-query -W -f='${Version}' e2fsprogs 2>/dev/null || echo unknown)"
-cat >"${APPDIR}/usr/share/licenses/MANIFEST.txt" <<EOF
+cat >"${licenses}/MANIFEST.txt" <<EOF
 saturn-selfhost bundled components (${ARCH}):
   libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1) — Apache-2.0
-  libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt) — GPL-2.0-only, contains the Linux kernel
+  glibc      linked statically into libkrun's guest init — LGPL-2.1-or-later, $(cat "${glibc_notice}/source.txt")
+  libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt) — LGPL-2.1-only, contains the Linux kernel (GPL-2.0-only)
   passt      ${PASST_VERSION} (built from source) — GPL-2.0-or-later / BSD-3-Clause
-  mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${e2fsprogs_version} (from ${UBUNTU_BASE}) — GPL-2.0
+  mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${e2fsprogs_version} (from ${UBUNTU_BASE}) — GPL-2.0, libraries LGPL-2.0 / MIT
+  AppImage runtime (AppImage only)  ${TYPE2_RUNTIME_VERSION} (upstream prebuilt) — MIT, contains libfuse (LGPL-2.1)
   Linux desktop (WebKitGTK, GTK and dependencies) — see desktop/sources.txt
+  Rust crates — see THIRD-PARTY-NOTICES.txt; Rust standard library — see rust-std-COPYRIGHT.html
 Complete corresponding source: see the release notes of this version.
 EOF
 
@@ -163,6 +179,14 @@ cp "${SCRIPT_DIR}/saturn.svg" "${APPDIR}/saturn.svg"
 cp "${SCRIPT_DIR}/saturn.svg" "${APPDIR}/.DirIcon"
 
 echo "→ self-check"
+"${SCRIPT_DIR}/check-licenses.sh" "${licenses}" \
+    saturn-LICENSE rust-std-COPYRIGHT.html desktop/sources.txt \
+    libkrun/LICENSE libkrun/jsmn.h glibc/copyright glibc/source.txt \
+    libkrunfw/LICENSE-GPL-2.0-only libkrunfw/LICENSE-LGPL-2.1-only \
+    passt/GPL-2.0-or-later.txt passt/BSD-3-Clause.txt \
+    e2fsprogs/copyright appimage-runtime/LICENSE \
+    "THIRD-PARTY-NOTICES.txt:Rust crates in usr/bin/saturn-selfhost" \
+    "THIRD-PARTY-NOTICES.txt:Rust crates in usr/lib/libkrun.so.1"
 readelf -d "${APPDIR}/usr/bin/saturn-selfhost" | grep -Eq 'R(UN)?PATH.*\$ORIGIN/../lib'
 # Every dep of every bundled ELF must resolve INSIDE the AppDir (or be glibc):
 # a dep that resolves from the build host's system paths means the bundle is

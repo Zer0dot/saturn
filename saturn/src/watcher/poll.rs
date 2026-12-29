@@ -260,8 +260,8 @@ async fn shell_poll(p: &Poll<'_>, scrub: &mut Vec<(String, String)>) -> Result<(
         judges: None,
         protected: None,
     };
-    if let Err(reason) = crate::approval::launch_drift(&launch).await {
-        disable_for_script_drift(&ctx.pool, cfg, &watcher.id, p.now_secs, &reason).await;
+    if let Err(refusal) = crate::approval::launch_drift(&launch).await {
+        disable_for_script_drift(&ctx.pool, cfg, &watcher.id, p.now_secs, &refusal).await;
         return Ok(());
     }
 

@@ -444,7 +444,8 @@ mod tests {
     fn python_copies_only_permitted_sources_and_is_disposable() {
         let ws = workspace();
         let root = ws.path();
-        fs::write(root.join("test_me.py"), "pass").unwrap();
+        let paths = redact::ORDINARY_PATHS.join("\n# ");
+        fs::write(root.join("test_me.py"), format!("# {paths}")).unwrap();
         for cache in ["__pycache__", ".saturn-rtk"] {
             fs::create_dir(root.join(cache)).unwrap();
             fs::write(root.join(cache).join("output"), "cache").unwrap();
@@ -460,7 +461,7 @@ mod tests {
         assert!(file.header().entry_type().is_file());
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        assert_eq!(text, "pass");
+        assert_eq!(text, format!("# {paths}"));
         assert!(entries.next().is_none());
     }
 

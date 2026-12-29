@@ -19,10 +19,9 @@ scripts/
 .DS_Store
 *.log
 
-# Per-Claude-session caches.
-.claude/
-.claude-memory/
-claude-memory/
+# Agent skills, and the local state of agent tools.
+.agents/
+**/.claude/
 
 # Local sqlite files (dev only — viz-server.db gets recreated on every run).
 viz-server.db
@@ -36,15 +35,22 @@ saturn/data/
 saturn/.env
 saturn/.env.*
 saturn/docs/
-saturn/.claude/
 saturn/temp/
 
-# Self-host tooling — drives the image from outside, never ships inside it.
+# Self-host tooling — drives the image from outside, never ships inside it,
+# except the license collection the image build runs.
 selfhost/
+!selfhost/package/about.hbs
+!selfhost/package/about.toml
+!selfhost/package/check-licenses.sh
+!selfhost/package/go-notices.py
+!selfhost/package/image-notices.sh
+!selfhost/package/third-party-notices.sh
+!selfhost/package/versions.env
 
 # Docs: not needed at runtime.
 docs/
-TODO.md
+!docs/icon-credits.md
 DIOXUS.md
 README.md
 

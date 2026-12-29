@@ -332,7 +332,7 @@ class Handler(SimpleHTTPRequestHandler):
                 ready = match[1] in self.server.state.data["ready_canvases"]
             self.json("ok" if ready else {"error": "canvas_not_ready"}, 200 if ready else 503)
             return None
-        if method == "GET" and not rest.startswith(("/api/", "/ws")):
+        if method == "GET" and not rest.startswith("/api/"):
             self.path = "/"
             super().do_GET()
             return None
@@ -346,11 +346,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json(self.server.state.snapshot())
         if path == "/api/v1/events":
             return self.events()
-        if path.startswith("/api/"):
-            return self.api("GET", path, {})
-        if path == "/ws":
+        if path == "/api/v1/ws":
             # Browser test owns the real protocol handshake through routeWebSocket.
             return self.json({"error": "WebSocket requires browser test route"}, 426)
+        if path.startswith("/api/"):
+            return self.api("GET", path, {})
         return super().do_GET()
 
     def do_POST(self):

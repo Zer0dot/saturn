@@ -102,12 +102,12 @@ function welcome(socket) {
     const api=prefix+'/api/v1/';
     await until(()=>seen.responses,rows=>rows.some(row=>row.path===api+'me'&&row.status===200),prefix+' /me');
     await until(()=>seen.responses,rows=>rows.some(row=>row.path===api+'events'&&row.status===200),prefix+' event stream');
-    const socket=await until(()=>seen.sockets.find(row=>row.path===prefix+'/ws'&&welcome(row)),Boolean,prefix+' socket welcome');
-    const dynamic=seen.requests.filter(row=>/^\/(api\/|ws$|webhooks\/)|^\/c\/[^/]+\/(api\/|ws$|webhooks\/)/.test(row.path));
-    const strays=dynamic.filter(row=>!(row.path.startsWith(api)||row.path===prefix+'/ws'));
+    const socket=await until(()=>seen.sockets.find(row=>row.path===api+'ws'&&welcome(row)),Boolean,prefix+' socket welcome');
+    const dynamic=seen.requests.filter(row=>/^\/(api\/|webhooks\/)|^\/c\/[^/]+\/(api\/|webhooks\/)/.test(row.path));
+    const strays=dynamic.filter(row=>!row.path.startsWith(api));
     assert.deepEqual(strays,[],'requests left '+(prefix||'the root canvas'));
     assert(dynamic.length>2,'the client made its own API calls');
-    assert(!seen.sockets.some(row=>row.path!==prefix+'/ws'),'a socket outside '+(prefix||'the root'));
+    assert(!seen.sockets.some(row=>row.path!==api+'ws'),'a socket outside '+(prefix||'the root'));
     // Codex sign-in is disabled on this runtime.
     const unbuilt=row=>row.status===404&&row.path===api+'auth/codex/status';
     const failed=seen.responses.filter(row=>row.status>=400&&!unbuilt(row));

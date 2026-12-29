@@ -5,6 +5,7 @@ Run Saturn locally with one command (launcher: `crates/saturn-selfhost`).
 - `saturn up` runs **natively** (default): the runtime, `saturn-app-server` and Caddy start as host processes under your user.
 - `saturn --vm up` (or `SATURN_MODE=vm`) boots the **local libkrun microVM**: the published OCI image, with persistent host state and the agent-unreadable `/data/state` DB layout.
 - Read [ISOLATION.md](ISOLATION.md) before choosing.
+- The web client loads its fonts from Google Fonts. Without that connection it uses your system's fonts.
 
 ## Install
 
@@ -134,7 +135,7 @@ See [ISOLATION.md](ISOLATION.md) for worker namespaces, immutable guest source, 
 | Topic | Behavior |
 |---|---|
 | Network device | A real virtio-net device backed by host-side **passt** (Linux) or **gvproxy** (macOS, `krun_add_net_unixgram` + VFKIT), so guest `127.0.0.1` stays guest-internal. libkrun's default TSI would turn it into the *host* loopback and expose host services to every agent |
-| Egress | LLM and integration hosts work through NAT. passt's guest→host mappings are off (`--map-host-loopback none`, `--map-guest-addr none`); gvproxy's host-access conveniences (`host.containers.internal`, gateway forwarding) are not wired |
+| Egress | LLM and integration hosts work through NAT. passt's guest→host mappings are off (`--map-host-loopback none`, `--map-guest-addr none`); gvproxy's host-access conveniences (`host.containers.internal`, gateway forwarding) are not wired. Only the launcher can add or change port forwards |
 | Ingress | `http://localhost:<port>` reaches the guest through a forward bound to host `127.0.0.1` only (not LAN) |
 | Port conflicts | `saturn up` **refuses to boot** while another host-loopback listener holds the port (a local `./dev.sh`, a stray `dx serve`): that process would shadow the guest. Stop it or pass `--port <free port>` |
 | Boot | The launcher pulls the image with `oci-client` (no buildah/skopeo) and boots it through `krun-sys` FFI (BLK=1 NET=1), without `krunvm` |
@@ -194,9 +195,11 @@ First run: log in by display name, paste a provider key (tiers default to `kimi-
 ## Building and releasing (maintainers)
 
 - `package/build-in-docker.sh`: clean-room build inside pinned `ubuntu:22.04` (the artifact's glibc floor), output in `dist/`. `package/build-appdir.sh` is the underlying builder (CI runs it in `ubuntu:22.04`). Version pins live in `package/versions.env`.
+- `package/third-party-notices.sh` writes the Rust crate licenses into every bundle. A crate whose license `package/about.toml` does not accept fails the build, so dry-run the release workflow (or label the PR `release-check`) after a dependency change. `package/go-notices.py` does the same for the Go modules in Caddy and gvproxy, and `package/check-licenses.sh` fails a bundle that lacks a notice.
+- `package/image-notices.sh` runs the same generator inside the image build, plus RTK. The image keeps the result with the Caddy and GitHub CLI notices in `/usr/share/licenses/saturn`, and its build fails without them.
 - Prereqs (once): release repo `Zer0dot/saturn-selfhost`; repository secret `SELFHOST_RELEASE_PAT` (fine-grained PAT, Contents rw on the release repo only). Keep the ghcr package public.
 
-1. Dispatch `selfhost-release.yml` with `version=X.Y.Z` (`dry_run=true` runs test→build→smoke without pushing or publishing). It builds and smoke-boots image `:selfhost-vX.Y.Z`, creates a DRAFT release `selfhost-vX.Y.Z` on the release repo (AppImage, tarballs, SHA256SUMS, GPL corresponding-source notes) and syncs `install.sh` there.
+1. Dispatch `selfhost-release.yml` with `version=X.Y.Z` (`dry_run=true` runs test→build→smoke without pushing or publishing). It builds and smoke-boots image `:selfhost-vX.Y.Z`, creates a DRAFT release `selfhost-vX.Y.Z` on the release repo (AppImage, tarballs, SHA256SUMS, licenses and corresponding-source notes) and syncs `install.sh` there.
 2. Review the notes (edit in the UI, but don't publish there).
 3. From a checkout of main with `gh` logged in, run `selfhost/publish-release.py X.Y.Z` (`--release-id N` pins the draft). It publishes that draft by ID as Latest (refusing anything but the step-1 draft), dispatches `selfhost-promote.yml` with `version=X.Y.Z` to move `:latest` (what `saturn update` pulls), waits, and checks that ghcr `:latest` has the digest of `:selfhost-vX.Y.Z`. Failures exit non-zero with the current state and the retry command; rerunning is safe and skips an already-published release.
 

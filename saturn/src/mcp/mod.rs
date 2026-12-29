@@ -199,13 +199,22 @@ impl McpSupervisor {
             judges: self.inner.judges.get().map(|make| make()),
             protected: None,
         };
-        let reason = match crate::approval::launch_drift(&launch).await {
+        let refusal = match crate::approval::launch_drift(&launch).await {
             Ok(exec) => return Ok(exec),
-            Err(reason) => reason,
+            Err(refusal) => refusal,
         };
+        let fix = match refusal.change {
+            Some(change) => format!(
+                "{change} Then delete this server and create it with the changed command \
+                 through create_mcp_integration."
+            ),
+            None => "Delete it and create it again with create_mcp_integration to have it \
+                     re-approved."
+                .into(),
+        };
+        let reason = refusal.reason;
         let msg = format!(
-            "[mcp-auto-disabled] auto mode refused to start this server because {reason}. \
-             Delete it and create it again with create_mcp_integration to have it re-approved."
+            "[mcp-auto-disabled] auto mode refused to start this server because {reason}. {fix}"
         );
         Err(self.refuse(&row, msg).await)
     }
@@ -819,6 +828,60 @@ mod tests {
             !error.unwrap_or("").contains("mcp-auto-disabled"),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_mounting_the_host_root_says_what_to_change_and_holds_up_no_other() {
+        let (_dir, ws) = workspace();
+        let tools = tempfile::tempdir().unwrap();
+        let tools = std::fs::canonicalize(tools.path()).unwrap();
+        let (docker, ran) = (tools.join("docker"), tools.join("ran"));
+        executable(
+            &docker,
+            &format!("#!/bin/sh\necho x >> {}\n", ran.display()),
+        );
+        let docker = docker.display().to_string();
+        let args = ["run", "-i", "-v", "/:/host", "image"].map(String::from);
+        let (pool, row) = pinned_server(&ws, &docker, &args).await;
+        let other = serde_json::json!({"command": docker, "args": ["ps"]}).to_string();
+        let other = crate::db::create_integration(
+            &pool,
+            "mcp",
+            "mcp",
+            "other",
+            &other,
+            true,
+            "self_only",
+            "user",
+            "u",
+        )
+        .await
+        .unwrap();
+        let supervisor = McpSupervisor::new(pool.clone(), Default::default());
+        let key = std::sync::Arc::new(crate::credentials::CredentialKey::from_secret("k"));
+        super::replay_existing_integrations(pool.clone(), supervisor.clone(), key).await;
+        assert!(!supervisor.is_retrying(&row.id));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "x\n");
+        let error = |id: String| {
+            let pool = pool.clone();
+            async move {
+                let row = crate::db::get_integration(&pool, &id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.config["status"], status::ERROR);
+                row.config["last_error"].as_str().unwrap().to_string()
+            }
+        };
+        assert_eq!(
+            error(row.id).await,
+            "[mcp-auto-disabled] auto mode refused to start this server because its command is \
+             blocked by auto mode rules (a container mount of `/` hands the container every file \
+             on the host). Approving it again cannot help. Change its command to mount only the \
+             directory it needs instead of `/`. Then delete this server and create it with the \
+             changed command through create_mcp_integration."
+        );
+        assert!(!error(other.id).await.contains("mcp-auto-disabled"));
     }
 
     #[tokio::test]

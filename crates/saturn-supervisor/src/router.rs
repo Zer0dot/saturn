@@ -1,4 +1,4 @@
-//! `/c/{id}/*` to the canvas's runtime, `/c/{id}/ws` to its viz server.
+//! `/c/{id}/*` to the canvas's runtime, but its socket to its viz server.
 //!
 //! Requests are forwarded as received: the path keeps its prefix (the runtime
 //! is mounted under it), Host is preserved (the runtime derives origins from
@@ -28,6 +28,9 @@ use tokio::sync::{watch, OwnedRwLockReadGuard, Semaphore};
 
 use crate::canvas::{until_stopped, State as CanvasState, Table};
 use crate::registry::{self, valid_id, DEFAULT_ID};
+
+/// The viz socket, in a canvas and at the viz server itself.
+const SOCKET: &str = "/api/v1/ws";
 
 const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -242,7 +245,7 @@ async fn route(State(proxy): State<Proxy>, request: Request) -> Response {
     if canvas.state != CanvasState::Ready || *canvas.stopped.borrow() {
         return unavailable();
     }
-    if rest != "/ws" {
+    if rest != SOCKET {
         return forward(
             &routes.client,
             request,
@@ -253,10 +256,8 @@ async fn route(State(proxy): State<Proxy>, request: Request) -> Response {
         )
         .await;
     }
-    // The viz server knows nothing of canvases: this canvas's own runtime,
-    // and no other, decides whether the caller may open the socket. It asks
-    // for a login and membership, not the operator grant, whose cookie a
-    // browser does not send on this path.
+    // A non-member never reaches the viz server, which asks this canvas's
+    // runtime for operator authority itself.
     let mut gate = HeaderMap::new();
     for (name, value) in request.headers() {
         let name_str = name.as_str();
@@ -283,7 +284,7 @@ async fn route(State(proxy): State<Proxy>, request: Request) -> Response {
                 &routes.client,
                 request,
                 canvas.viz_port,
-                "/ws",
+                SOCKET,
                 canvas.stopped,
                 forwarding,
             )

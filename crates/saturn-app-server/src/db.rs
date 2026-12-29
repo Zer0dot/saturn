@@ -10,15 +10,17 @@ pub type Db = Arc<Mutex<rusqlite::Connection>>;
 /// Default SQLite path (cwd-relative) when `VIZ_DB_PATH` is not set.
 const DEFAULT_DB_PATH: &str = "viz-server.db";
 
-/// Opens/creates the SQLite DB + runs migrations. Path from `VIZ_DB_PATH`,
-/// else cwd.
+/// The DB at `VIZ_DB_PATH`, else in the cwd.
 pub fn init_db() -> Db {
-    let db_path = std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
+    open(&std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string()))
+}
 
+/// Opens or creates the SQLite DB and runs migrations.
+pub fn open(db_path: &str) -> Db {
     // Runtime stages `{db_path}.import`; swap in before opening (mirrors runtime boot).
-    apply_staged_import(&db_path);
+    apply_staged_import(db_path);
 
-    let conn = rusqlite::Connection::open(&db_path)
+    let conn = rusqlite::Connection::open(db_path)
         .unwrap_or_else(|e| panic!("failed to open viz-server SQLite database at {db_path}: {e}"));
 
     conn.execute_batch(

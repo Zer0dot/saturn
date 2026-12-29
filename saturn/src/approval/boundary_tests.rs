@@ -203,7 +203,7 @@ async fn drift_too_large_to_show_is_recorded_as_a_fail_closed_rule_block() {
         judges: Some(judges),
         protected: Some(Arc::new(ProtectedPaths::default())),
     };
-    let refused = launch_drift(&launch).await.unwrap_err();
+    let refused = launch_drift(&launch).await.unwrap_err().reason;
     assert!(refused.contains("too many changes to judge"), "{refused}");
     assert_eq!(*judge.calls.lock().unwrap(), 0);
     let row = recent_decisions(&fx.pool, 1).await.unwrap().remove(0);

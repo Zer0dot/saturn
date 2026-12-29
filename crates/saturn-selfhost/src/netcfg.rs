@@ -14,6 +14,8 @@ pub struct Backend {
     pub netmask: &'static str,
     /// Guest `/etc/resolv.conf` nameservers, in order.
     pub nameservers: &'static [&'static str],
+    /// Gateway TCP port the guest boots with a reject rule for.
+    pub blocked_gateway_port: Option<u16>,
 }
 
 /// passt link, mirroring its `-a/-g/-n`: a fixed private /24 the host never
@@ -23,6 +25,7 @@ pub const PASST: Backend = Backend {
     gateway_addr: "172.16.0.1",
     netmask: "255.255.255.0",
     nameservers: &["1.1.1.1", "8.8.8.8"],
+    blocked_gateway_port: None,
 };
 
 /// gvproxy's default subnet. The gateway runs its DNS forwarder; public
@@ -32,6 +35,7 @@ pub const GVPROXY: Backend = Backend {
     gateway_addr: "192.168.127.1",
     netmask: "255.255.255.0",
     nameservers: &["192.168.127.1", "1.1.1.1", "8.8.8.8"],
+    blocked_gateway_port: Some(80),
 };
 
 /// passt's `-n` (prefix length); must match [`PASST`]'s netmask.
@@ -56,12 +60,13 @@ pub const NET_FLAG_VFKIT: u32 = 1 << 0;
 pub const SCRIPT_NAME: &str = "netcfg.py";
 
 /// The guest netcfg script (python3 stdlib only): address `eth0`, bring it
-/// up, add the default route. The init line runs it non-fatally.
+/// up, add the default route, then reject the backend's blocked gateway port.
+/// The init line runs it non-fatally.
 pub fn guest_script(backend: &Backend) -> String {
     let guest_addr = backend.guest_addr;
     let gateway_addr = backend.gateway_addr;
     let netmask = backend.netmask;
-    format!(
+    let mut script = format!(
         "import socket as k,struct,fcntl,os\n\
          I=b'eth0';s=k.socket(k.AF_INET,k.SOCK_DGRAM)\n\
          def r(o,a):fcntl.ioctl(s,o,struct.pack('16sH2s4s8s',I,2,b'\\0\\0',k.inet_aton(a),b'\\0'*8))\n\
@@ -72,7 +77,12 @@ pub fn guest_script(backend: &Backend) -> String {
          def a(t,d):l=4+len(d);return struct.pack('HH',l,t)+d+b'\\0'*((4-l%4)%4)\n\
          m=struct.pack('BBBBBBBBI',2,0,0,0,254,3,0,1,0)+a(1,k.inet_aton('0.0.0.0'))+a(5,k.inet_aton('{gateway_addr}'))+a(4,struct.pack('I',x))\n\
          n.send(struct.pack('IHHII',16+len(m),24,1|0x400|4,1,os.getpid())+m)\n"
-    )
+    );
+    if let Some(port) = backend.blocked_gateway_port {
+        script.push_str(&format!("GATEWAY,PORT='{gateway_addr}',{port}\n"));
+        script.push_str(include_str!("reject_gateway_port.py"));
+    }
+    script
 }
 
 /// Init-script fragment seeding the backend's resolvers; the image ships none.
@@ -123,11 +133,20 @@ pub fn passt_args(sock: &str, forwards: &[PortMap]) -> Vec<String> {
 }
 
 /// gvproxy argv (after the binary path) for one boot.
+///
+/// The token must stay a flag, so an unsupported gvproxy fails to start.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
-pub fn gvproxy_args(vfkit_sock: &str, api_sock: &str, config_file: &str) -> Vec<String> {
+pub fn gvproxy_args(
+    vfkit_sock: &str,
+    api_sock: &str,
+    config_file: &str,
+    token_file: &str,
+) -> Vec<String> {
     vec![
         "-config".to_string(),
         config_file.to_string(),
+        "-api-token-file".to_string(),
+        token_file.to_string(),
         "-listen-vfkit".to_string(),
         format!("unixgram://{vfkit_sock}"),
         "-listen".to_string(),
@@ -257,9 +276,10 @@ mod tests {
 
     #[test]
     fn guest_script_sets_address_gateway_and_brings_up_the_interface() {
-        for (backend, guest, gateway) in [
-            (&PASST, "172.16.0.2", "172.16.0.1"),
-            (&GVPROXY, "192.168.127.2", "192.168.127.1"),
+        let blocked = "GATEWAY,PORT='192.168.127.1',80\n";
+        for (backend, guest, gateway, rule) in [
+            (&PASST, "172.16.0.2", "172.16.0.1", None),
+            (&GVPROXY, "192.168.127.2", "192.168.127.1", Some(blocked)),
         ] {
             let s = guest_script(backend);
             // The address + gateway must be the backend's pinned link, and the
@@ -271,6 +291,14 @@ mod tests {
             // No embedded double-quote: the init script that references it rides
             // the guest kernel cmdline, whose transport splits on unescaped quotes.
             assert!(!s.contains('"'));
+            assert_eq!(s.contains("GATEWAY"), rule.is_some());
+            assert!(s.contains(rule.unwrap_or_default()));
+            // The guest runs one joined file, so it must parse as a whole.
+            let parse = "import sys; compile(sys.argv[1], 'netcfg.py', 'exec')";
+            let python = std::process::Command::new("python3")
+                .args(["-I", "-c", parse, &s])
+                .status();
+            assert!(python.unwrap().success());
         }
     }
 
@@ -303,12 +331,19 @@ mod tests {
     #[test]
     fn gvproxy_args_wire_config_vfkit_and_api_sockets() {
         // The forward rides the expose API, never argv.
-        let args = gvproxy_args("/run/net.sock", "/run/api.sock", "/run/gvproxy.yaml");
+        let args = gvproxy_args(
+            "/run/net.sock",
+            "/run/api.sock",
+            "/run/gvproxy.yaml",
+            "/run/gvproxy.token",
+        );
         assert_eq!(
             args,
             [
                 "-config",
                 "/run/gvproxy.yaml",
+                "-api-token-file",
+                "/run/gvproxy.token",
                 "-listen-vfkit",
                 "unixgram:///run/net.sock",
                 "-listen",

@@ -29,8 +29,8 @@ pub fn accept_routes() -> axum::Router<AppState> {
 }
 
 /// Whether the caller may use this canvas, for the supervisor to ask before
-/// it proxies a WebSocket. A browser's handshake carries the login but not
-/// the operator grant, so this is gated on login and membership alone.
+/// it proxies a WebSocket: login and membership. The viz server checks
+/// operator authority.
 pub fn access_routes() -> axum::Router<AppState> {
     axum::Router::new().route("/canvas/access", get(|| async { StatusCode::NO_CONTENT }))
 }

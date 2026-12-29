@@ -710,11 +710,10 @@ mod tests {
 
     #[test]
     fn retries_transport_errors_but_not_local_or_client_errors() {
-        // A freed ephemeral port gives a deterministic connection-refused.
-        let port = {
-            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // Bound but not listening: refuses, and no parallel test can take it.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
         let refused = || -> Result<()> {
             let e = async_rt()?
                 .block_on(

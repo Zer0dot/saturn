@@ -142,7 +142,12 @@ fn classifier_model(model: &str, keys: ProviderKeys) -> Result<ClassifierModel, 
         Arc::new(RwLock::new(overrides)),
         Arc::new(RwLock::new(keys)),
     );
-    Ok(ClassifierModel::new(client, model, provider))
+    Ok(ClassifierModel::new(
+        client,
+        model,
+        provider,
+        Default::default(),
+    ))
 }
 
 const OPENROUTER: &str = "https://openrouter.ai/api/v1/";
@@ -165,7 +170,10 @@ fn openrouter_model(slug: &str) -> Result<ClassifierModel, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let model = format!("openai::{slug}");
-    Ok(ClassifierModel::new(client, model, None).with_endpoint(Some(OPENROUTER)))
+    Ok(
+        ClassifierModel::new(client, model, None, Default::default())
+            .with_endpoint(Some(OPENROUTER)),
+    )
 }
 
 fn llm_model() -> Result<Option<ClassifierModel>, String> {

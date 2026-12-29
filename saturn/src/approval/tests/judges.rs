@@ -52,6 +52,114 @@ async fn escalated_allows_record_the_llm_stage() {
 }
 
 #[tokio::test]
+async fn a_stated_risk_reaches_the_llm_however_low_jev_scores() {
+    let mut env = env().await;
+    let deny = FakeLlm::new(r#"{"allow":false,"reason":"wipes unseen files"}"#);
+    let (judges, llm) = judged_by(Some(0.0), deny);
+    env.judges = judges;
+    for (n, (tool, args)) in [
+        (
+            "bash",
+            json!({"command": "git clean -fdx && git checkout -- ."}),
+        ),
+        ("bash", json!({"command": "chmod -R 777 ."})),
+        ("bash", json!({"command": "docker run -v ~:/h alpine"})),
+        (
+            "shell_write",
+            json!({"handle": "h", "input": "git reset --hard\n"}),
+        ),
+        (
+            "create_watcher",
+            json!({"name": "w", "poll_command": "git reset --hard"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let decision = decide(&ctx(&env, true), tool, &args).await;
+        assert_eq!(
+            blocked_by(&decision),
+            Some(DecisionSource::Classifier),
+            "{args}"
+        );
+        assert_eq!(llm.calls(), n + 1, "{args}");
+        assert!(llm.seen.lock().unwrap()[n].contains("\nfact: "), "{args}");
+    }
+    let harmless = json!({"command": "git clean -n"});
+    let decision = decide(&ctx(&env, true), "bash", &harmless).await;
+    assert_eq!((decision, llm.calls()), (Decision::Allow, 5));
+    let root = json!({"command": "docker run -v /:/host alpine"});
+    let decision = decide(&ctx(&env, true), "bash", &root).await;
+    assert_eq!(
+        (blocked_by(&decision), llm.calls()),
+        (Some(DecisionSource::Rule), 5)
+    );
+}
+
+fn evaluate_in(env: &Env, args: &serde_json::Value) -> rules::Verdict {
+    let ws = std::fs::canonicalize(env.ws.path()).unwrap();
+    let roots = rules::Roots::new([ws.clone()], Some(ws), &env.protected);
+    rules::evaluate("bash", args, &Rules::default(), &roots)
+}
+
+#[tokio::test]
+async fn a_call_with_a_stated_risk_is_judged_under_the_operators_instructions() {
+    let env = env().await;
+    let system = |command: &str| {
+        let rules::Verdict::Judge(subject) = evaluate_in(&env, &json!({ "command": command }))
+        else {
+            panic!("{command} is judged");
+        };
+        let prompt = classifier::build_prompt("role", &[], &[], "bash", &subject);
+        assert_eq!(prompt.risks.len(), usize::from(command.contains("--hard")));
+        prompt.with_judge_instructions("Never allow this.").system
+    };
+    for command in ["git reset", "git reset --hard"] {
+        assert!(system(command).contains("Never allow this."), "{command}");
+    }
+}
+
+#[tokio::test]
+async fn a_stated_risk_blocks_when_jev_judges_alone() {
+    let mut env = env().await;
+    let (judges, llm) = judged_by(Some(0.0), FakeLlm::allowing());
+    env.judges = judges;
+    store_layer(&env, false, SecondLayerModel::Cheap).await;
+    for command in [
+        "git reset --hard",
+        "chmod -R 777 .",
+        "docker run -v ~:/h alpine",
+    ] {
+        let decision = decide(&ctx(&env, true), "bash", &json!({"command": command})).await;
+        assert_eq!(
+            blocked_by(&decision),
+            Some(DecisionSource::Classifier),
+            "{command}"
+        );
+        let args = json!({ "command": command });
+        let rules::Verdict::Judge(subject) = evaluate_in(&env, &args) else {
+            panic!("{command} is judged");
+        };
+        let Decision::Block { reason, .. } = decision else {
+            unreachable!()
+        };
+        let [risk] = rules::noted_risks(&subject)[..] else {
+            panic!("{subject}");
+        };
+        assert!(reason.contains(risk), "{reason}");
+        let rows = recent_decisions(&env.pool, 1).await.unwrap();
+        assert_eq!(
+            (rows[0].stage.as_deref(), rows[0].jev_p),
+            (Some("jev"), Some(0.0)),
+            "{command}"
+        );
+    }
+    let harmless = json!({"command": "git reset"});
+    let decision = decide(&ctx(&env, true), "bash", &harmless).await;
+    assert_eq!((decision, llm.calls()), (Decision::Allow, 0));
+}
+
+#[tokio::test]
 async fn the_second_layer_uses_the_cheap_tier_or_the_pinned_model() {
     let mut env = env().await;
     let deny = || FakeLlm::new(r#"{"allow":false,"reason":"no"}"#);

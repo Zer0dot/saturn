@@ -23,7 +23,7 @@ pub struct Config {
     /// Host port forwarded to the guest's `:8080` (Caddy).
     pub port: u16,
     /// Host address the app port binds on (from `--bind` / `SATURN_BIND`).
-    /// Non-loopback exposes an unauthenticated Saturn to that network.
+    /// Non-loopback serves Saturn to that network over plain HTTP.
     pub bind: Ipv4Addr,
     /// Host directory holding the `/data` block image — persists across boots.
     pub data_dir: PathBuf,
@@ -32,6 +32,8 @@ pub struct Config {
     pub secrets_file: PathBuf,
     /// Ephemeral run state (guest log); lives under the XDG runtime dir.
     pub run_dir: PathBuf,
+    /// The invoking user; inside the boot's user namespace getuid answers 0.
+    pub uid: u32,
     /// Where the pulled image is unpacked to a bootable rootfs. Under the XDG
     /// cache dir — regenerable from a re-pull, so not precious like `data_dir`.
     pub image_dir: PathBuf,
@@ -133,6 +135,8 @@ impl Config {
             data_dir,
             secrets_file: config_dir.join("secrets.env"),
             run_dir,
+            // SAFETY: getuid has no failure mode and no memory effects.
+            uid: unsafe { libc::getuid() },
             image_dir: cache_dir.join("rootfs"),
             image: get("SATURN_IMAGE").unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
             cpus: parse_or("SATURN_CPUS", DEFAULT_CPUS, &get)?,
@@ -286,17 +290,17 @@ impl Config {
     }
 
     pub fn passt_sock(&self) -> PathBuf {
-        self.capped_sock("passt.sock", "")
+        self.capped_sock("passt.sock")
     }
 
     /// A unix socket path has a hard `sun_path` cap; a deep `XDG_RUNTIME_DIR`
-    /// would overflow it, so fall back to a short per-user temp-dir path.
-    fn capped_sock(&self, name: &str, suffix: &str) -> PathBuf {
+    /// would overflow it, so fall back to a short per-user directory.
+    fn capped_sock(&self, name: &str) -> PathBuf {
         let preferred = self.run_dir.join(name);
         if preferred.as_os_str().len() <= SOCK_PATH_MAX {
             return preferred;
         }
-        std::env::temp_dir().join(format!("saturn-selfhost-{}{suffix}.sock", sock_uid()))
+        short_sock(&std::env::temp_dir(), self.uid, name)
     }
 
     /// gvproxy pidfile path — same lifecycle role as [`Self::passt_pid_file`],
@@ -308,17 +312,22 @@ impl Config {
     /// gvproxy's unixgram vfkit socket — the net device endpoint libkrun sends
     /// guest frames to.
     pub fn gvproxy_vfkit_sock(&self) -> PathBuf {
-        self.capped_sock("gvproxy-net.sock", "-net")
+        self.capped_sock("gvproxy-net.sock")
     }
 
     /// gvproxy's control API socket — carries the port-forward expose requests.
     pub fn gvproxy_api_sock(&self) -> PathBuf {
-        self.capped_sock("gvproxy-api.sock", "-api")
+        self.capped_sock("gvproxy-api.sock")
     }
 
     /// Generated gvproxy stack config (suppresses its guest->host conveniences).
     pub fn gvproxy_config_file(&self) -> PathBuf {
         self.run_dir.join("gvproxy.yaml")
+    }
+
+    /// Control API token gvproxy reads at startup; only the launcher holds it.
+    pub fn gvproxy_token_file(&self) -> PathBuf {
+        self.run_dir.join("gvproxy.token")
     }
 
     /// gvproxy log path — kept off the truncated console log like
@@ -356,10 +365,13 @@ const SOCK_PATH_MAX: usize = 107;
 #[cfg(target_os = "macos")]
 const SOCK_PATH_MAX: usize = 103;
 
-/// The current uid for a per-user temp-fallback socket name.
-fn sock_uid() -> u32 {
-    // SAFETY: getuid has no failure mode and no memory effects.
-    unsafe { libc::getuid() }
+fn short_sock(temp: &Path, uid: u32, name: &str) -> PathBuf {
+    let dir = format!("saturn-selfhost-{uid}");
+    let preferred = temp.join(&dir).join(name);
+    if preferred.as_os_str().len() <= SOCK_PATH_MAX {
+        return preferred;
+    }
+    Path::new("/tmp").join(dir).join(name)
 }
 
 /// Trusted runtime configuration is normalized separately from strict browser
@@ -515,6 +527,7 @@ mod tests {
             (c.gvproxy_vfkit_sock(), "gvproxy-net.sock"),
             (c.gvproxy_api_sock(), "gvproxy-api.sock"),
             (c.gvproxy_config_file(), "gvproxy.yaml"),
+            (c.gvproxy_token_file(), "gvproxy.token"),
         ] {
             assert_eq!(path, run.join(name));
         }
@@ -668,25 +681,26 @@ mod tests {
     }
 
     #[test]
-    fn sock_falls_back_to_distinct_capped_tmp_paths_when_run_dir_is_too_long() {
+    fn sock_falls_back_to_a_capped_per_user_dir_when_run_dir_is_too_long() {
         let mut c = cfg(&[]).unwrap();
         // The backend rejects an over-long socket path outright.
         c.run_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
-        let uid = sock_uid();
-        let mut fallbacks = Vec::new();
-        for (got, suffix) in [
-            (c.passt_sock(), ""),
-            (c.gvproxy_vfkit_sock(), "-net"),
-            (c.gvproxy_api_sock(), "-api"),
+        c.uid = u32::MAX;
+        let own = format!("saturn-selfhost-{}", u32::MAX);
+        for (got, name) in [
+            (c.passt_sock(), "passt.sock"),
+            (c.gvproxy_vfkit_sock(), "gvproxy-net.sock"),
+            (c.gvproxy_api_sock(), "gvproxy-api.sock"),
         ] {
-            let name = format!("saturn-selfhost-{uid}{suffix}.sock");
-            assert_eq!(got, std::env::temp_dir().join(name));
+            assert!(got.ends_with(Path::new(&own).join(name)), "{got:?}");
             assert!(got.as_os_str().len() <= SOCK_PATH_MAX);
-            fallbacks.push(got);
+            let deep = PathBuf::from(format!("/{}", "t".repeat(120)));
+            let tmp = Path::new("/tmp").join(&own).join(name);
+            assert_eq!(short_sock(&deep, c.uid, name), tmp);
+            let short = Path::new("/var/tmp");
+            let kept = short.join(&own).join(name);
+            assert_eq!(short_sock(short, c.uid, name), kept);
         }
-        fallbacks.sort();
-        fallbacks.dedup();
-        assert_eq!(fallbacks.len(), 3, "fallback sockets must never collide");
     }
 
     #[test]

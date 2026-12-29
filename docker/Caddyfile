@@ -6,13 +6,11 @@
 #
 # Caddy listens on :8080 (the container's exposed port) and splits paths:
 #   /health → Saturn runtime liveness (localhost:3000)
+#   /api/v1/ws → saturn-app-server / viz-server (localhost:3100)
 #   /api/*  → Saturn runtime (localhost:3000)
-#   /ws     → saturn-app-server / viz-server (localhost:3100)
-#   /c/{id}/{api/*,webhooks/*,ws,health} → saturn-supervisor (localhost:3200)
+#   /c/{id}/{api/*,webhooks/*,health} → saturn-supervisor (localhost:3200)
 #   /*      → static WASM bundle at /app/static/web/public
 #
-# Mirrors Caddyfile.prod (used by run.sh for local release-build smokes) but
-# bound to 8080 + serving from the in-container static asset path.
 # `flush_interval -1` on /api/* keeps SSE streams un-buffered.
 
 # Self-host private app-preview origins (app-<id>.localhost): every path goes
@@ -32,7 +30,7 @@ http://*.localhost:8080 {
 
 	# Other canvases: /c/{id}/… goes to the canvas supervisor, which routes to
 	# that canvas's own runtime and viz server. /c/{id}/ itself is the SPA.
-	@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|ws$|health$)
+	@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|health$)
 	handle @canvas {
 		reverse_proxy localhost:3200 {
 			flush_interval -1
@@ -45,7 +43,7 @@ http://*.localhost:8080 {
 		}
 	}
 
-	handle /ws {
+	handle /api/v1/ws {
 		reverse_proxy localhost:3100
 	}
 

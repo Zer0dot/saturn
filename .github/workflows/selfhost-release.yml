@@ -42,6 +42,11 @@ on:
     paths:
       - "crates/saturn-selfhost/**"
       - "selfhost/package/**"
+      # Packaged with their licenses, or changing which crates are.
+      - "LICENSE"
+      - "docs/icon-credits.md"
+      - "Cargo.lock"
+      - "saturn/Cargo.lock"
       - ".github/workflows/selfhost-release.yml"
       - ".github/workflows/tenant-image.yml"
 
@@ -296,10 +301,11 @@ jobs:
       - name: Build the web client (selfhost image features)
         working-directory: crates/saturn-app-client
         run: |
+          source ../../selfhost/package/versions.env
           rm -rf ../../target/dx/saturn-app-client/release/web/public
           revision="$GITHUB_SHA"
           export SATURN_WASM_REVISION="${revision:0:12}"
-          dx build --release --platform web --no-default-features --features web,ui-production
+          dx build --release --platform web --no-default-features --features "${WEB_FEATURES}"
       - uses: actions/upload-artifact@v4
         with:
           name: native-web
@@ -325,7 +331,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -q
           apt-get install -qy --no-install-recommends \
-            build-essential cmake curl ca-certificates git pkg-config libclang-dev
+            build-essential cmake curl ca-certificates git pkg-config libclang-dev python3
       - uses: actions/checkout@v4
       - name: Install pinned Rust
         run: |
@@ -595,13 +601,16 @@ jobs:
         run: |
           source selfhost/package/versions.env
           export LIBKRUN_REF LIBKRUNFW_VERSION GVPROXY_VERSION CADDY_VERSION VERSION
+          export PASST_VERSION PASST_SNAPSHOT_URL TYPE2_RUNTIME_VERSION E2FSPROGS_URL
+          # versions.env pins the macOS build; Linux ships Ubuntu's package.
+          export MAC_E2FSPROGS_VERSION="${E2FSPROGS_VERSION}"
           export MONOREPO_SHA="${GITHUB_SHA}"
           export IMAGE_REF="ghcr.io/zer0dot/saturn-tenant:selfhost-v${VERSION}"
           export E2FSPROGS_VERSION="$(tar -xzOf dist/saturn-x86_64.tar.gz \
             saturn/usr/share/licenses/MANIFEST.txt | grep -oP 'e2fsprogs \K[^ ]+')"
           # Restrict expansion to our vars — a bare envsubst would also eat the
           # literal $USER in the `usermod -aG kvm $USER` install instruction.
-          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $CADDY_VERSION $E2FSPROGS_VERSION' \
+          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $CADDY_VERSION $E2FSPROGS_VERSION $MAC_E2FSPROGS_VERSION $E2FSPROGS_URL $PASST_VERSION $PASST_SNAPSHOT_URL $TYPE2_RUNTIME_VERSION' \
             < selfhost/package/release-notes.md.tmpl > notes-rendered.md
           # Splice the generated changelog in at the template marker.
           awk -v f=changelog.md \

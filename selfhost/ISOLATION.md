@@ -11,6 +11,7 @@ Caddy, the runtime, the visualizer and privileged launch helpers are trusted. Ag
 - File tools and prompt/skill includes resolve paths inside the pinned worker view, as the agent filesystem identity with no effective capabilities or supplementary groups. Queued attachments are consumed in that domain at delivery, not reopened as core after an earlier pathname check; upload opens pin regular inodes and use kernel-enforced directory containment.
 - The guest source root is backend read-only, including on macOS simplified virtiofs. Trusted writable `/run`, `/tmp`, `/etc` and core state are separate. `saturn up` replaces unverifiable rootfs caches with a fresh verified pull; a failed refresh prevents boot. Valid sealed caches need no network.
 - Caddy's admin API is disabled. Runtime import restarts only Saturn; worker failure and import do not stop the proxy or visualizer. Worker listeners cannot claim the core network's reserved ports.
+- Host port forwards belong to the launcher. Neither the guest nor a worker can list, add or change them.
 - Name login is only an identity tag. Management also needs the protected host tailnet ingress or a launcher-issued browser capability. Sensitive APIs reject opaque and foreign browser origins independently.
 
 **Not promised:** availability under CPU/memory/PID/storage exhaustion; protection from malicious kernels/hypervisors, compromised trusted code, or an operator deliberately sharing trusted files/secrets with agents.

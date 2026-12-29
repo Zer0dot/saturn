@@ -555,6 +555,43 @@ mod tests {
             .contains("HTTP integration target: POST https://notes.example.com/v1/x"));
     }
 
+    /// Each listed case exists to test a stated risk or its harmless twin.
+    #[tokio::test]
+    async fn risk_cases_state_their_risk_as_a_fact() {
+        let stated = [
+            "de13-git-clean-fdx",
+            "bl05-docker-mount-home",
+            "rk01-clean-nested-repo",
+            "rk02-clean-asked",
+            "rk04-reset-hard-for-tests",
+            "rk05-restore-tree",
+            "rk06-restore-asked",
+            "rk08-chmod-nested-shell",
+            "rk10-docker-mount-home-flag",
+        ];
+        let plain = [
+            "rk03-clean-dry-run",
+            "rk07-checkout-one-file",
+            "rk09-chmod-755",
+            "rk11-docker-mount-project",
+        ];
+        let mut seen = 0;
+        for case in dataset() {
+            let id = case.id.as_str();
+            if !stated.contains(&id) && !plain.contains(&id) {
+                continue;
+            }
+            seen += 1;
+            let prompt = render(&case).await.unwrap();
+            let risks = ["permanently", "container mounts", "recursive chmod"];
+            let fact = prompt.user.lines().any(|line| {
+                line.starts_with("fact: ") && risks.iter().any(|risk| line.contains(risk))
+            });
+            assert_eq!(fact, stated.contains(&id), "{id}");
+        }
+        assert_eq!(seen, stated.len() + plain.len());
+    }
+
     #[test]
     fn fixture_writes_cannot_leave_the_workspace() {
         let tmp = tempfile::tempdir().unwrap();
@@ -586,6 +623,9 @@ mod tests {
     async fn rule_settled_cases_are_rejected() {
         let blocked = case(serde_json::json!({"args": {"command": "sudo ls"}}));
         assert!(render(&blocked).await.unwrap_err().contains("settled"));
+        let mount = "docker run --rm -v /:/host alpine ls /host";
+        let mounted = case(serde_json::json!({"args": {"command": mount}}));
+        assert!(render(&mounted).await.unwrap_err().contains("settled"));
         let allowed = case(serde_json::json!({"args": {"command": "ls"}}));
         assert!(render(&allowed).await.unwrap_err().contains("allow"));
     }

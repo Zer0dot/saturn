@@ -66,6 +66,8 @@ pub struct GvproxySpec {
     pub api_sock: PathBuf,
     /// Generated YAML config disabling gvproxy's guest->host conveniences.
     pub config_file: PathBuf,
+    /// Control API token file; exists only while gvproxy starts.
+    pub token_file: PathBuf,
     pub pid_file: PathBuf,
     /// Never the guest console log, which libkrun truncates at VM start.
     pub log_file: PathBuf,
@@ -284,6 +286,7 @@ mod tests {
             vfkit_sock: PathBuf::from("/n"),
             api_sock: PathBuf::from("/a"),
             config_file: PathBuf::from("/c"),
+            token_file: PathBuf::from("/t"),
             pid_file: PathBuf::from("/p"),
             log_file: PathBuf::from("/l"),
         });

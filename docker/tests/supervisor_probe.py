@@ -45,7 +45,7 @@ class Handler(socketserver.StreamRequestHandler):
             name, value = line.decode().split(':', 1)
             headers[name.lower()] = value.strip()
         key = headers.get('sec-websocket-key')
-        if len(request) < 2 or request[1] != b'/ws' or key is None:
+        if len(request) < 2 or request[1] != b'/api/v1/ws' or key is None:
             self.wfile.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
             return
         accept = base64.b64encode(hashlib.sha1((key + '%s').encode()).digest()).decode()
@@ -147,7 +147,7 @@ class Client:
         return '; '.join(f'{name}={value}' for name, value in held.items())
 
     def session(self):
-        """What a browser sends on `/c/{id}/ws`: the login, never the operator grant."""
+        """The login alone, without any operator grant."""
         assert self.cookies and OPERATOR not in self.cookies, self.cookies.keys()
         return '; '.join(f'{name}={value}' for name, value in self.cookies.items())
 
@@ -294,10 +294,10 @@ def main():
         for canvas, other in ((x, y), (y, x)):
             listed = [agent['id'] for agent in client.json(ROUTER, 'GET', f'/c/{canvas}/api/v1/agents')]
             assert agents[canvas] in listed and agents[other] not in listed, 'router crossed canvases'
-            # The socket opens on the login alone: no operator grant is sent.
-            assert websocket(f'/c/{canvas}/ws', client.session()) == (101, f'{CANVASES}/{canvas}/state/viz.db')
-            assert websocket(f'/c/{canvas}/ws', None) == (401, None)
-            assert websocket(f'/c/{canvas}/ws', client.session(), 'http://elsewhere.example') == (403, None)
+            # The router checks login and membership; only the real viz server asks for a grant.
+            assert websocket(f'/c/{canvas}/api/v1/ws', client.session()) == (101, f'{CANVASES}/{canvas}/state/viz.db')
+            assert websocket(f'/c/{canvas}/api/v1/ws', None) == (401, None)
+            assert websocket(f'/c/{canvas}/api/v1/ws', client.session(), 'http://elsewhere.example') == (403, None)
         assert agents[x] not in json.dumps(client.json(DEFAULT, 'GET', '/api/v1/agents'))
 
         # Membership decides the socket, canvas by canvas: a stranger opens
@@ -312,10 +312,10 @@ def main():
         invite = client.json(ROUTER, 'POST', f'/c/{x}/api/v1/canvas/invites')
         member.json(ROUTER, 'POST', f'/c/{x}/api/v1/canvas/invites/accept', {'token': invite['token']})
         for canvas in (x, y):
-            assert websocket(f'/c/{canvas}/ws', stranger.session()) == (403, None)
+            assert websocket(f'/c/{canvas}/api/v1/ws', stranger.session()) == (403, None)
             assert stranger.status(ROUTER, f'/c/{canvas}/api/v1/agents') == 403
-        assert websocket(f'/c/{x}/ws', member.session()) == (101, f'{CANVASES}/{x}/state/viz.db')
-        assert websocket(f'/c/{y}/ws', member.session()) == (403, None)
+        assert websocket(f'/c/{x}/api/v1/ws', member.session()) == (101, f'{CANVASES}/{x}/state/viz.db')
+        assert websocket(f'/c/{y}/api/v1/ws', member.session()) == (403, None)
         assert member.status(ROUTER, f'/c/{x}/api/v1/agents') == 200
         response, raw = client.call(ROUTER, 'GET', '/c/unknown/api/v1/me')
         assert response.status == 404 and json.loads(raw) == {'error': 'unknown_canvas'}, (response.status, raw)

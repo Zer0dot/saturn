@@ -231,6 +231,8 @@ PATH_MAP = {
     'README.md': PLAN_ONLY,
     'AGENTS.md': PLAN_ONLY,
     'saturn/AGENTS.md': ([], True, False, False, True),
+    '.agents/skills/review-docs/SKILL.md': PLAN_ONLY,
+    '.github/ISSUE_TEMPLATE/config.yml': PLAN_ONLY,
     'selfhost/README.md': PLAN_ONLY,
     'docs/runtime/bash-rtk.md': PLAN_ONLY,
     'selfhost/package/verify-stack.py': SELFHOST,
@@ -296,6 +298,22 @@ class PathMap(unittest.TestCase):
         # Other workflows are plan-only because no CI job executes them.
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         self.assertNotRegex(workflow, r'uses:\s*\./')
+
+
+class ReleaseNotes(unittest.TestCase):
+    def test_every_template_variable_is_set_and_substituted(self):
+        # Only the publish job renders the notes; envsubst blanks an unset name.
+        template = (ROOT / 'selfhost/package/release-notes.md.tmpl').read_text()
+        used = set(re.findall(r'\$\{(\w+)\}', template))
+        workflow = (ROOT / '.github/workflows/selfhost-release.yml').read_text()
+        step = workflow.split('- name: Render release notes\n')[1].split('- name:')[0]
+        substituted = re.search(r"envsubst '([^']+)'", step)[1].replace('$', '').split()
+        self.assertEqual(sorted(substituted), sorted(used))
+        pinned = set(re.findall(r'^(\w+)=', (ROOT / 'selfhost/package/versions.env').read_text(), re.M))
+        exported = set(re.findall(r'^\s*export (\w+)="', step, re.M))
+        for names in re.findall(r'^\s*export ([\w ]+)$', step, re.M):
+            exported |= set(names.split()) & (pinned | {'VERSION'})
+        self.assertLessEqual(used, exported)
 
 
 def cargo_path_dependencies():
@@ -888,14 +906,15 @@ class Commands(unittest.TestCase):
             'cargo', 'test', '--test', 'api_rest', '--test', 'new_security'])
         self.assertEqual(run.call_count, 1)
 
-    def test_lint_unit_lane_keeps_strict_lint_then_unit_and_documentation_tests(self):
+    def test_lint_unit_lane_keeps_strict_lint_then_unit_documentation_and_eval_tests(self):
         with patch.object(checks, 'run') as run:
             checks.runtime('lint-unit')
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             ['cargo', 'fmt', '--check'],
             ['cargo', 'clippy', '--all-targets', '--', '-D', 'warnings'],
             ['cargo', 'test', '--lib', '--bins'],
-            ['cargo', 'test', '--doc']])
+            ['cargo', 'test', '--doc'],
+            ['cargo', 'test', '--features', 'approval-eval', '--bin', 'approval_eval']])
 
     def test_runtime_matrix_runs_every_mode(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()

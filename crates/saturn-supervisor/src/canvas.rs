@@ -323,6 +323,13 @@ impl Run {
                 "VIZ_SERVER_BIND",
                 format!("127.0.0.1:{}", self.canvas.viz_port),
             )
+            .env(
+                "VIZ_RUNTIME_API",
+                format!(
+                    "http://127.0.0.1:{}/c/{}/api/v1",
+                    self.canvas.api_port, self.id
+                ),
+            )
             .env("VIZ_DB_PATH", self.viz_path())
             .env("HOME", state.join("core-home"))
             .env("SQLITE_TMPDIR", state.join("sqlite-tmp"));

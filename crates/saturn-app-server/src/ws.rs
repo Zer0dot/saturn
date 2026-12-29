@@ -12,9 +12,13 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::db::{self, Db};
+use crate::gate::Gate;
 use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
 
 const CANVAS_ID: &str = "default";
+
+/// Under the API base: a browser sends the operator cookie only there.
+pub const PATH: &str = "/api/v1/ws";
 
 /// Keepalive cadence, comfortably under proxy idle caps (~100-125s).
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -71,6 +75,7 @@ async fn outbound_loop<S, E>(
 /// Shared server state accessible from all handlers.
 pub struct AppState {
     pub db: Db,
+    pub gate: Gate,
     pub sessions: Mutex<HashMap<Uuid, Session>>,
     pub tx: broadcast::Sender<ServerMessage>,
 }
@@ -84,8 +89,7 @@ pub struct Session {
 const IDENTITY_COOKIE: &str = "saturn_user";
 const MAX_ID_LEN: usize = 64;
 
-/// Presence identity from the plain id cookie. Unverifiable here (no runtime
-/// DB): login trusts the network, so presence is what the client claims.
+/// Presence identity from the plain id cookie; the gate checks that it exists.
 fn session_user_id(headers: &HeaderMap) -> Result<String, &'static str> {
     let header = headers
         .get(axum::http::header::COOKIE)
@@ -108,7 +112,7 @@ fn session_user_id(headers: &HeaderMap) -> Result<String, &'static str> {
     Ok(value.to_string())
 }
 
-/// Axum handler for `GET /ws`. Resolves the identity cookie then upgrades.
+/// Upgrades a caller that has an identity cookie and passes the runtime's gates.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -121,6 +125,10 @@ pub async fn ws_handler(
             return StatusCode::UNAUTHORIZED.into_response();
         }
     };
+    if let Err(status) = state.gate.check(&headers).await {
+        tracing::warn!(%status, "WS upgrade refused by the runtime");
+        return status.into_response();
+    }
 
     tracing::info!(user_id = %user_id, "WS upgrade accepted");
     // Arc<str> once: broadcasts clone a pointer, not a String (cursors ~30Hz×N).

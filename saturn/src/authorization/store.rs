@@ -967,6 +967,11 @@ mod tests {
         let state = view(&pool, "user", Some("agent")).await.unwrap();
         assert!(state.history.is_empty());
         assert_eq!(state.revision, 0);
+        let paths = Edit {
+            active: Some(grants(crate::approval::redact::ORDINARY_PATHS)),
+            ..settings(0)
+        };
+        edit(&pool, "user", paths).await.unwrap();
     }
 
     #[tokio::test]

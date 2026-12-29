@@ -158,6 +158,10 @@ fn mac_spec_wires_gvproxy_backend_from_config() {
         PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy.yaml")
     );
     assert_eq!(
+        gv.token_file,
+        PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy.token")
+    );
+    assert_eq!(
         gv.pid_file,
         PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy.pid")
     );

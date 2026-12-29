@@ -47,7 +47,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.seen.append(self.path)
         self.server.headers = self.headers
-        if self.path in ("/ws", "/c/x/ws"):
+        if self.path in ("/api/v1/ws", "/c/x/api/v1/ws"):
             self.websocket()
         elif self.path in ("/api/events", "/c/x/api/events"):
             self.events()
@@ -109,7 +109,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
 
 class CaddyBoundary(unittest.TestCase):
-    def websocket_roundtrip(self, port, payload, upstream, path="/ws"):
+    def websocket_roundtrip(self, port, payload, upstream, path="/api/v1/ws"):
         key = base64.b64encode(os.urandom(16)).decode()
         with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
             connection.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
@@ -165,9 +165,13 @@ class CaddyBoundary(unittest.TestCase):
 
     def test_effective_admin_disabled_and_real_routes(self):
         caddy = shutil.which("caddy")
-        self.assertIsNotNone(caddy, "Caddy 2.8.4 is required; do not skip this gate")
-        version = subprocess.check_output([caddy, "version"], text=True)
-        self.assertTrue(version.startswith("v2.8.4 "), version)
+        version = subprocess.check_output([caddy, "version"], text=True) if caddy else "none"
+        if not version.startswith("v2.8.4 "):
+            reason = (f"requires Caddy v2.8.4 on PATH, found {version.split()[0]}; "
+                      "CI installs it with .github/scripts/install-test-caddy.sh")
+            if "CI" in os.environ:
+                self.fail(reason)
+            self.skipTest(reason)
         for name in ("Caddyfile", "Caddyfile.prod", "docker/Caddyfile"):
             with self.subTest(config=name), tempfile.TemporaryDirectory() as temp:
                 adapted = json.loads(subprocess.check_output(
@@ -227,6 +231,10 @@ class CaddyBoundary(unittest.TestCase):
                     for route in routes:
                         with urllib.request.urlopen(base + route, timeout=2) as response:
                             self.assertEqual(response.read(), route.encode())
+                    with urllib.request.urlopen(urllib.request.Request(
+                            base + "/api/v1/ws?app", headers={"Host": "app-1.localhost"}), timeout=2) as response:
+                        self.assertEqual(response.read(), b"/api/v1/ws?app")
+                    self.assertEqual((api.seen.pop(), viz.seen), ("/api/v1/ws?app", []))
                     self.websocket_roundtrip(port, ("boundary-" + name).encode(), viz)
                     self.streaming_event_before_eof(port, api)
                     with urllib.request.urlopen(base + "/", timeout=2) as response:
@@ -241,9 +249,9 @@ class CaddyBoundary(unittest.TestCase):
                     for route in canvas_routes:
                         with urllib.request.urlopen(base + route, timeout=2) as response:
                             self.assertEqual(response.read(), route.encode())
-                    self.websocket_roundtrip(port, ("canvas-" + name).encode(), supervisor, "/c/x/ws")
+                    self.websocket_roundtrip(port, ("canvas-" + name).encode(), supervisor, "/c/x/api/v1/ws")
                     self.streaming_event_before_eof(port, supervisor, "/c/x/api/events")
-                    self.assertEqual(supervisor.seen, [*canvas_routes, "/c/x/ws", "/c/x/api/events"])
+                    self.assertEqual(supervisor.seen, [*canvas_routes, "/c/x/api/v1/ws", "/c/x/api/events"])
                     self.assertEqual([server.seen for server in (api, viz)], before)
                     # A caller's forwarding claims are replaced on the canvas
                     # route exactly as on the default one.
@@ -258,7 +266,7 @@ class CaddyBoundary(unittest.TestCase):
                     self.assertEqual(arrived[1], arrived[0])
                     self.assertEqual(arrived[1], {"X-Forwarded-For": ["127.0.0.1"], "X-Forwarded-Proto": ["http"],
                                                   "X-Forwarded-Host": [f"127.0.0.1:{port}"]})
-                    for route in ("/c/x/", "/c/x/health/more", "/c/x/wsx", "/c/api/probe"):
+                    for route in ("/c/x/", "/c/x/health/more", "/c/x/ws", "/c/api/probe"):
                         with urllib.request.urlopen(base + route, timeout=2) as response:
                             self.assertEqual(response.read(), route.encode() if name == "Caddyfile" else b"trusted static")
                     self.assertEqual(len(supervisor.seen), 5)

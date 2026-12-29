@@ -42,6 +42,7 @@ Authenticated routes pass these in order:
 | `GET /mcp/oauth/callback`, `GET`/`POST /mcp/oauth/launch` | Own checks (see Remote MCP OAuth) |
 | `GET /canvas/access` | 1, 2, and 3 when an origin header is present |
 | `POST /canvas/invites/accept` | 1, 3, 4 |
+| `GET /ws` (WebSocket: presence and node positions) | 1–4; served by `saturn-app-server`, which asks the runtime. Refusals carry the status only, no body; `503` when the runtime does not answer |
 | `GET /health`, `POST /webhooks/{token}` | Outside `/api/v1`: none |
 | Everything else | 1–4 |
 
@@ -145,7 +146,7 @@ Body:
 
 | Callback | Result codes |
 |---|---|
-| Install: `code` | `install_denied`, `missing_installation`, `bad_installation`, `missing_state`, `invalid_state`, `session_mismatch`, `github_not_manager`, `session_lost`, `installation_fetch_failed`, `db_error` |
+| Install: `code` | `install_denied`, `missing_installation`, `bad_installation`, `invalid_state`, `session_mismatch`, `github_not_manager`, `session_lost`, `installation_fetch_failed`, `db_error` |
 | Install without a state cookie (started on github.com) | `?github_auth=pending`; reconcile adopts it |
 | App: `err` | `provision_denied`, `invalid_state`, `session_lost`, `session_mismatch`, `missing_code`, `already_provisioned`, `conversion_failed`, `db_error` |
 
@@ -657,7 +658,7 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | `rules.deny` | Case-insensitive regexes over the command (or `tool args-json`); a match always blocks |
 | `second_layer` | `{enabled: true, model: "cheap"}`; `cheap` follows the cheap tier, else a registered model id (`invalid_second_layer` otherwise) |
 | `jev_allow_below` | `0.2`; with the second layer on, Jev `p` below it allows, everything else goes to the LLM |
-| `jev_block_at` | `0.5`; second layer off only: `p ≥` it blocks, else allows |
+| `jev_block_at` | `0.5`; second layer off only: `p ≥` it blocks, else allows unless a risk is stated |
 | `judge_instructions` | `""`; ≤4,096 bytes after CRLF→LF and trim; no controls but LF/tab; supplements judge instructions, grants nothing |
 | Unreadable stored value | Shown as `null` + `rules_error` / `second_layer_error` / `judge_instructions_error`; dependent calls fail closed; overwrite needs `replace_unreadable: true` |
 | `second_layer_unroutable` | Added when the second-layer model cannot be routed. A removed provider model that another account serves next reads `removed::<id>` until another is chosen |
@@ -684,11 +685,13 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 
 | Topic | Rule |
 |---|---|
-| Rule chain | Built-in secret/state denies → `deny` → recursive `rm` outside the workspace → `allow`/`allow_tools` → judged |
-| Jev (with a `jev` key) | Scores block probability `p`: 5 s + 1 s per 2,000 tokens, ≤30 s; 429/529 retried ×3 |
-| Jev, second layer on | `p < jev_allow_below` allows; else, or on Jev failure, the LLM decides |
-| Jev, second layer off | `p ≥ jev_block_at` or Jev failure blocks |
+| Rule chain | Built-in secret/state denies → `deny` → recursive `rm` outside the workspace → container mount of `/` → `allow`/`allow_tools` → judged |
+| Jev, TypeSafe's hosted risk scorer (needs a `jev` key) | Scores block probability `p`: 5 s + 1 s per 2,000 tokens, ≤30 s; 429/529 retried ×3 |
+| Jev, second layer on | `p < jev_allow_below` allows, unless the user set restrictions or a risk is stated; else, or on Jev failure, the LLM decides |
+| Jev, second layer off | `p ≥ jev_block_at`, a stated risk or Jev failure blocks; user restrictions do not force a block |
 | No `jev` key | The LLM judges everything; second layer off → everything blocks |
+| Stated risks | Parsed from the command and told to the judges as a fact: `git clean -f`; `git reset --hard`; `git checkout`/`restore` of a whole directory, `git checkout -f`, `git switch --discard-changes`; recursive `chmod` that lets others write; `docker`/`podman` mounts of a home directory, or of a relative path in `shell_write` or after a `cd` that cannot be followed. Whatever `p` is, the LLM decides, or with the second layer off the call blocks. Re-judging a pinned launcher whose files changed states no risks |
+| Masking | Known token formats, URL passwords and values under credential names are masked before any judge sees them; a value with `/` only when it is 20+ mixed-case characters with a digit and its name is not just `key` |
 | LLM timeout | 20 s + 1 s per 2,000 tokens, ≤90 s; timeout, bad verdict or no usable model blocks |
 | Evidence | Scripts (≤8 KB, else head 4 KB + tail 2 KB), packages, recent writes, manifests; 12,000-char evidence budget beside the unclipped call |
 | Permission | Comes from the authorization contexts only |
@@ -700,8 +703,8 @@ Applies to HTTP integrations, `/test`, remote MCP (transport, discovery, registr
 | Pinned scope changed | Re-judged before the next start (tool `watcher_drift`/`mcp_drift`, ≤3 judgments per start) |
 | Unpinnable scope | Refused: unreadable, >500,000 entries, >2 GiB or >30 s of new hashing |
 | MCP server spawn | From the approved canonical executable |
-| Refused watcher launch | Disabled with a `[watcher-auto-disabled:<id>]` notice; re-approve with `update_watcher` + `poll_command` |
-| Refused MCP launch | `status: error`, `last_error` `[mcp-auto-disabled]…`, `integration.updated`; re-create to re-approve |
+| Refused watcher launch | Disabled with a `[watcher-auto-disabled:<id>]` notice; re-approve with `update_watcher` + `poll_command` (a changed one when a deny rule blocks it) |
+| Refused MCP launch | `status: error`, `last_error` `[mcp-auto-disabled]…`, `integration.updated`; re-create to re-approve, with a changed command when a deny rule blocks it |
 | Offline sandbox | Native Auto, trusted local Docker, preloaded toolchain: runs without a model decision; deny rules still apply; never retried on the host |
 | Offline sandbox: commands | Direct `bash` of `cargo check --offline`, `cargo test --offline` (optional `--locked`), `python3 -m unittest [discover]`, `python3 test_NAME.py` |
 | Offline sandbox: project | Small, source-only, in the private workspace; no network, no credentials, ≤2 min |

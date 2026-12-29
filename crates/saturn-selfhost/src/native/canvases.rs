@@ -80,6 +80,10 @@ pub(super) fn child_plan(parent: &Plan, id: &str, api: u16, viz: u16) -> Result<
     server
         .env
         .push(("VIZ_SERVER_BIND".into(), format!("127.0.0.1:{viz}")));
+    server.env.push((
+        "VIZ_RUNTIME_API".into(),
+        format!("http://127.0.0.1:{api}/c/{id}/api/v1"),
+    ));
     server.env.push(("VIZ_DB_PATH".into(), viz_db));
     Ok(Plan {
         cwd: root,

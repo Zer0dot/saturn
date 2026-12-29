@@ -140,6 +140,16 @@ mod tests {
     }
 
     #[test]
+    fn steps_may_name_ordinary_paths() {
+        let steps: Vec<_> = crate::approval::redact::ORDINARY_PATHS
+            .iter()
+            .filter(|step| !step.contains("://"))
+            .collect();
+        let guide = json!({ "steps": steps });
+        assert!(validated_guide(&guide).is_ok());
+    }
+
+    #[test]
     fn personal_gmail_setup_preserves_public_options_and_scope() {
         let guide = json!({
             "steps": ["Create a web client."],

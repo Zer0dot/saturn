@@ -12,6 +12,7 @@
 #   /usr/local/bin/saturn-app-server    (this workspace)
 #   /usr/local/bin/saturn-supervisor    (this workspace)
 #   /app/static/web/public/             (dx WASM bundle for the client)
+#   /licenses/                          (licenses of all of the above and RTK)
 #
 # Cache mounts on /usr/local/cargo/registry and per-workspace target dirs
 # keep warm rebuilds in the ~60s range. Cold builds are ~5-10min.
@@ -72,6 +73,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
 
+# --- Licenses ---
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    selfhost/package/image-notices.sh /licenses
+
 # -----------------------------------------------------------------------------
 # Stage 2: tenant — Ubuntu 24.04 runtime (the public ghcr image).
 # Isolated agent package root, gh + node + python toolchains, plus Caddy
@@ -118,7 +124,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Caddy — used only in tenant role for /api → Saturn, /ws → viz-server,
+# Caddy — used only in tenant role for /api → Saturn, its socket → viz-server,
 # /* → static WASM. Pinned to 2.8.4 (Aug 2024 release, stable). Arch comes from
 # `dpkg --print-architecture` (amd64|arm64, matching Caddy's release asset
 # naming) rather than the buildx TARGETARCH arg, so the download is
@@ -127,6 +133,8 @@ RUN ARCH="$(dpkg --print-architecture)" \
     && curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_${ARCH}.tar.gz" \
       -o /tmp/caddy.tgz \
     && tar -xzf /tmp/caddy.tgz -C /usr/local/bin/ caddy \
+    && mkdir -p /usr/share/licenses/saturn \
+    && tar -xzf /tmp/caddy.tgz -O LICENSE > /usr/share/licenses/saturn/caddy-LICENSE \
     && rm /tmp/caddy.tgz \
     && chmod +x /usr/local/bin/caddy
 
@@ -139,6 +147,25 @@ COPY --from=builder /usr/local/bin/saturn-supervisor /usr/local/bin/saturn-super
 
 # Static WASM bundle (served by Caddy in tenant role).
 COPY --from=builder /app/static /app/static
+
+# Licenses of everything above that is not an Ubuntu or Node.js package, which
+# keep theirs in /usr/share/doc. The build fails if one is missing.
+COPY --from=builder /licenses /usr/share/licenses/saturn
+RUN --mount=type=bind,source=selfhost/package,target=/tmp/package \
+    cd /usr/share/licenses/saturn \
+    && python3 /tmp/package/go-notices.py caddy /usr/local/bin/caddy > caddy-THIRD-PARTY-NOTICES.txt \
+    && curl -fsSL --retry 3 -o gh-LICENSE \
+      "https://raw.githubusercontent.com/cli/cli/v$(dpkg-query -W -f='${Version}' gh)/LICENSE" \
+    && gh licenses > gh-THIRD-PARTY-NOTICES.txt \
+    && /tmp/package/check-licenses.sh . \
+      saturn-LICENSE icon-credits.md rust-std-COPYRIGHT.html rtk-LICENSE caddy-LICENSE gh-LICENSE \
+      "caddy-THIRD-PARTY-NOTICES.txt:Go modules in caddy$" \
+      "gh-THIRD-PARTY-NOTICES.txt:GitHub CLI third-party dependencies" \
+      "THIRD-PARTY-NOTICES.txt:Rust crates in saturn$" \
+      "THIRD-PARTY-NOTICES.txt:Rust crates in saturn-app-server$" \
+      "THIRD-PARTY-NOTICES.txt:Rust crates in saturn-supervisor$" \
+      "THIRD-PARTY-NOTICES.txt:Rust crates in web (WebAssembly client)$" \
+      "THIRD-PARTY-NOTICES.txt:Rust crates in rtk$"
 
 # Saturn baseline config; docker/entrypoint.sh exports the /data path overrides.
 COPY saturn/saturn.docker.toml /app/saturn.toml

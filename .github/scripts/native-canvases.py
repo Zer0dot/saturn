@@ -1,5 +1,6 @@
 """Exercise the browser's local canvas handoff through the real native stack."""
 
+import http.client
 import http.cookiejar
 import json
 import os
@@ -24,8 +25,9 @@ def verify(home):
                SATURN_PORT=app, SATURN_NATIVE_API_PORT=api, SATURN_NATIVE_VIZ_PORT=viz,
                SATURN_NATIVE_BUNDLE=Path('bundle').resolve(), SATURN_CODEX_OAUTH='0')
     (home / 'run').mkdir(mode=0o700)
+    jar = http.cookiejar.CookieJar()
     browser = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        urllib.request.HTTPCookieProcessor(jar))
 
     def request(path, data=None):
         payload = json.dumps(data).encode() if data is not None else None
@@ -36,6 +38,29 @@ def verify(home):
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
+
+    def handshake(path, cookies, sender=origin):
+        connection = http.client.HTTPConnection('127.0.0.1', int(app), timeout=10)
+        headers = {'Origin': sender, 'Connection': 'Upgrade', 'Upgrade': 'websocket',
+                   'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'c2F0dXJuLXNvY2tldC1rZXk='}
+        if cookies:
+            headers['Cookie'] = cookies
+        connection.request('GET', path + '/api/v1/ws', headers=headers)
+        status = connection.getresponse().status
+        connection.close()
+        return status
+
+    def presence(path):
+        # The jar scopes cookies by path, as a browser does.
+        held = urllib.request.Request(origin + path + '/api/v1/ws')
+        jar.add_cookie_header(held)
+        cookies = held.get_header('Cookie')
+        login = '; '.join(c for c in cookies.split('; ') if c.startswith('saturn_user='))
+        assert login and login != cookies, path
+        assert handshake(path, cookies) == 101, path
+        assert handshake(path, cookies, 'http://localhost:1') == 403, path
+        assert handshake(path, login) == 403, path
+        assert handshake(path, None) == 401, path
 
     def launcher(command):
         subprocess.run(['target/debug/saturn-selfhost', command], env=env,
@@ -71,6 +96,8 @@ def verify(home):
         assert request('/api/v1/operator/canvas-session', {'canvas_id': canvas['id']})[0] == 204
         assert json.loads(request(path + '/api/v1/me')[1])['id'] == owner
         assert request('/c/missing/api/v1/me')[0] == 404
+        presence('')
+        presence(path)
     finally:
         launcher('down')
     launcher('up')

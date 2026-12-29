@@ -158,6 +158,7 @@ fn drift_evidence_shows_the_pinned_bytes_of_every_change_or_nothing() {
         let guard = pin::Guard::new(&none);
         drift_subject(
             &guard,
+            &rules::Roots::new([], None, &none),
             LaunchKind::Watcher,
             "node zz.js",
             &approved,
@@ -245,7 +246,16 @@ fn drift_evidence_refuses_a_file_retargeted_into_protection() {
     let guard = pin::Guard::new(&protected);
     let changes = approved.changes(&now).unwrap();
     let kind = LaunchKind::Watcher;
-    let evidence = drift_subject(&guard, kind, "node same.js", &approved, &now, &changes);
+    let roots = rules::Roots::new([], None, &protected);
+    let evidence = drift_subject(
+        &guard,
+        &roots,
+        kind,
+        "node same.js",
+        &approved,
+        &now,
+        &changes,
+    );
     assert!(matches!(evidence, Evidence::Protected(_)), "{evidence:?}");
 }
 
@@ -281,4 +291,26 @@ async fn same_command_watchers_of_two_agents_keep_separate_pins() {
     let base = Some(other.path());
     let theirs = drift_as(&env, "agent-2", LaunchKind::Watcher, POLL, base, None).await;
     assert_eq!(theirs, None);
+}
+
+#[tokio::test]
+async fn drift_of_a_risky_launcher_states_its_risk_again() {
+    let env = env().await;
+    let ws = env.ws.path();
+    store_layer(&env, false, SecondLayerModel::Cheap).await;
+    for (command, risky) in [
+        ("docker run -v ./data:/h alpine", false),
+        ("docker run -v ~:/h alpine", true),
+    ] {
+        let args = json!({"name": "w", "poll_command": command});
+        after_allow(&ctx(&env, true), "create_watcher", &args).await;
+        std::fs::write(ws.join("new.js"), command).unwrap();
+        let (judges, _) = judged_by(Some(0.0), FakeLlm::allowing());
+        let drift = drift_of(&env, LaunchKind::Watcher, command, Some(ws), None);
+        let refused = with_launch_judges(judges, drift).await;
+        let stated = refused
+            .as_ref()
+            .is_some_and(|why| why.contains("the user's home directory"));
+        assert_eq!((refused.is_some(), stated), (risky, risky), "{refused:?}");
+    }
 }

@@ -397,7 +397,7 @@ fn only_globs_the_shell_expands_hit_protected_state() {
 }
 
 /// Heredoc shapes where a line-based parse would hide `CMD` from bash.
-const DESYNCS: &[&str] = &[
+pub(super) const DESYNCS: &[&str] = &[
     "cat <<'EOF' \\\n| bash\nCMD\nEOF",
     "cat <<'EOF' >a\nEOF \ncat <<'X' >b\nEOF\nCMD\nX",
     "cat <<'EOF' >a\nEOF\r\ncat <<'X' >b\nEOF\nCMD\nX",

@@ -37,8 +37,8 @@ case "$(uname -m)" in
     *) echo "ERROR: unsupported arch $(uname -m)" >&2; exit 1 ;;
 esac
 case "${os}-${arch}" in
-    linux-x86_64) caddy_asset=linux_amd64 caddy_sha="${CADDY_LINUX_AMD64_SHA256}" ;;
-    macos-aarch64) caddy_asset=mac_arm64 caddy_sha="${CADDY_MAC_ARM64_SHA256}" ;;
+    linux-x86_64) target=x86_64-unknown-linux-gnu caddy_asset=linux_amd64 caddy_sha="${CADDY_LINUX_AMD64_SHA256}" ;;
+    macos-aarch64) target=aarch64-apple-darwin caddy_asset=mac_arm64 caddy_sha="${CADDY_MAC_ARM64_SHA256}" ;;
     *) echo "ERROR: no native bundle for ${os}-${arch}" >&2; exit 1 ;;
 esac
 name="saturn-native-${VERSION}-${os}-${arch}"
@@ -87,8 +87,28 @@ install -m 0755 "${viz_target}/release/saturn-app-server" "${stage}/bin/saturn-a
 install -m 0755 "${caddy_dir}/caddy" "${stage}/bin/caddy"
 install -m 0644 "${caddy_dir}/LICENSE" "${stage}/licenses/caddy-LICENSE"
 rm -rf "${caddy_dir}"
+install -m 0644 "${REPO_ROOT}/LICENSE" "${stage}/licenses/saturn-LICENSE"
+install -m 0644 "${REPO_ROOT}/docs/icon-credits.md" "${stage}/licenses/icon-credits.md"
+notices="${stage}/licenses/THIRD-PARTY-NOTICES.txt"
+"${SCRIPT_DIR}/third-party-notices.sh" bin/saturn \
+    "${REPO_ROOT}/saturn/Cargo.toml" "${target}" >"${notices}"
+"${SCRIPT_DIR}/third-party-notices.sh" bin/saturn-app-server \
+    "${REPO_ROOT}/crates/saturn-app-server/Cargo.toml" "${target}" >>"${notices}"
+"${SCRIPT_DIR}/third-party-notices.sh" "web (WebAssembly client)" \
+    "${REPO_ROOT}/crates/saturn-app-client/Cargo.toml" wasm32-unknown-unknown \
+    --no-default-features --features "${WEB_FEATURES}" >>"${notices}"
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "${stage}/licenses/rust-std-COPYRIGHT.html"
+python3 "${SCRIPT_DIR}/go-notices.py" bin/caddy "${stage}/bin/caddy" \
+    >"${stage}/licenses/caddy-THIRD-PARTY-NOTICES.txt"
 cp -R "${WEB_DIR}/." "${stage}/web/"
 install -m 0644 "${REPO_ROOT}/saturn/saturn.native.toml" "${stage}/saturn.native.toml"
+
+"${SCRIPT_DIR}/check-licenses.sh" "${stage}/licenses" \
+    saturn-LICENSE icon-credits.md rust-std-COPYRIGHT.html caddy-LICENSE \
+    "caddy-THIRD-PARTY-NOTICES.txt:Go modules in bin/caddy$" \
+    "THIRD-PARTY-NOTICES.txt:Rust crates in bin/saturn$" \
+    "THIRD-PARTY-NOTICES.txt:Rust crates in bin/saturn-app-server$" \
+    "THIRD-PARTY-NOTICES.txt:Rust crates in web (WebAssembly client)$"
 
 # The launcher's unpacker refuses hard links and links that leave the bundle.
 links="$(find "${stage}" -type l)"

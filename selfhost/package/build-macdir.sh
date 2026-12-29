@@ -34,6 +34,9 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 KRUN_DYLIB="libkrun.1.dylib"
 KRUN_BASE="libkrun.dylib"
 KRUN_RTC_PATCH="${SCRIPT_DIR}/libkrun-pl031-realtime.patch"
+KRUN_SRC="${BUILD_DIR}/libkrun-${LIBKRUN_REF}"
+# The glibc linked into libkrun's guest init, recorded in the cached prefix.
+GLIBC_NOTICE="${PREFIX}/glibc"
 KRUNFW_DYLIB="libkrunfw.5.dylib"
 KRUNFW_BASE="libkrunfw.dylib"
 
@@ -49,7 +52,7 @@ require_macos_arm64() {
         echo "       Use --print-plan to smoke-check the stage list on any host." >&2
         exit 1
     fi
-    for tool in clang make curl shasum install_name_tool otool codesign git cargo; do
+    for tool in clang make curl shasum install_name_tool otool codesign git cargo python3; do
         command -v "${tool}" >/dev/null 2>&1 ||
             { echo "ERROR: required tool '${tool}' not found on PATH" >&2; exit 1; }
     done
@@ -59,13 +62,15 @@ require_macos_arm64() {
 }
 
 # sha256 check that works with either shasum (macOS) — the Linux script's
-# `sha256sum -c` is not present by default on a mac host.
+# `sha256sum -c` is not present by default on a mac host. A mismatch deletes
+# the file, so the next run downloads it again.
 verify_sha256() {
     local file="$1" want="$2"
     local got
     got="$(shasum -a 256 "${file}" | awk '{print $1}')"
     if [ "${got}" != "${want}" ]; then
         echo "ERROR: sha256 mismatch for ${file}: got ${got}, want ${want}" >&2
+        rm -f "${file}"
         exit 1
     fi
 }
@@ -117,19 +122,34 @@ libkrun_stamp() {
     printf '%s BLK=1 NET=1 PL031=%s\n' "${LIBKRUN_REF}" "${digest%% *}"
 }
 
+clone_libkrun() {
+    rm -rf "${KRUN_SRC}"
+    git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${KRUN_SRC}"
+    git -C "${KRUN_SRC}" apply "${KRUN_RTC_PATCH}"
+}
+
 stage_libkrun() {
     echo "→ libkrun ${LIBKRUN_REF} (source, BLK=1 NET=1)"
     local stamp="${BUILD_DIR}/libkrun.stamp"
     local key
     key="$(libkrun_stamp)"
-    if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${key}" ]; then return 0; fi
-    rm -rf "${BUILD_DIR}/libkrun-src"
-    git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${BUILD_DIR}/libkrun-src"
-    git -C "${BUILD_DIR}/libkrun-src" apply "${KRUN_RTC_PATCH}"
+    if [ -f "${GLIBC_NOTICE}/source.txt" ] && [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${key}" ]; then
+        # The license notices read the source even when the build is cached.
+        [ -d "${KRUN_SRC}" ] || clone_libkrun
+        return 0
+    fi
+    clone_libkrun
     # libkrun's Makefile expects cargo output at <src>/target; an inherited
     # CARGO_TARGET_DIR (the wrapper sets one for OUR crate) breaks its copy.
-    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" BLK=1 NET=1 PREFIX="${PREFIX}"
-    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" install BLK=1 NET=1 PREFIX="${PREFIX}"
+    env -u CARGO_TARGET_DIR make -C "${KRUN_SRC}" BLK=1 NET=1 PREFIX="${PREFIX}"
+    env -u CARGO_TARGET_DIR make -C "${KRUN_SRC}" install BLK=1 NET=1 PREFIX="${PREFIX}"
+    # libkrun's Makefile unpacks Debian's libc6 into this sysroot.
+    local glibc_doc="${KRUN_SRC}/linux-sysroot/usr/share/doc/libc6"
+    mkdir -p "${GLIBC_NOTICE}"
+    cp "${glibc_doc}/copyright" "${GLIBC_NOTICE}/copyright"
+    gzip -dc "${glibc_doc}/changelog.Debian.gz" |
+        awk -F'[()]' 'NR == 1 { print "https://snapshot.debian.org/package/glibc/" $2 "/" }' \
+            >"${GLIBC_NOTICE}/source.txt"
     echo "${key}" >"${stamp}"
 }
 
@@ -137,9 +157,8 @@ stage_libkrun() {
 # for both arches). It is a self-contained Go binary — no dylib deps to bundle.
 stage_gvproxy() {
     echo "→ gvproxy ${GVPROXY_VERSION} (prebuilt)"
-    local bin="${BUILD_DIR}/gvproxy"
-    if [ -x "${bin}" ]; then return 0; fi
-    curl -fL --retry 3 --retry-all-errors -o "${bin}" "${GVPROXY_URL}"
+    local bin="${BUILD_DIR}/gvproxy-${GVPROXY_VERSION}"
+    [ -f "${bin}" ] || curl -fL --retry 3 --retry-all-errors -o "${bin}" "${GVPROXY_URL}"
     verify_sha256 "${bin}" "${GVPROXY_SHA256}"
     chmod +x "${bin}"
 }
@@ -189,12 +208,13 @@ stage_assemble() {
     rm -rf "${DIST}"
     mkdir -p "${DIST}/bin" "${DIST}/lib" "${DIST}/libexec" "${DIST}/sbin" \
         "${DIST}/share/licenses/libkrun" "${DIST}/share/licenses/libkrunfw" \
-        "${DIST}/share/licenses/gvproxy" "${DIST}/share/licenses/e2fsprogs"
+        "${DIST}/share/licenses/gvproxy" "${DIST}/share/licenses/e2fsprogs" \
+        "${DIST}/share/licenses/glibc"
 
     bash "${SCRIPT_DIR}/mac-window/build.sh" "${DIST}"
     install -m 755 "${SCRIPT_DIR}/AppRun-macos" "${DIST}/AppRun"
     cp "${TARGET_DIR}/release/saturn-selfhost" "${DIST}/bin/saturn"
-    cp "${BUILD_DIR}/gvproxy" "${DIST}/libexec/gvproxy"
+    cp "${BUILD_DIR}/gvproxy-${GVPROXY_VERSION}" "${DIST}/libexec/gvproxy"
     # mke2fs invoked as mkfs.ext4 (argv[0]) auto-selects ext4 — copy, not link.
     cp "${BUILD_DIR}/e2fsprogs-build/misc/mke2fs" "${DIST}/sbin/mkfs.ext4"
     # e2fsck + resize2fs grow the /data image in place for --size.
@@ -287,40 +307,68 @@ stage_linkage_and_sign() {
         grep -q 'com.apple.security.hypervisor' ||
         { echo "ERROR: hypervisor entitlement missing after codesign" >&2; exit 1; }
     "${DIST}/AppRun" --version
+    check_gvproxy "${DIST}/libexec/gvproxy"
+}
+
+# The signed binary must run, be the pinned version and read the API token.
+# An empty config keeps gvproxy off its default host port.
+check_gvproxy() {
+    local version refusal
+    version="$("$1" -version 2>&1)" || true
+    refusal="$("$1" -config /dev/null -api-token-file /nonexistent 2>&1)" || true
+    if [[ "${version}" != *"${GVPROXY_VERSION}"* || "${refusal}" != *"failed to stat token file"* ]]; then
+        printf 'ERROR: unusable gvproxy:\n%s\n%s\n' "${version}" "${refusal}" >&2
+        exit 1
+    fi
 }
 
 # Licenses + MANIFEST, mirroring the Linux bundle: fetched at the pinned ref so a
 # warm cache (skipped clone) still produces them.
 stage_licenses() {
     echo "→ licenses + manifest"
-    local repo_path="${LIBKRUN_REPO#https://github.com/}"
-    curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/libkrun/LICENSE" \
-        "https://raw.githubusercontent.com/${repo_path}/${LIBKRUN_REF}/LICENSE"
-    cp "${KRUN_RTC_PATCH}" "${DIST}/share/licenses/libkrun/"
-    # libkrunfw ships its GPL license in the prebuilt tarball (kernel is GPL).
-    if [ -f "${BUILD_DIR}/libkrunfw-src/LICENSE-GPL-2.0-only" ]; then
-        cp "${BUILD_DIR}/libkrunfw-src/LICENSE-GPL-2.0-only" \
-            "${DIST}/share/licenses/libkrunfw/LICENSE-GPL-2.0-only"
-    else
-        curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/libkrunfw/LICENSE-GPL-2.0-only" \
-            "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE-GPL-2.0-only"
-    fi
-    curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/gvproxy/LICENSE" \
+    local licenses="${DIST}/share/licenses"
+    # The guest init embeds the jsmn parser, whose license is in its header file.
+    cp "${KRUN_SRC}/LICENSE" "${KRUN_SRC}/src/init_blob/init/jsmn.h" "${licenses}/libkrun/"
+    cp "${GLIBC_NOTICE}"/* "${licenses}/glibc/"
+    cp "${KRUN_RTC_PATCH}" "${licenses}/libkrun/"
+    local license
+    for license in LICENSE-GPL-2.0-only LICENSE-LGPL-2.1-only; do
+        curl -fL --retry 3 --retry-all-errors -o "${licenses}/libkrunfw/${license}" \
+            "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/${license}"
+    done
+    curl -fL --retry 3 --retry-all-errors -o "${licenses}/gvproxy/LICENSE" \
         "https://raw.githubusercontent.com/containers/gvisor-tap-vsock/${GVPROXY_VERSION}/LICENSE"
-    if [ -f "${BUILD_DIR}/e2fsprogs-src/NOTICE" ]; then
-        cp "${BUILD_DIR}/e2fsprogs-src/NOTICE" "${DIST}/share/licenses/e2fsprogs/NOTICE"
-    fi
-    [ -f "${BUILD_DIR}/e2fsprogs-src/COPYING" ] &&
-        cp "${BUILD_DIR}/e2fsprogs-src/COPYING" "${DIST}/share/licenses/e2fsprogs/COPYING"
+    cp "${BUILD_DIR}/e2fsprogs-src/NOTICE" "${licenses}/e2fsprogs/NOTICE"
+    cp "${REPO_ROOT}/LICENSE" "${licenses}/saturn-LICENSE"
+    "${SCRIPT_DIR}/third-party-notices.sh" bin/saturn \
+        "${REPO_ROOT}/crates/saturn-selfhost/Cargo.toml" "${MAC_ARCH}-apple-darwin" \
+        --features libkrun >"${licenses}/THIRD-PARTY-NOTICES.txt"
+    "${SCRIPT_DIR}/third-party-notices.sh" "lib/${KRUN_DYLIB}" \
+        "${KRUN_SRC}/src/libkrun/Cargo.toml" "${MAC_ARCH}-apple-darwin" \
+        --features "blk net" >>"${licenses}/THIRD-PARTY-NOTICES.txt"
+    cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "${licenses}/rust-std-COPYRIGHT.html"
+    python3 "${SCRIPT_DIR}/go-notices.py" libexec/gvproxy "${DIST}/libexec/gvproxy" \
+        >"${licenses}/gvproxy/THIRD-PARTY-NOTICES.txt"
 
-    cat >"${DIST}/share/licenses/MANIFEST.txt" <<EOF
+    cat >"${licenses}/MANIFEST.txt" <<EOF
 saturn bundled components (${MAC_ARCH}-apple):
   libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1, PL031 patch) — Apache-2.0
-  libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt kernel.c) — GPL-2.0-only, contains the Linux kernel
-  gvproxy    ${GVPROXY_VERSION} (upstream prebuilt) — Apache-2.0
-  mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${E2FSPROGS_VERSION} (built from source) — GPL-2.0
+  glibc      linked statically into libkrun's guest init — LGPL-2.1-or-later, $(cat "${GLIBC_NOTICE}/source.txt")
+  libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt kernel.c) — LGPL-2.1-only, contains the Linux kernel (GPL-2.0-only)
+  gvproxy    ${GVPROXY_VERSION} (upstream prebuilt) — Apache-2.0, Go modules in gvproxy/THIRD-PARTY-NOTICES.txt
+  mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${E2FSPROGS_VERSION} (built from source) — GPL-2.0, libraries LGPL-2.0 / MIT
+  Rust crates — see THIRD-PARTY-NOTICES.txt; Rust standard library — see rust-std-COPYRIGHT.html
 Complete corresponding source: see the release notes of this version.
 EOF
+
+    "${SCRIPT_DIR}/check-licenses.sh" "${licenses}" \
+        saturn-LICENSE rust-std-COPYRIGHT.html \
+        libkrun/LICENSE libkrun/jsmn.h glibc/copyright "glibc/source.txt:/glibc/2" \
+        libkrunfw/LICENSE-GPL-2.0-only libkrunfw/LICENSE-LGPL-2.1-only \
+        gvproxy/LICENSE "gvproxy/THIRD-PARTY-NOTICES.txt:Go modules in libexec/gvproxy" \
+        e2fsprogs/NOTICE \
+        "THIRD-PARTY-NOTICES.txt:Rust crates in bin/saturn" \
+        "THIRD-PARTY-NOTICES.txt:Rust crates in lib/${KRUN_DYLIB}"
 }
 
 stage_package() {

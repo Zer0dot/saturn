@@ -15,6 +15,7 @@ use std::time::Duration;
 
 const CONFIGS: [&str; 3] = ["Caddyfile", "Caddyfile.prod", "docker/Caddyfile"];
 const HOST: &str = "saturn.test";
+const CADDY: &str = "v2.8.4";
 
 struct Fixture {
     caddy: Child,
@@ -32,19 +33,32 @@ impl Drop for Fixture {
     }
 }
 
+/// Whether `caddy` is the version CI installs. In CI any other one fails.
+fn pinned_caddy() -> bool {
+    let version = Command::new("caddy")
+        .arg("version")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let found = version.split_whitespace().next().unwrap_or("none");
+    if found == CADDY {
+        return true;
+    }
+    let reason = format!(
+        "requires Caddy {CADDY} on PATH, found {found}; \
+         CI installs it with .github/scripts/install-test-caddy.sh"
+    );
+    assert!(std::env::var_os("CI").is_none(), "{reason}");
+    eprintln!("skipping: {reason}");
+    false
+}
+
 impl Fixture {
-    async fn start(config: &str, app: axum::Router) -> Self {
-        let version = Command::new("caddy")
-            .arg("version")
-            .output()
-            .expect("pinned Caddy 2.8.4 is required; run .github/scripts/install-test-caddy.sh");
-        assert!(version.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&version.stdout)
-                .split_whitespace()
-                .next(),
-            Some("v2.8.4")
-        );
+    /// `None` skips the test: this machine lacks the pinned Caddy.
+    async fn start(config: &str, app: axum::Router) -> Option<Self> {
+        if !pinned_caddy() {
+            return None;
+        }
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream.local_addr().unwrap();
         let api = tokio::spawn(async move {
@@ -99,7 +113,7 @@ impl Fixture {
                 .await
                 .is_ok()
             {
-                return fixture;
+                return Some(fixture);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -161,7 +175,9 @@ async fn every_shipped_proxy_preserves_local_http_and_refuses_forwarding_spoofs(
     let client = client();
     for config in CONFIGS {
         let (_compat, state) = common::test_app_with_config_and_state(common::test_config()).await;
-        let fixture = Fixture::start(config, saturn::api::router(state)).await;
+        let Some(fixture) = Fixture::start(config, saturn::api::router(state)).await else {
+            return;
+        };
         let login = fixture
             .request(&client, reqwest::Method::POST, "/api/v1/login", "")
             .header("origin", "http://saturn.test")
@@ -262,7 +278,9 @@ async fn configured_https_and_launcher_http_origins_both_work() {
         configuration.api.external_base_url = Some(" HTTPS://Saturn.test:443/ ".into());
         let (_compat, state) = common::test_app_with_config_and_state(configuration).await;
         // The remote HTTPS origin comes ONLY from the fixed API configuration.
-        let fixture = Fixture::start(config, saturn::api::router(state)).await;
+        let Some(fixture) = Fixture::start(config, saturn::api::router(state)).await else {
+            return;
+        };
         let login = fixture
             .request(&client, reqwest::Method::POST, "/api/v1/login", "")
             .header("origin", "https://saturn.test")
@@ -700,7 +718,9 @@ async fn cold_tls_fixture_issues_on_first_handshake_before_http() {
         }),
     );
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = Fixture::start("docker/Caddyfile", app).await;
+    let Some(proxy) = Fixture::start("docker/Caddyfile", app).await else {
+        return;
+    };
     let front = TlsFront::start(reservation, proxy).await;
     assert!(
         !front.leaf.exists(),
@@ -743,7 +763,9 @@ async fn actual_tls_to_shipped_http_proxy_authenticates_fixed_origin_selfhost() 
     let mut config = common::test_config();
     config.api.external_base_url = Some(format!(" HTTPS://Saturn.test:{port}/ "));
     let (_compat, state) = common::test_app_with_config_and_state(config).await;
-    let proxy = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await;
+    let Some(proxy) = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await else {
+        return;
+    };
     let front = TlsFront::start(reservation, proxy).await;
     // Negative control: the same genuine TLS endpoint is not trusted without
     // this fixture's generated CA. No danger_accept_invalid_* is used.
@@ -873,7 +895,9 @@ async fn protected_serve_socket_authorizes_name_login_but_denies_agent_hairpin()
     config.api.external_base_url = Some("https://saturn.tail.test".into());
     let (_, state) = common::test_app_with_config_and_state(config).await;
     let events = state.events.clone();
-    let fixture = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await;
+    let Some(fixture) = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await else {
+        return;
+    };
     let port = reqwest::Url::parse(&fixture.base).unwrap().port().unwrap();
     let policy = Arc::new(
         tailnet::Policy::new(
@@ -1044,10 +1068,12 @@ async fn vm_proxy_sends_every_app_host_path_to_the_saturn_gate() {
     let mut config = common::test_config();
     config.selfhost.managed_vm = true;
     let (_compat, state) = common::test_app_with_config_and_state(config).await;
-    let fixture = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await;
+    let Some(fixture) = Fixture::start("docker/Caddyfile", saturn::api::router(state)).await else {
+        return;
+    };
     let port = fixture.base.rsplit(':').next().unwrap().to_string();
     let app = format!("app-0b3c8f0e-7a6d-4e7b-9c1a-2f3e4d5c6b7a.localhost:{port}");
-    for path in ["/", "/ws", "/api/v1/me", "/health", "/c/x/api/v1/me"] {
+    for path in ["/", "/api/v1/ws", "/api/v1/me", "/health", "/c/x/api/v1/me"] {
         let response = fixture
             .request_host(&client, reqwest::Method::GET, path, "", &app)
             .send()

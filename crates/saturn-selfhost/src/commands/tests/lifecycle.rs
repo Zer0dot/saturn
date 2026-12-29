@@ -7,10 +7,10 @@ fn bind_exposure_warning_fires_only_off_loopback() {
     assert!(w.contains("--bind 0.0.0.0"));
     assert!(w.contains("every interface"));
     assert!(w.contains(":8080"));
-    assert!(w.contains("no authentication"));
+    assert!(w.contains("plain HTTP"));
     let w = bind_exposure_warning(Ipv4Addr::new(100, 64, 0, 5), 9000).unwrap();
     assert!(w.contains("http://100.64.0.5:9000"));
-    assert!(w.contains("no authentication"));
+    assert!(w.contains("plain HTTP"));
 }
 
 #[test]

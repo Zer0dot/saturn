@@ -7,6 +7,7 @@ on:
       - crates/saturn-selfhost/src/native.rs
       - crates/saturn-selfhost/src/native/**
       - crates/saturn-supervisor/src/**
+      - crates/saturn-app-server/src/**
       - saturn/src/api/operator.rs
 permissions:
   contents: read

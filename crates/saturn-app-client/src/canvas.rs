@@ -113,9 +113,9 @@ pub fn encode_path_segment(s: &str) -> String {
     out
 }
 
-/// `{scheme}//{host}{prefix}/ws`.
+/// `{scheme}//{host}{prefix}/api/v1/ws`: the operator cookie is scoped to the API.
 pub fn ws_url(ws_scheme: &str, host: &str) -> String {
-    format!("{ws_scheme}//{host}{}/ws", prefix())
+    format!("{ws_scheme}//{host}{ApiBase}/ws")
 }
 
 #[cfg(test)]
@@ -146,12 +146,12 @@ mod tests {
     #[test]
     fn api_base_and_ws_follow_the_prefix() {
         assert_eq!(ApiBase.to_string(), "/api/v1");
-        assert_eq!(ws_url("wss:", "saturn.test"), "wss://saturn.test/ws");
+        assert_eq!(ws_url("wss:", "saturn.test"), "wss://saturn.test/api/v1/ws");
         with_prefix("/c/abc", || {
             assert_eq!(ApiBase.to_string(), "/c/abc/api/v1");
             assert_eq!(
                 ws_url("ws:", "localhost:3100"),
-                "ws://localhost:3100/c/abc/ws"
+                "ws://localhost:3100/c/abc/api/v1/ws"
             );
         });
         assert!(is_default());

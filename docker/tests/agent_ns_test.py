@@ -31,6 +31,14 @@ spec = importlib.util.spec_from_file_location("agent_ns", SCRIPT)
 ns = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ns)
 REAL_RUN = subprocess.run
+HAS_PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+# In CI these tests run regardless, so a Python without pidfd fails them.
+needs_pidfd = unittest.skipUnless(HAS_PIDFD or "CI" in os.environ, f"{sys.executable} has no pidfd support")
+
+
+def setUpModule():
+    if sys.platform != "linux":
+        raise unittest.SkipTest("agent namespaces need Linux")
 
 
 def deep_chain(path, depth=1500):
@@ -904,6 +912,7 @@ class WorkerBoundary(unittest.TestCase):
         self.assertIn('raise RuntimeError("isolation startup failed;', sequence)
         self.assertNotIn('except BaseException as error:\n        pass', sequence)
 
+    @needs_pidfd
     def test_trusted_proc_parent_pins_reaps_then_releases_fds_and_fails_closed(self):
         for exit_code in (0, 1):
             events = []
@@ -935,6 +944,7 @@ class WorkerBoundary(unittest.TestCase):
             else:
                 abort.assert_not_called()
 
+    @needs_pidfd
     def test_trusted_proc_partial_pin_failure_closes_handles_and_records_errno(self):
         status = bytearray(ns.STATUS_SIZE)
         with mock.patch.object(ns.os, "pidfd_open", return_value=6), \
@@ -952,6 +962,7 @@ class WorkerBoundary(unittest.TestCase):
         self.assertIn('stage=trusted-private-proc errno=13', ns.worker_diagnostic(status))
         self.assertNotIn('secret', ns.worker_diagnostic(status))
 
+    @needs_pidfd
     def test_trusted_proc_refuses_dead_or_reused_pid_before_helper_fork(self):
         for stamps, readable in (([100, 101], []), ([100, 100], [6])):
             status = bytearray(ns.STATUS_SIZE)
@@ -1095,6 +1106,7 @@ class WorkerBoundary(unittest.TestCase):
                 ns.wait_ready(bytearray(ns.STATUS_SIZE), 123, 0)
 
 
+@needs_pidfd
 class ProcSetupLiveness(unittest.TestCase):
     def test_helper_wait_is_bounded_and_reaps_without_waiting_for_worker_exec(self):
         with mock.patch.object(ns.os, 'waitpid', side_effect=[(0, 0), (543, 0)]) as waited, \
@@ -1219,6 +1231,7 @@ class ProcSetupLiveness(unittest.TestCase):
         self.assertEqual(status[0], ord('e'))
 
 
+@needs_pidfd
 class ProcSetupSignals(unittest.TestCase):
     def test_real_sigterm_and_sigint_immediately_after_normal_and_abort_reap(self):
         real_waitpid, real_kill = os.waitpid, os.kill
@@ -1344,6 +1357,7 @@ class ProcSetupSignals(unittest.TestCase):
         manifest.assert_not_called()
 
 
+@needs_pidfd
 class VerifiedWorkerCleanup(unittest.TestCase):
     def test_invalid_binding_or_dead_reused_candidate_is_closed_but_never_signalled(self):
         cases = [('bad root or namespace', [100], []), ('reused', [100, 101], []), ('dead', [100, 100], [6])]
@@ -1445,6 +1459,7 @@ class PinnedWorkerNetwork(unittest.TestCase):
         closed = stack.enter_context(mock.patch.object(ns.os, 'close'))
         return opened, closed, ioctl
 
+    @needs_pidfd
     def test_network_pins_match_anchor_and_owner_and_exclude_core_with_lifetime_checks(self):
         ownership = {"verified": True, "pidfd": 6, "start_time": 100}
         with ExitStack() as stack:
@@ -1456,6 +1471,7 @@ class PinnedWorkerNetwork(unittest.TestCase):
         ioctl.assert_called_once_with(10, 0xb701)
         self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in (7, 12, 13, 14, 15, 16)])
 
+    @needs_pidfd
     def test_wrong_net_user_owner_or_core_pins_never_launch_or_release(self):
         bad = [{10: 50}, {11: 50}, {16: 50}, {10: 30, 12: 30}, {11: 31, 13: 31}]
         for replacement in bad:
@@ -1476,6 +1492,7 @@ class PinnedWorkerNetwork(unittest.TestCase):
             self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in (7, 10, 11, 12, 13, 14, 15, 16)])
             self.assertEqual(status[0], ord('e'))
 
+    @needs_pidfd
     def test_dead_or_reused_numeric_worker_and_changed_anchor_never_have_network_effects(self):
         for stamps, polls in (((101,), ()), ((100,), ([6],)),
                                ((100, 200, 101), ([],)), ((100, 200, 100, 201), ([],)),
@@ -1492,6 +1509,7 @@ class PinnedWorkerNetwork(unittest.TestCase):
             expected = () if len(stamps) == 1 else (7, 10, 11, 12, 13, 14, 15, 16)
             self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in expected])
 
+    @needs_pidfd
     def test_partial_network_pin_open_and_ioctl_failure_close_every_opened_fd(self):
         for where in ('open', 'ioctl'):
             with ExitStack() as stack:
@@ -1649,6 +1667,7 @@ time.sleep(10)
 
 
 
+@needs_pidfd
 class FullSupervisorCleanup(unittest.TestCase):
     def main_finally_adapter(self):
         # Execute the production main's exact finally body, not an unused helper.
@@ -1900,6 +1919,7 @@ class FullSupervisorCleanup(unittest.TestCase):
                     self.finish_surrogates(resources)
 
 
+@needs_pidfd
 class SupervisorShutdownEntry(unittest.TestCase):
     def production_adapter(self, body, received, stop_signal):
         main = ast.parse(inspect.getsource(ns.main)).body[0]
@@ -2206,7 +2226,9 @@ class DomainSetupTransaction(unittest.TestCase):
                                  'pending_restore_snapshot'):
                         stack.enter_context(mock.patch.object(ns, name))
                     stack.enter_context(mock.patch.object(ns, 'anchor_alive', return_value=False))
-                    stack.enter_context(mock.patch.object(ns, 'agent_ids', return_value=(1000, 1000)))
+                    # Startup refuses an agent that shares the core's own uid or gid.
+                    stack.enter_context(mock.patch.object(ns, 'agent_ids',
+                                                          return_value=(os.getuid() + 1, os.getgid() + 1)))
                     stack.enter_context(mock.patch.object(ns.shutil, 'which', return_value='/usr/bin/slirp4netns'))
                     stack.enter_context(mock.patch.object(ns, 'reinstall_exhausted', return_value=False))
                     stack.enter_context(mock.patch.object(ns, 'userns_available', return_value=True))
@@ -2288,6 +2310,7 @@ class DomainSetupTransaction(unittest.TestCase):
                     for fd in diagnosis_gate:
                         actual_close(fd)
 
+    @needs_pidfd
     def test_controlled_old_ready_write_after_parent_close_records_epipe_and_natural_exit(self):
         # Historical CI child cause was not logged. This proves the exact
         # fixture failure class without retroactively claiming that cause.
@@ -2295,6 +2318,7 @@ class DomainSetupTransaction(unittest.TestCase):
             with self.subTest(signal=stop.name):
                 self.scenario('pipe2', stop, False, diagnose_epipe=True)
 
+    @needs_pidfd
     def test_actual_first_stop_during_registration_and_resource_return_before_owned_publication(self):
         for stop in (signal.SIGTERM, signal.SIGINT):
             for point in ('registration', 'pipe1', 'pipe2', 'mmap', 'fork'):
@@ -2336,6 +2360,7 @@ class DomainSetupTransaction(unittest.TestCase):
                     self.assertEqual(error.exception.errno, errno.EBADF)
                 print(f'ACTUAL_PARTIAL_SETUP_CLEANUP=PASS failure={failed} (fault after completed close)')
 
+    @needs_pidfd
     def test_actual_child_resets_supervisor_handlers_and_mask_before_anchor_execution(self):
         self.scenario('child-reset')
 
@@ -2952,6 +2977,7 @@ class WorkerMountPolicy(unittest.TestCase):
                 ns.run_bounded(command, [], before_exec=unavailable)
             self.assertFalse(canary.exists())
 
+    @needs_pidfd
     def test_probe_policy_failure_is_inconclusive_not_broken(self):
         pid = os.getpid()
         fd = os.pidfd_open(pid, 0)
@@ -2979,6 +3005,7 @@ class WorkerProbe(unittest.TestCase):
         self.addCleanup(lambda: os.close(pidfd) if pidfd is not None else None)
         return pid, {"pidfd": pidfd, "verified": True, "start_time": ns.start_time(pid)}
 
+    @needs_pidfd
     def test_probe_enters_pinned_worker_namespaces_and_trusts_only_exit_status(self):
         pid, owner = self.worker()
         everything = len(ns.TOOLCHAIN_PROBES)
@@ -3004,6 +3031,7 @@ class WorkerProbe(unittest.TestCase):
                     with self.assertRaises(OSError):
                         os.fstat(fd)
 
+    @needs_pidfd
     def test_unverified_dead_or_reused_worker_is_inconclusive_and_never_probed(self):
         pid, owner = self.worker()
         with mock.patch.object(ns, "run_bounded") as run:

@@ -98,8 +98,11 @@ fn bash() -> PathBuf {
 fn scratch(name: &str) -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("saturn-install-{}-{n}-{name}", std::process::id()));
+    // Not the temp dir: raw tar headers cap a hostile entry's path at 100 bytes.
+    let dir = PathBuf::from(format!(
+        "/tmp/saturn-install-{}-{n}-{name}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()
 }

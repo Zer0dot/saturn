@@ -232,7 +232,8 @@ mod tests {
             ))
             .build()
             .unwrap();
-        let llm_model = ClassifierModel::new(client, "gpt-4o-mini".into(), None);
+        let llm_model =
+            ClassifierModel::new(client, "gpt-4o-mini".into(), None, Default::default());
         let jev = Jev::new(&server.uri(), "fixture", "fixture".into(), 0.5);
         let prompt = classifier::communication_content_prompt(body);
 

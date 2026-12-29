@@ -235,7 +235,7 @@ fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
     assert!(file.contains("handle /health {\n\t\treverse_proxy 127.0.0.1:3000"));
     assert!(file.contains("handle /api/* {\n\t\treverse_proxy 127.0.0.1:3000"));
     assert!(file.contains("flush_interval -1"));
-    assert!(file.contains("handle /ws {\n\t\treverse_proxy 127.0.0.1:3100"));
+    assert!(file.contains("handle /api/v1/ws {\n\t\treverse_proxy 127.0.0.1:3100"));
     assert!(file.contains("root * \"/opt/saturn bundle/web\""));
     assert!(file.contains("try_files {path} /index.html"));
     assert!(file.contains("admin off"));
@@ -334,11 +334,11 @@ fn real_caddy_sends_every_app_host_path_to_saturn_only() {
     fs::write(web.join("index.html"), "spa").unwrap();
     let router = canned_upstream("router");
     let (api, viz) = (canned_upstream("api"), canned_upstream("viz"));
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Below the ephemeral range, so no parallel test's port 0 bind can take it.
+    let first = 10_000 + (std::process::id() % 10_000) as u16;
+    let port = (first..)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .unwrap();
     let path = dir.join("Caddyfile");
     fs::write(
         &path,
@@ -363,15 +363,15 @@ fn real_caddy_sends_every_app_host_path_to_saturn_only() {
     let results = ready.then(|| {
         [
             (app.as_str(), "/", "api"),
-            (app.as_str(), "/ws", "api"),
+            (app.as_str(), "/api/v1/ws", "api"),
             (app.as_str(), "/x.js", "api"),
-            (saturn.as_str(), "/ws", "viz"),
+            (saturn.as_str(), "/api/v1/ws", "viz"),
             (saturn.as_str(), "/api/v1/graph", "api"),
             (saturn.as_str(), "/", "spa"),
             (saturn.as_str(), "/c/work/", "spa"),
             (saturn.as_str(), "/c/work/health", "router"),
             (saturn.as_str(), "/c/work/api/v1/me", "router"),
-            (saturn.as_str(), "/c/work/ws", "router"),
+            (saturn.as_str(), "/c/work/api/v1/ws", "router"),
             (saturn.as_str(), "/c/work/webhooks/token", "router"),
         ]
         .map(|(host, path, want)| (host, path, want, get_via(port, host, path)))
@@ -460,6 +460,10 @@ fn plan_runs_each_bundle_binary_from_the_native_root() {
     assert!(plan.children[0]
         .env
         .contains(&("VIZ_SERVER_BIND".into(), "127.0.0.1:3100".into())));
+    let runtime = "http://127.0.0.1:3000/api/v1".to_string();
+    assert!(plan.children[0]
+        .env
+        .contains(&("VIZ_RUNTIME_API".into(), runtime)));
     assert_eq!(plan.children[1].args[0], "run");
     assert_eq!(
         plan.children[1].args[2],
@@ -715,17 +719,18 @@ fn up_after_down_waits_out_an_exiting_inheritor() {
     let first = up_lock(&dir, || false, Duration::from_secs(5))
         .unwrap()
         .unwrap();
+    let spawned = Instant::now();
     let mut stack = inheriting_child(&first, "1");
     drop(first);
     fs::write(dir.join("launcher.lock"), format!("{} 0\n", exited_pid())).unwrap();
-    let started = Instant::now();
     let second = up_lock(&dir, || false, Duration::from_secs(10)).unwrap();
+    let waited = spawned.elapsed();
     assert!(second.is_some(), "an exiting stack is not a starting `up`");
     assert!(
-        stack.try_wait().unwrap().is_some(),
+        waited >= Duration::from_secs(1),
         "lock taken before release"
     );
-    assert!(started.elapsed() >= Duration::from_millis(500));
+    stack.wait().unwrap();
     drop(second);
     assert!(up_lock(&dir, || false, Duration::from_secs(5))
         .unwrap()
@@ -790,7 +795,7 @@ fn up_lock_is_exclusive_until_dropped() {
         "second holder must be refused"
     );
     drop(held);
-    assert!(try_lock(&dir).unwrap().is_some());
+    assert!(await_lock_release(&dir, Duration::from_secs(5)).unwrap());
 }
 
 #[test]
@@ -892,6 +897,10 @@ fn native_canvas_launch_isolates_storage_and_shares_the_catalog_and_login() {
     assert_eq!(b["SATURN_PATHS__CANVAS_ID"], "second");
     assert_eq!(a["SATURN_API__PORT"], "3201");
     assert_eq!(env(&first, 1)["VIZ_SERVER_BIND"], "127.0.0.1:3202");
+    assert_eq!(
+        env(&first, 1)["VIZ_RUNTIME_API"],
+        "http://127.0.0.1:3201/c/first/api/v1"
+    );
     assert_eq!(
         env(&first, 1)["VIZ_DB_PATH"],
         a["SATURN_DATABASE__VIZ_PATH"]

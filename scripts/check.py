@@ -95,6 +95,7 @@ CONSUMERS = (
     ('.gitignore', PLAN_ONLY),
     ('Dockerfile', PLAN_ONLY),
     ('.github/workflows/*', PLAN_ONLY),
+    ('.github/ISSUE_TEMPLATE/*', PLAN_ONLY),
     ('.github/scripts/ci-image-contract.py', PLAN_ONLY),
     ('.github/scripts/ci-image-contract-test.py', PLAN_ONLY),
     ('.github/scripts/ci-workflow-concurrency-test.py', PLAN_ONLY),
@@ -1718,6 +1719,7 @@ def runtime(mode):
         run(['cargo', 'clippy', '--all-targets', '--', '-D', 'warnings'], cwd)
         run(['cargo', 'test', '--lib', '--bins'], cwd)
         run(['cargo', 'test', '--doc'], cwd)
+        run(['cargo', 'test', '--features', 'approval-eval', '--bin', 'approval_eval'], cwd)
     elif mode == 'tests':
         metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version=1'], cwd=cwd))
         targets = sorted(target['name'] for package in metadata['packages'] for target in package['targets']

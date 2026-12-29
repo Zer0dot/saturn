@@ -55,7 +55,7 @@ fn api() -> Router {
                 }
             }),
         )
-        // What the runtime's /me would say to an operator: the gate must not ask it.
+        // The gate asks about membership, not about an operator.
         .route("/c/one/api/v1/me", get(|| async { StatusCode::OK }))
         .route(
             "/c/one/api/v1/events",
@@ -108,7 +108,7 @@ fn api() -> Router {
 
 fn viz() -> Router {
     Router::new().route(
-        "/ws",
+        "/api/v1/ws",
         get(|upgrade: WebSocketUpgrade| async move {
             upgrade.on_upgrade(|mut socket| async move {
                 while let Some(Ok(Message::Text(text))) = socket.recv().await {
@@ -304,7 +304,7 @@ async fn hop_headers_stop_and_forwarding_headers_pass_unchanged() {
 #[tokio::test]
 async fn a_canvas_whose_runtime_is_gone_answers_at_once() {
     let (port, _, _store, _stop) = stack().await;
-    for path in ["/c/dead/api/v1/me", "/c/dead/health", "/c/dead/ws"] {
+    for path in ["/c/dead/api/v1/me", "/c/dead/health", "/c/dead/api/v1/ws"] {
         let response = tokio::time::timeout(Duration::from_secs(5), call(port, "GET", path, ""))
             .await
             .unwrap_or_else(|_| panic!("{path} hung"));
@@ -317,7 +317,7 @@ async fn a_canvas_whose_runtime_is_gone_answers_at_once() {
 #[tokio::test]
 async fn unknown_unready_and_default_never_reach_a_runtime() {
     let (port, table, _store, _stop) = stack().await;
-    for path in ["/c/nope/api/v1/me", "/c/nope/ws", "/c/nope"] {
+    for path in ["/c/nope/api/v1/me", "/c/nope/api/v1/ws", "/c/nope"] {
         let response = call(port, "GET", path, "").await;
         assert_eq!(response.status(), 404, "{path}");
         assert_eq!(text(response).await, r#"{"error":"unknown_canvas"}"#);
@@ -325,7 +325,7 @@ async fn unknown_unready_and_default_never_reach_a_runtime() {
     for path in ["/", "/api/v1/me", "/c/", "/c/a.b/health", "/cx/one/health"] {
         assert_eq!(call(port, "GET", path, "").await.status(), 404, "{path}");
     }
-    for path in ["/c/slow/health", "/c/slow/ws", "/c/dead/health"] {
+    for path in ["/c/slow/health", "/c/slow/api/v1/ws", "/c/dead/health"] {
         let response = call(port, "GET", path, "").await;
         assert_eq!(response.status(), 503, "{path}");
         assert_eq!(response.headers()["retry-after"], "1");
@@ -370,7 +370,7 @@ fn socket(
     canvas: &str,
     cookie: &str,
 ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-    let mut request = format!("ws://127.0.0.1:{port}/c/{canvas}/ws")
+    let mut request = format!("ws://127.0.0.1:{port}/c/{canvas}/api/v1/ws")
         .into_client_request()
         .unwrap();
     let headers = request.headers_mut();
@@ -513,7 +513,7 @@ async fn retired_canvas_is_gone_before_the_process_poll_and_after_eviction() {
         "/c/one",
         "/c/one/health",
         "/c/one/api/v1/events",
-        "/c/one/ws",
+        "/c/one/api/v1/ws",
         "/c/one/webhooks/token",
     ] {
         let response = call(port, "POST", path, "").await;

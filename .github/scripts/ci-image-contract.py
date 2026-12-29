@@ -16,6 +16,9 @@ def check_native_links(output):
     assert 'not found' not in output, output
 
 
+LICENSES = '/usr/share/licenses/saturn'
+
+
 def check_stage_graph(dockerfile):
     stages = []
     for line in re.sub(r'\\\n\s*', ' ', dockerfile).splitlines():
@@ -34,3 +37,12 @@ def check_stage_graph(dockerfile):
     for path in ('/usr/local/bin/saturn', '/usr/local/bin/saturn-app-server', '/usr/local/bin/saturn-supervisor',
                  '/app/static'):
         assert f'COPY --from=builder {path} {path}' in tenant, f'tenant image lost {path}'
+    copied = f'COPY --from=builder /licenses {LICENSES}'
+    assert any('image-notices.sh /licenses' in line for line in builder) and copied in tenant, \
+        'tenant image lost its license notices'
+    checked = next((line for line in tenant if 'check-licenses.sh' in line), '')
+    for notice in ('saturn-LICENSE', 'icon-credits.md', 'rust-std-COPYRIGHT.html', 'rtk-LICENSE',
+                   'caddy-LICENSE', 'gh-LICENSE', 'caddy-THIRD-PARTY-NOTICES.txt:', 'gh-THIRD-PARTY-NOTICES.txt:',
+                   'Rust crates in saturn$', 'Rust crates in saturn-app-server$', 'Rust crates in saturn-supervisor$',
+                   'Rust crates in web (WebAssembly client)$', 'Rust crates in rtk$'):
+        assert notice in checked, f'the image build does not require {notice}'

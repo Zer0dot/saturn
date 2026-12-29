@@ -7,11 +7,15 @@ fn shipped_proxy_configs_disable_control_without_breaking_routes() {
     let output = Command::new("python3")
         .arg(root.join("docker/tests/caddy_boundary_test.py"))
         .output()
-        .expect("Python 3 and pinned Caddy 2.8.4 are required for the proxy gate");
+        .expect("Python 3 is required for the proxy gate");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        stderr
     );
+    for skipped in stderr.lines().filter(|line| line.contains(" skipped ")) {
+        eprintln!("{skipped}");
+    }
 }

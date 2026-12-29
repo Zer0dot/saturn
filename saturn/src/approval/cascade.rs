@@ -68,7 +68,8 @@ pub(super) async fn judge_with_instructions(
     prompt: Prompt,
     instructions: Result<&str, &'static str>,
 ) -> Judgment {
-    let restricted = prompt.scope == classifier::PromptScope::Restricted;
+    let risky = prompt.scope == classifier::PromptScope::Risky;
+    let restricted = risky || prompt.scope == classifier::PromptScope::Restricted;
     let communication_content = prompt.is_communication_content();
     let user_spoke = judges.user_spoke && !communication_content;
     let fail_closed = |reason: &str, stage| Judgment {
@@ -112,6 +113,7 @@ pub(super) async fn judge_with_instructions(
             return fail_closed(reason, Some(stage));
         }
     };
+    let risks = prompt.risks.join("; ");
     let prompt = prompt.with_judge_instructions(text);
     let Some(jev) = judges.jev else {
         return by_llm(classifier::judge(llm, prompt).await, None);
@@ -147,18 +149,21 @@ pub(super) async fn judge_with_instructions(
         }
         return by_llm(classifier::judge(llm, prompt).await, Some(p));
     }
-    if p < judges.block_at {
+    if !risky && p < judges.block_at {
         return by_jev(Decision::Allow);
     }
+    let reason = if communication_content {
+        COMMUNICATION_CONTENT_BLOCK_REASON
+    } else if user_spoke {
+        UNWEIGHED_APPROVAL
+    } else {
+        GENERIC_REASON
+    };
     by_jev(Decision::Block {
-        reason: if communication_content {
-            COMMUNICATION_CONTENT_BLOCK_REASON
-        } else if user_spoke {
-            UNWEIGHED_APPROVAL
-        } else {
-            GENERIC_REASON
-        }
-        .into(),
+        reason: match risky {
+            true => format!("{risks}: {reason}"),
+            false => reason.into(),
+        },
         source: DecisionSource::Classifier,
     })
 }

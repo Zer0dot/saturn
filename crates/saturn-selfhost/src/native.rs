@@ -356,11 +356,11 @@ pub fn caddyfile(
          :{port} {{\n\
          \tbind {binds}\n\n\
          \thandle /health {{\n\t\treverse_proxy 127.0.0.1:{api_port}\n\t}}\n\n\
-         \t@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|ws$|health$)\n\thandle @canvas {{\n\t\treverse_proxy 127.0.0.1:{router_port} {{\n\
+         \t@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|health$)\n\thandle @canvas {{\n\t\treverse_proxy 127.0.0.1:{router_port} {{\n\
          \t\t\tflush_interval -1\n\t\t}}\n\t}}\n\n\
          \thandle /api/* {{\n\t\treverse_proxy 127.0.0.1:{api_port} {{\n\
          \t\t\tflush_interval -1\n\t\t}}\n\t}}\n\n\
-         \thandle /ws {{\n\t\treverse_proxy 127.0.0.1:{viz_port}\n\t}}\n\n\
+         \thandle /api/v1/ws {{\n\t\treverse_proxy 127.0.0.1:{viz_port}\n\t}}\n\n\
          \thandle {{\n\
          \t\troot * \"{web}\"\n\
          \t\ttry_files {{path}} /index.html\n\
@@ -528,6 +528,10 @@ pub fn plan(
         (
             "VIZ_SERVER_BIND".to_string(),
             format!("127.0.0.1:{}", ncfg.viz_port),
+        ),
+        (
+            "VIZ_RUNTIME_API".to_string(),
+            format!("http://127.0.0.1:{}/api/v1", ncfg.api_port),
         ),
         (
             "VIZ_DB_PATH".to_string(),

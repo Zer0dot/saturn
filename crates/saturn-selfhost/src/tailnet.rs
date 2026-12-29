@@ -460,7 +460,7 @@ mod tests {
                                 assert!(!request.headers().contains_key("tailscale-user-login"));
                                 assert!(!request.headers().contains_key("x-forwarded-for"));
                                 let mut response = response(StatusCode::OK);
-                                if request.uri().path() == "/ws" {
+                                if request.uri().path() == "/api/v1/ws" {
                                     let upgraded = hyper::upgrade::on(&mut request);
                                     tokio::spawn(async move {
                                         let mut stream = TokioIo::new(upgraded.await.unwrap());
@@ -551,7 +551,7 @@ mod tests {
         let mut response = sender
             .send_request(
                 Request::builder()
-                    .uri("/ws")
+                    .uri("/api/v1/ws")
                     .header(HOST, "localhost")
                     .header("connection", "upgrade")
                     .header("upgrade", "websocket")

@@ -1,5 +1,5 @@
-# Isolated runtime image for disposable guest tests; never run it
-# alongside host-owned Caddy or visualizer processes.
+# Bare runtime image, built by scripts/docker-rebuild.sh. Nothing publishes or
+# starts it: the runtime refuses to boot outside the launcher.
 
 FROM ubuntu:24.04
 

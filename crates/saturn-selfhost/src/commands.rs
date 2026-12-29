@@ -249,6 +249,7 @@ fn build_net_spec(cfg: &Config, target_os: &str) -> NetSpec {
             vfkit_sock: cfg.gvproxy_vfkit_sock(),
             api_sock: cfg.gvproxy_api_sock(),
             config_file: cfg.gvproxy_config_file(),
+            token_file: cfg.gvproxy_token_file(),
             pid_file: cfg.gvproxy_pid_file(),
             log_file: cfg.gvproxy_log_file(),
         })
@@ -466,7 +467,7 @@ fn mount_warning(m: &Mount) -> String {
     )
 }
 
-/// A non-loopback bind exposes an unauthenticated Saturn at an address
+/// A non-loopback bind serves plain HTTP at an address
 /// `app_url()` (always `localhost`) doesn't advertise; `None` on loopback.
 pub(crate) fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String> {
     if bind.is_loopback() {
@@ -478,8 +479,8 @@ pub(crate) fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String>
         format!("at http://{bind}:{port}")
     };
     Some(format!(
-        "warning: --bind {bind} — Saturn is also reachable {reach} with no \
-         authentication; anyone on that network can use it."
+        "warning: --bind {bind} — Saturn is also reachable {reach} over \
+         plain HTTP; anyone on that network can read the traffic."
     ))
 }
 

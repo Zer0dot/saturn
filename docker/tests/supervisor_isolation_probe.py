@@ -106,6 +106,7 @@ class Canvas:
         self.name, self.port = canvas, port
         self.prefix = '' if canvas == 'default' else f'/c/{canvas}'
         self.api = f'{self.prefix}/api/v1'
+        self.ws = f'{self.api}/ws'
         self.root = None if canvas == 'default' else CANVASES / canvas
         self.secret = secrets.token_hex(8)
         self.client = sup.Client()
@@ -114,6 +115,9 @@ class Canvas:
 
     def call(self, method, path, body=None):
         return self.client.call(self.port, method, self.api + path, body)
+
+    def ws_cookie(self):
+        return self.client.cookie(self.port, self.ws)
 
     def status(self, method, path, body=None):
         return self.call(method, path, body)[0].status
@@ -211,6 +215,20 @@ def socket_status(port, path, cookie, origin=None):
         connection.sendall(socket_request(port, path, key, cookie, origin))
         with connection.makefile('rb') as stream:
             return int(stream.readline().split()[1])
+
+
+def refuses_non_member(canvas):
+    """`canvas` is held with an operator grant, so only its membership gate can refuse."""
+    response, body = canvas.call('GET', '/me')
+    assert response.status == 403 and b'not_canvas_member' in body, (canvas.name, response.status, body[:300])
+    request = socket_request(canvas.port, canvas.ws, base64.b64encode(os.urandom(16)).decode(), canvas.ws_cookie())
+    with socket.create_connection(('127.0.0.1', canvas.port), timeout=10) as connection:
+        connection.sendall(request)
+        response = http.client.HTTPResponse(connection)
+        response.begin()
+        body = response.read() if response.status != 101 else b''
+    # The canvas's own socket server refuses without a body.
+    assert response.status == 403 and b'canvas_access_denied' in body, (canvas.name, response.status, body[:300])
 
 
 class Socket:
@@ -556,17 +574,16 @@ def client_at_edge(client, a, b, me):
     assert agent in json.dumps(a.json('GET', '/agents'))
     for elsewhere in (b, root):
         assert agent not in json.dumps(elsewhere.json('GET', '/agents')), f'{elsewhere.name} sees the edge agent'
-    Socket(EDGE, f'/c/{a.name}/ws', client.session()).close()
-    assert socket_status(EDGE, f'/c/{a.name}/ws', None) == 401
-    assert socket_status(EDGE, f'/c/{a.name}/ws', client.session(), 'https://foreign.example') == 403
+    for canvas in (here, root):
+        Socket(EDGE, canvas.ws, canvas.ws_cookie()).close()
+        assert socket_status(EDGE, canvas.ws, None) == 401
+        assert socket_status(EDGE, canvas.ws, canvas.ws_cookie(), 'https://foreign.example') == 403
+        assert socket_status(EDGE, canvas.ws, client.session()) == 403, 'a login alone opened the socket'
     assert raw(EDGE, 'GET', '/health')[0].status == 200
 
     stranger = sup.Client()
     stranger.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': f'stranger-{secrets.token_hex(4)}'})
-    outsider = Canvas(stranger, a.name, EDGE)
-    response, body = outsider.call('GET', '/me')
-    assert response.status == 403 and b'not_canvas_member' in body, (response.status, body[:300])
-    assert socket_status(EDGE, f'/c/{a.name}/ws', stranger.session()) == 403
+    refuses_non_member(Canvas(stranger, a.name, EDGE))
     print('SATURN_ISOLATION_CLIENT=PASS', flush=True)
 
 
@@ -613,8 +630,8 @@ def rename_canvases(canvases, node, spot, live):
 
 def backup_positions(client, default, a, b, path, viz, node, spot, live):
     """Round-trip a child backup across its runtime and viz restart, not a volume restart."""
-    login = client.session()
     edge = Canvas(client, a.name, EDGE)
+    login = edge.ws_cookie()
     response, bundle = edge.call('GET', '/canvas/export')
     assert response.status == 200 and response.getheader('Content-Type') == 'application/gzip', response.status
     with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(bundle), mode='r:gz') as archive:
@@ -662,7 +679,6 @@ def import_as_new(client, default, a, b, node, spot, live, me):
     """Real archive -> separate, private boot; existing runtimes and sockets remain live."""
     home = Canvas(client, default.name, EDGE)
     source = Canvas(client, a.name, EDGE)
-    login = client.session()
     historical = f'Archived import evidence {a.secret}'
     source.say(node[a.name], historical, ready=lambda history: historical in history and '"role": "Assistant"' in history)
     response, bundle = source.call('GET', '/canvas/export')
@@ -707,12 +723,11 @@ def import_as_new(client, default, a, b, node, spot, live, me):
     assert historical in imported.history(node[a.name])
     assert imported.count('integrations') == imported.count('callbacks') == imported.count('messages') == 0
     assert not (imported.root / 'workspace/shared/marker').exists()
-    assert snapshot(EDGE, f'/c/{cid}/ws', login) == {node[a.name]: spot[a.name]}
-    assert socket_status(EDGE, f'/c/{cid}/ws', '') == 401
+    assert snapshot(EDGE, imported.ws, imported.ws_cookie()) == {node[a.name]: spot[a.name]}
+    assert socket_status(EDGE, imported.ws, '') == 401
     outsider = sup.Client()
     outsider.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': f'import-outsider-{secrets.token_hex(4)}'})
-    assert outsider.status(EDGE, f'/c/{cid}/api/v1/me') == 403
-    assert socket_status(EDGE, f'/c/{cid}/ws', outsider.session()) == 403
+    refuses_non_member(Canvas(outsider, cid, EDGE))
     visible = home.json('GET', '/canvases')
     assert len(visible) == len(rows) + 1
     assert next(row for row in visible if row['id'] == cid)['role'] == 'owner'
@@ -730,13 +745,14 @@ def import_as_new(client, default, a, b, node, spot, live, me):
 
 def positions(client, default, a, b, me):
     """A node placed over one canvas's socket is placed in that canvas alone."""
-    login = client.session()
     canvases = (default, a, b)
-    path = {c.name: '/ws' if c.name == 'default' else f'/c/{c.name}/ws' for c in canvases}
+    edges = {c.name: Canvas(client, c.name, EDGE) for c in canvases}
+    path = {name: edge.ws for name, edge in edges.items()}
+    login = {name: edge.ws_cookie() for name, edge in edges.items()}
     viz = {c.name: DEFAULT_VIZ if c.name == 'default' else c.root / 'state/viz.db' for c in canvases}
     node = {c.name: c.agent(f'placed-{c.secret}') for c in canvases}
     spot = {c.name: (100.5 + 10 * i, -200.25 - 10 * i) for i, c in enumerate(canvases)}
-    live = {c.name: Socket(EDGE, path[c.name], login) for c in canvases}
+    live = {c.name: Socket(EDGE, path[c.name], login[c.name]) for c in canvases}
     try:
         for c in canvases:
             assert live[c.name].welcome['user_id'] == me, (c.name, live[c.name].welcome['user_id'])
@@ -747,10 +763,10 @@ def positions(client, default, a, b, me):
             wait(lambda: live[c.name].saw(node[c.name]), f'{c.name}: the echo of its own position', 30)
         for c in canvases:
             # Positive control: a fresh snapshot of the same canvas holds the position.
-            wait(lambda: snapshot(EDGE, path[c.name], login).get(node[c.name]) == spot[c.name],
+            wait(lambda: snapshot(EDGE, path[c.name], login[c.name]).get(node[c.name]) == spot[c.name],
                  f'{c.name}: a fresh snapshot holds its own position', 30)
         for c in canvases:
-            held = snapshot(EDGE, path[c.name], login)
+            held = snapshot(EDGE, path[c.name], login[c.name])
             for other in canvases:
                 if other is not c:
                     assert node[other.name] not in held, f'{c.name} snapshot holds {other.name} position'
@@ -772,9 +788,7 @@ def retirement(client, a, b, me):
     home = Canvas(client, 'default', EDGE)
     sibling = Canvas(client, b.name, EDGE)
     target = Canvas(client, a.name, EDGE)
-    login = client.session()
-    paths = {home: '/ws', sibling: f'{sibling.prefix}/ws', target: f'{target.prefix}/ws'}
-    sockets = {canvas: Socket(EDGE, path, login) for canvas, path in paths.items()}
+    sockets = {canvas: Socket(EDGE, canvas.ws, canvas.ws_cookie()) for canvas in (home, sibling, target)}
     streams = {canvas: Stream(canvas) for canvas in (home, sibling, target)}
     try:
         nodes = {c: c.agent(f'retirement-{c.secret}') for c in streams}
@@ -808,7 +822,7 @@ def retirement(client, a, b, me):
         assert response.status == 410 and json.loads(payload)['code'] == 'canvas_retired'
         assert target.status('GET', '/me') == 410
         assert raw(EDGE, 'POST', f'{target.prefix}/webhooks/obsolete')[0].status == 410
-        assert socket_status(EDGE, paths[target], login) == 410
+        assert socket_status(EDGE, target.ws, target.ws_cookie()) == 410
         assert all(row['id'] != target.name for row in home.json('GET', '/canvases'))
         wait(streams[target].ended.is_set, 'retired event stream closed', 30)
         wait(sockets[target].ended.is_set, 'retired graph socket closed', 30)
@@ -980,7 +994,7 @@ def recover_supervisor(client, active, me, stack):
             assert not victim.root.exists() and (archived.stat().st_dev, archived.stat().st_ino) == original[victim.name]
             assert (archived / 'workspace/shared/recovery-marker').read_text() == victim.secret
             assert not sup.of_canvas(victim.name)
-            assert permanently_denied() and socket_status(EDGE, f'{victim.prefix}/ws', client.session()) == 410
+            assert permanently_denied() and socket_status(EDGE, victim.ws, client.session()) == 410
             assert not default_stream.ended.is_set() and default.json('GET', '/me')['id'] == me
             fresh = default.agent('default survived supervisor replacement')
             wait(lambda: default_stream.saw(fresh), 'original Default stream still delivers', 30)
@@ -1050,10 +1064,10 @@ def invite_member(a):
     member_id = member.json(DEFAULT, 'POST', '/api/v1/login', {'display_name': 'restart-member'})['id']
     invite = a.json('POST', '/canvas/invites')
     Canvas(member, a.name).json('POST', '/canvas/invites/accept', {'token': invite['token']})
-    return member.session(), member_id
+    return member, member_id
 
 
-def restarted_stack(client, env, a, b, retired, login, member_id):
+def restarted_stack(client, env, a, b, retired, member, member_id):
     """Boot the stopped stack again: its canvases, positions and memberships are as they were."""
     expected = positions_in_db(a.root / 'state/viz.db')
     assert expected, 'no position to keep across the restart'
@@ -1061,12 +1075,13 @@ def restarted_stack(client, env, a, b, retired, login, member_id):
         wait(lambda: stack.poll() is None and client.status(EDGE, '/health') == 200, 'restarted Caddy', 300)
         wait(lambda: all(sup.status_of(client).get(c.name, {}).get('state') == 'ready' for c in (a, b)),
              'both canvases ready after the restart', 120)
-        live = Socket(EDGE, f'{a.prefix}/ws', login)
+        edge = Canvas(member, a.name, EDGE)
+        live = Socket(EDGE, edge.ws, edge.ws_cookie())
         try:
             assert live.welcome['user_id'] == member_id and live.placed() == expected
         finally:
             live.close()
-        assert socket_status(EDGE, f'{b.prefix}/ws', login) == 403
+        refuses_non_member(Canvas(member, b.name, EDGE))
         assert client.status(EDGE, f'{retired.prefix}/health') == 410
     print('SATURN_ISOLATION_RESTART=PASS', flush=True)
 

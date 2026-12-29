@@ -327,6 +327,24 @@ impl World {
         (told, sent)
     }
 
+    /// Runs `turns`, whose first requests are all sent before the token they
+    /// share can be renewed.
+    async fn refused_together<T>(&self, turns: impl Iterator<Item: Future<Output = T>>) -> Vec<T> {
+        let turns: Vec<_> = turns.collect();
+        let lease = db::user_store::acquire_refresh_lease(&self.state.pool, "codex").await;
+        let lease = lease.unwrap().expect("nobody renews yet");
+        let expected = self.desk().sent.len() + turns.len();
+        let release = async {
+            // Renewals wait 75 seconds for the lease.
+            wait_until("every first request", Duration::from_secs(60), || async {
+                self.desk().sent.len() == expected
+            })
+            .await;
+            lease.release().await;
+        };
+        tokio::join!(futures::future::join_all(turns), release).0
+    }
+
     async fn compact(&self, agent: &Agent, model: &str) -> Vec<Sent> {
         self.fill(agent).await;
         let mut ctx = self.executor(model);
@@ -544,7 +562,7 @@ async fn turns_refused_together_share_one_new_token_and_resend_their_bytes() {
         turns.push((agent, world.executor(GPT)));
     }
     let runs = turns.iter().map(|(agent, ctx)| run_turn(ctx, agent));
-    let sent = world.sent_by(futures::future::join_all(runs)).await;
+    let sent = world.sent_by(world.refused_together(runs)).await;
     assert_eq!(world.desk().renewals, 1);
     for (agent, _) in &turns {
         let mut sent = sent.clone();
@@ -586,7 +604,7 @@ async fn turns_refused_together_share_a_renewal_that_fails() {
         world.agent().await,
     ];
     let turns = agents.iter().map(|agent| world.failed_turn(agent, &ctx));
-    for (told, _) in futures::future::join_all(turns).await {
+    for (told, _) in world.refused_together(turns).await {
         assert_eq!(told, REFUSED);
     }
     let desk = world.desk();

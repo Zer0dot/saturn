@@ -1353,12 +1353,29 @@ fn launch_protected(launch: &Launch<'_>) -> Arc<ProtectedPaths> {
 /// Re-judgments one start may need before its scope holds still.
 const REJUDGES: usize = 3;
 
+/// Why a pinned launcher must not start.
+#[derive(Debug)]
+pub struct LaunchRefusal {
+    pub reason: String,
+    /// What to change in the command, when approving it again cannot help.
+    pub change: Option<&'static str>,
+}
+
+impl<T: Into<String>> From<T> for LaunchRefusal {
+    fn from(reason: T) -> Self {
+        Self {
+            reason: reason.into(),
+            change: None,
+        }
+    }
+}
+
 /// In auto mode, checks a pinned launcher before it starts. A scope that
 /// changed since approval is re-judged with the changes as evidence; an allow
 /// re-pins exactly the judged manifest. `Err` says why it must not start (never
 /// approved, unpinnable, or blocked); `Ok` carries the approved executable's
 /// canonical path, which an MCP spawn must exec instead of re-resolving.
-pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String> {
+pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, LaunchRefusal> {
     if mode_for(launch.pool, launch.native).await == Mode::Off {
         return Ok(None);
     }
@@ -1377,9 +1394,10 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
     let roots = rules::Roots::new(allowed, base.clone(), &protected);
     let rules = load_rules(launch.pool).await?;
     if let Some(reason) = rules::static_deny(launch.key, &rules, &roots) {
-        return Err(format!(
-            "its command is blocked by auto mode rules ({reason})"
-        ));
+        return Err(LaunchRefusal {
+            change: Some(rules::denied_change(&reason)),
+            reason: format!("its command is blocked by auto mode rules ({reason})"),
+        });
     }
     for attempt in 0..=REJUDGES {
         let scope = scope_of(launch.kind, launch.key, launch.launcher, &roots, &stored);
@@ -1402,21 +1420,25 @@ pub async fn launch_drift(launch: &Launch<'_>) -> Result<Option<PathBuf>, String
             .drift(&now)
             .unwrap_or_else(|| "its executable changed since auto mode approved it".into());
         if attempt == REJUDGES {
-            return Err(format!(
-                "{what}, and its files kept changing while re-judged"
-            ));
+            return Err(format!("{what}, and its files kept changing while re-judged").into());
         }
         let guard = pin::Guard::new(&protected);
-        let evidence = drift_subject(&guard, launch.kind, launch.key, &approved, &now, &changes);
+        let evidence = drift_subject(
+            &guard,
+            &roots,
+            launch.kind,
+            launch.key,
+            &approved,
+            &now,
+            &changes,
+        );
         match evidence {
             Evidence::Moved => continue,
-            Evidence::Protected(why) => return Err(why),
+            Evidence::Protected(why) => return Err(why.into()),
             _ => {}
         }
         if let Decision::Block { reason, .. } = rejudge(launch, evidence, &changes).await {
-            return Err(format!(
-                "{what}, and re-judging the change blocked it ({reason})"
-            ));
+            return Err(format!("{what}, and re-judging the change blocked it ({reason})").into());
         }
         store_manifest(launch, &now).await;
         approved = Arc::new(now);
@@ -1580,6 +1602,7 @@ enum Evidence {
 /// binaries are named as unseen code. Nothing is ever partially shown.
 fn drift_subject(
     guard: &pin::Guard<'_>,
+    roots: &rules::Roots<'_>,
     kind: LaunchKind,
     key: &str,
     approved: &pin::Manifest,
@@ -1596,7 +1619,8 @@ fn drift_subject(
         listed.extend(paths.iter().map(|p| (p.as_str(), mark)));
     }
     listed.sort();
-    let mut out = drift_header(kind, key, approved, now, changes);
+    let mut out = rules::risk_notes(key, roots, roots.base.as_deref());
+    out.push_str(&drift_header(kind, key, approved, now, changes));
     for (path, mark) in &listed {
         out.push_str(&format!("{mark} {path}\n"));
     }

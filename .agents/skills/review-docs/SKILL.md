@@ -1,14 +1,14 @@
 ---
 name: review-docs
-description: Audit codebase documentation for correctness, staleness, and missing doc comments. Launches parallel explore agents, presents findings as a plan for approval, then executes fixes.
+description: Audit codebase documentation for correctness, staleness, and missing doc comments. Explores in parallel, presents findings as a plan for approval, then executes fixes.
 argument-hint: "[focus-area]"
 ---
 
 # Documentation review
 
-Audit correctness and concision. Focus on `$ARGUMENTS` when given; otherwise the codebase. Comments follow the root `AGENTS.md` Code Comments section: default none.
+Audit correctness and concision. Focus on `$ARGUMENTS` when given; otherwise the runtime in `saturn/`, which the paths below are relative to. Comments follow the root `AGENTS.md` Code Comments section: default none.
 
-## 1. Explore (up to three parallel Explore agents)
+## 1. Explore (up to three parallel agents)
 
 1. **Recent code:** `git log --oneline -20 --name-only`; stale or misleading comments, narration, questionable `#[allow(...)]`.
 2. **Runtime core:** executor, dispatcher, tools, context; module `//!` docs, invariants, TODO/FIXME/HACK, system-prompt text in `message_builder`.
@@ -22,7 +22,7 @@ Every finding needs `path:line`, the wrong text and a replacement verified in so
 - **MEDIUM:** a comment is misleading or stale, or a public item hides a non-obvious invariant.
 - **LOW:** narration or restatement to delete.
 
-Enter plan mode; list every finding by priority with path/line, exact change and verification (`cargo check`, `cargo test`). Present via ExitPlanMode.
+List every finding by priority with path/line, exact change and verification (`cargo check`, `cargo test`). Wait for approval.
 
 ## 3. Execute
 

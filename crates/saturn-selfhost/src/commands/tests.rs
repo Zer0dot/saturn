@@ -15,6 +15,7 @@ fn test_cfg() -> Config {
         // Never a real path: precheck reads run_dir's pidfile, so a live
         // VM on this machine would flip is_running under the tests.
         run_dir: PathBuf::from("/nonexistent/run/saturn-selfhost"),
+        uid: 1000,
         image_dir: PathBuf::from("/home/u/.cache/saturn-selfhost/rootfs"),
         image: "ghcr.io/zer0dot/saturn-tenant:latest".into(),
         cpus: 4,

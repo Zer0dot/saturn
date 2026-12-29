@@ -42,7 +42,10 @@ async fn drift_as(
         judges: None,
         protected: Some(std::sync::Arc::new(env.protected.clone())),
     };
-    launch_drift(&launch).await.err()
+    launch_drift(&launch)
+        .await
+        .err()
+        .map(|refusal| refusal.reason)
 }
 
 /// Allows every judgment, editing `path` while it judges the first `edits`.

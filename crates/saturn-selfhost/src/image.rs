@@ -566,7 +566,10 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::os::unix::net::UnixListener;
         for kind in ["symlink", "dangling", "file", "fifo", "socket"] {
-            let parent = scratch();
+            // Not `scratch()`: a deep TMPDIR overflows the socket path cap.
+            let parent = PathBuf::from(format!("/tmp/saturn-mountpoint-{}", std::process::id()));
+            fs::create_dir(&parent).unwrap();
+            let parent = parent.canonicalize().unwrap();
             let root = parent.join("rootfs");
             let outside = parent.join("outside");
             fs::create_dir(&root).unwrap();

@@ -19,6 +19,8 @@ mod libkrun;
 mod logs;
 mod mounts;
 mod native;
+#[cfg(any(feature = "libkrun", test))]
+mod net_backend;
 mod netcfg;
 mod nofile;
 mod preflight;
@@ -51,8 +53,8 @@ struct Cli {
     #[arg(long, global = true)]
     port: Option<u16>,
     /// Host address the app port binds on (overrides SATURN_BIND; default
-    /// 127.0.0.1). Non-loopback exposes an unauthenticated Saturn to that
-    /// network.
+    /// 127.0.0.1). Non-loopback serves plain HTTP: that network can read the
+    /// traffic, and managing Saturn needs the launcher's operator link.
     #[arg(long, global = true)]
     bind: Option<Ipv4Addr>,
     /// OCI image to pull and boot (overrides SATURN_IMAGE).

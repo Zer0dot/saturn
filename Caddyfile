@@ -2,10 +2,18 @@
 	admin off
 }
 
+# App-preview origins (app-<id>.localhost): every path goes to Saturn, which
+# gates them by capability cookie and refuses other names.
+http://*.localhost:9000 {
+	reverse_proxy localhost:3000 {
+		flush_interval -1
+	}
+}
+
 :9000 {
 	# Other canvases: /c/{id}/… goes to the canvas supervisor, which routes to
 	# that canvas's own runtime and viz server. /c/{id}/ itself is the SPA.
-	@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|ws$|health$)
+	@canvas path_regexp ^/c/[^/]+/(api/|webhooks/|health$)
 	handle @canvas {
 		reverse_proxy localhost:3200 {
 			flush_interval -1
@@ -18,7 +26,7 @@
 			flush_interval -1
 		}
 	}
-	handle /ws {
+	handle /api/v1/ws {
 		reverse_proxy localhost:3100
 	}
 	handle {

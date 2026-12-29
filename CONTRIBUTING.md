@@ -13,6 +13,36 @@ Agents run real commands on your machine; read
 The Rust version is pinned in `rust-toolchain.toml`. `saturn/` and `harness/`
 are separate Cargo roots: run Cargo inside them.
 
+### Test prerequisites
+
+CI runs the full test suite on Linux and only selected tests on macOS. Besides
+the Rust toolchain you need:
+
+- A C/C++ compiler and `cmake`, to build dependencies.
+- `bash`, `git`, `python3` and `mkfs.ext4` (e2fsprogs). Install them from
+  your distribution: some tests call `/bin/bash`, `/usr/bin/id` and
+  `/usr/bin/python3` by path.
+- A checkout on ext4, XFS or Btrfs. The launcher's disk image tests refuse other
+  filesystems, including a container's overlayfs.
+
+Some tests skip themselves when a tool is missing, and say so under
+`cargo test -- --nocapture`. The main ones:
+
+| Without | Skipped |
+|---|---|
+| Caddy, exactly 2.8.4 | proxy boundary tests |
+| A `python3` with pidfd support (a standalone one, such as uv's, can lack it) | agent namespace and launcher script tests that pin a process |
+| Landlock (Linux 5.13 or later) | file sandbox enforcement tests |
+| `jq` | one HTTP polling watcher test |
+| `SATURN_RTK_TEST_BIN`, a path to RTK | tests against the real RTK |
+| Root | target user shell tests |
+
+CI provides them. With the `CI` variable set, a missing Caddy or pidfd fails
+instead of skipping. On x86-64 Linux, `.github/scripts/install-test-caddy.sh`
+installs the pinned Caddy over `/usr/local/bin/caddy` with `sudo`; elsewhere take
+it from the [2.8.4 release](https://github.com/caddyserver/caddy/releases/tag/v2.8.4)
+and put it first on `PATH`.
+
 ## Checks
 
 Run what your change touches before opening a pull request. CI runs these plus
@@ -60,6 +90,7 @@ cargo test
 
 ## Questions
 
-Open an issue, write to z@zer0dot.xyz or ask
+Please [open an issue](https://github.com/Zer0dot/saturn/issues) first. If your
+question doesn't fit one, write to z@zer0dot.xyz or ask
 [@zer0dots on Twitter](https://x.com/zer0dots). Report vulnerabilities
 privately: [SECURITY.md](SECURITY.md).
