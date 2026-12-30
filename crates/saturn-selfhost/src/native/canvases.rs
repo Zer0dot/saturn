@@ -1,4 +1,4 @@
-//! Share the tenant router and registry but keep native children in the
+//! Share the image's router and registry but keep native children in the
 //! launcher's routing lifecycle. VM namespace and volume custody stay with the VM.
 
 use super::*;

@@ -10,11 +10,11 @@ Run Saturn locally with one command (launcher: `crates/saturn-selfhost`).
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn/main/selfhost/package/install.sh | bash
 ~/.local/bin/saturn up
 ```
 
-The first start downloads the matching native bundle, or with `saturn --vm up` the tenant image. The short `saturn` needs `~/.local/bin` on your `PATH`; it isn't on a new Mac's, so run the line the installer prints.
+The first start downloads the matching native bundle, or with `saturn --vm up` the published image. The short `saturn` needs `~/.local/bin` on your `PATH`; it isn't on a new Mac's, so run the line the installer prints.
 
 | Platform | Notes |
 |---|---|
@@ -70,7 +70,7 @@ rm -f ~/.local/share/applications/saturn.desktop ~/.local/share/icons/hicolor/sc
 
 ### Switching UIs
 
-- Published tenant images include both interfaces; no custom build flags needed.
+- Published images include both interfaces; no custom build flags needed.
 - Desktop windows open the new UI. For legacy actions run `saturn up --browser` (`./dev.sh --browser` in development).
 - Browsers default to legacy: append `?ui-production=1` (or `&ui-production=1` after an existing query) for the new UI; remove it and reload to go back. Both use the same backend and data.
 
@@ -117,10 +117,14 @@ Native agents run as your UID with no VM boundary and **no confidentiality bound
 
 ## Upgrading and Linux canvas recovery
 
-Merging source does not change a published or cached image. Fetch a release with `saturn down` and `saturn update` (respect any custom image pin). On Linux, an installation still on `data.img` needs this one-time migration before `saturn up`, even with only the Default canvas:
+Merging source does not change a published or cached image. Fetch a release with `saturn down` and `saturn update`.
+
+- Image: `ghcr.io/zer0dot/saturn:latest`, or whatever `SATURN_IMAGE` / `--image` names. The retired `ghcr.io/zer0dot/saturn-tenant:latest` is replaced by the default.
+
+On Linux, an installation still on `data.img` needs this one-time migration before `saturn up`, even with only the Default canvas:
 
 1. Stop the old VM and disable any service that can restart it.
-2. Install the updated launcher and tenant image together, keeping the same data and config paths.
+2. Install the updated launcher and image together, keeping the same data and config paths.
 3. Run `saturn -V` and confirm **both** launcher and cached image report the same new release (`saturn update` can pull the image while warning that the launcher update failed).
 4. `saturn recover-canvas-data`, then `saturn up`.
 
@@ -197,14 +201,15 @@ First run: log in by display name, paste a provider key (tiers default to `kimi-
 - `package/build-in-docker.sh`: clean-room build inside pinned `ubuntu:22.04` (the artifact's glibc floor), output in `dist/`. `package/build-appdir.sh` is the underlying builder (CI runs it in `ubuntu:22.04`). Version pins live in `package/versions.env`.
 - `package/third-party-notices.sh` writes the Rust crate licenses into every bundle. A crate whose license `package/about.toml` does not accept fails the build, so dry-run the release workflow (or label the PR `release-check`) after a dependency change. `package/go-notices.py` does the same for the Go modules in Caddy and gvproxy, and `package/check-licenses.sh` fails a bundle that lacks a notice.
 - `package/image-notices.sh` runs the same generator inside the image build, plus RTK. The image keeps the result with the Caddy and GitHub CLI notices in `/usr/share/licenses/saturn`, and its build fails without them.
-- Prereqs (once): release repo `Zer0dot/saturn-selfhost`; repository secret `SELFHOST_RELEASE_PAT` (fine-grained PAT, Contents rw on the release repo only). Keep the ghcr package public.
+- Prereq (once): the ghcr package `saturn` must be public before step 3; the publish script refuses otherwise. A new ghcr package starts private.
+- `package/install.sh` is served from `main`, so an edit reaches users on merge: it must always work with the published Latest release.
 
-1. Dispatch `selfhost-release.yml` with `version=X.Y.Z` (`dry_run=true` runs test→build→smoke without pushing or publishing). It builds and smoke-boots image `:selfhost-vX.Y.Z`, creates a DRAFT release `selfhost-vX.Y.Z` on the release repo (AppImage, tarballs, SHA256SUMS, licenses and corresponding-source notes) and syncs `install.sh` there.
+1. Dispatch `selfhost-release.yml` with `version=X.Y.Z` (`dry_run=true` runs test→build→smoke without pushing or publishing). It builds and smoke-boots image `:selfhost-vX.Y.Z`, tags the source commit `selfhost-vX.Y.Z` and creates a DRAFT release for it (AppImage, tarballs, SHA256SUMS, licenses and corresponding-source notes).
 2. Review the notes (edit in the UI, but don't publish there).
 3. From a checkout of main with `gh` logged in, run `selfhost/publish-release.py X.Y.Z` (`--release-id N` pins the draft). It publishes that draft by ID as Latest (refusing anything but the step-1 draft), dispatches `selfhost-promote.yml` with `version=X.Y.Z` to move `:latest` (what `saturn update` pulls), waits, and checks that ghcr `:latest` has the digest of `:selfhost-vX.Y.Z`. Failures exit non-zero with the current state and the retry command; rerunning is safe and skips an already-published release.
 
 - Nothing moves `:latest` on a schedule: a draft published from the GitHub UI stays off `:latest` until the script (or that dispatch) runs.
-- The script uses your `gh` login, which needs rights to publish releases on Zer0dot/saturn-selfhost and dispatch workflows on Zer0dot/saturn.
+- The script uses your `gh` login, which needs rights to publish releases and dispatch workflows on `Zer0dot/saturn`.
 - The retag runs in `selfhost-promote.yml`, not locally. If Actions can't run, the release is published, `:latest` stays put, and the script prints the retry command.
 - Promotion never moves `:latest` to an older version. To roll back, mark the older release Latest and dispatch `selfhost-promote.yml` with `allow_downgrade=true`.
 

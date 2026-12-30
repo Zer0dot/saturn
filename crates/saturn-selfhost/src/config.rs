@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use crate::runtime::Mount;
 
 /// Default published image; pulled prebuilt, never built locally.
-pub const DEFAULT_IMAGE: &str = "ghcr.io/zer0dot/saturn-tenant:latest";
+pub const DEFAULT_IMAGE: &str = "ghcr.io/zer0dot/saturn:latest";
+/// The default image's former name; nothing moves its `:latest` any more.
+const RETIRED_IMAGE: &str = "ghcr.io/zer0dot/saturn-tenant";
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_CPUS: u32 = 4;
 const DEFAULT_MEM_MIB: u32 = 4096;
@@ -138,7 +140,7 @@ impl Config {
             // SAFETY: getuid has no failure mode and no memory effects.
             uid: unsafe { libc::getuid() },
             image_dir: cache_dir.join("rootfs"),
-            image: get("SATURN_IMAGE").unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
+            image: current_image(get("SATURN_IMAGE").unwrap_or_else(|| DEFAULT_IMAGE.to_string())),
             cpus: parse_or("SATURN_CPUS", DEFAULT_CPUS, &get)?,
             mem_mib: parse_or("SATURN_MEM_MIB", DEFAULT_MEM_MIB, &get)?,
             mounts,
@@ -207,7 +209,7 @@ impl Config {
         self.max_concurrent = o.max_concurrent.or(self.max_concurrent);
         self.data_size_gib = o.data_size_gib.or(self.data_size_gib);
         if let Some(i) = o.image {
-            self.image = i;
+            self.image = current_image(i);
         }
         if let Some(d) = o.data_dir {
             self.data_dir = d;
@@ -407,6 +409,15 @@ fn canonical_external_base_url(raw: &str) -> Result<String> {
     Ok(origin)
 }
 
+/// The retired default follows the rename; every other reference, including a
+/// pin to an old release, is the operator's choice.
+fn current_image(image: String) -> String {
+    match image.strip_prefix(RETIRED_IMAGE) {
+        Some("" | ":latest") => DEFAULT_IMAGE.to_string(),
+        _ => image,
+    }
+}
+
 /// Parse a numeric env override, or fall back to `default`. An *present but
 /// unparseable* value is a hard error — silently defaulting a typo'd port would
 /// boot on the wrong port and look like a hang.
@@ -548,16 +559,49 @@ mod tests {
         let c = cfg(&[
             ("SATURN_PORT", "9000"),
             ("SATURN_HOME", "/mnt/saturn"),
-            ("SATURN_IMAGE", "ghcr.io/zer0dot/saturn-tenant:abc123"),
+            ("SATURN_IMAGE", "ghcr.io/zer0dot/saturn:abc123"),
             ("SATURN_CPUS", "8"),
             ("SATURN_MEM_MIB", "8192"),
         ])
         .unwrap();
         assert_eq!(c.port, 9000);
         assert_eq!(c.data_dir, PathBuf::from("/mnt/saturn"));
-        assert_eq!(c.image, "ghcr.io/zer0dot/saturn-tenant:abc123");
+        assert_eq!(c.image, "ghcr.io/zer0dot/saturn:abc123");
         assert_eq!(c.cpus, 8);
         assert_eq!(c.mem_mib, 8192);
+    }
+
+    #[test]
+    fn only_the_retired_default_image_follows_the_rename() {
+        const NEW: &str = "ghcr.io/zer0dot/saturn:latest";
+        assert_eq!(cfg(&[]).unwrap().image, NEW, "fresh install");
+        for (configured, booted) in [
+            ("ghcr.io/zer0dot/saturn-tenant:latest", NEW),
+            ("ghcr.io/zer0dot/saturn-tenant", NEW),
+            (
+                "ghcr.io/zer0dot/saturn-tenant:selfhost-v0.3.7",
+                "ghcr.io/zer0dot/saturn-tenant:selfhost-v0.3.7",
+            ),
+            (
+                "ghcr.io/zer0dot/saturn-tenant@sha256:abc123",
+                "ghcr.io/zer0dot/saturn-tenant@sha256:abc123",
+            ),
+            (
+                "registry.example/me/saturn-tenant:latest",
+                "registry.example/me/saturn-tenant:latest",
+            ),
+            ("localhost:5000/custom", "localhost:5000/custom"),
+        ] {
+            let from_env = cfg(&[("SATURN_IMAGE", configured)]).unwrap();
+            assert_eq!(from_env.image, booted, "SATURN_IMAGE={configured}");
+            let mut c = cfg(&[]).unwrap();
+            c.apply(Overrides {
+                image: Some(configured.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(c.image, booted, "--image {configured}");
+        }
     }
 
     #[test]

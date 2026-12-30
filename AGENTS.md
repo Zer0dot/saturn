@@ -93,8 +93,8 @@ Match CI's debug-info settings. Run from the repo root in one shell (exports do 
 - `./dev.sh --rebuild`: moves the VM to a published image ([contract](README.md#run-locally)); it builds no local source.
 - `./run.sh` delegates to `dev.sh`. Bare runtime startup fails closed: it needs the managed VM or the launcher-set `selfhost.native` plus operator token; do not bypass that guard.
 - Local runtime image: `saturn/scripts/docker-rebuild.sh` builds root-context `saturn/Dockerfile` (sharing `docker/entrypoint.sh`, `ROLE=runtime`) and starts nothing. A plain container cannot run it: agent isolation needs a TUN device and namespace privileges, and startup needs the launcher. Run local changes with `./dev.sh`.
-- Published image (`ghcr.io/zer0dot/saturn-tenant`, `tenant-image.yml`): root `Dockerfile` (`COPY saturn/ …`, not build-context flags) plus `docker/{entrypoint.sh,agent-ns.py,Caddyfile}`.
-- `docker/entrypoint.sh` dispatches `$ROLE=tenant|runtime`; `docker/agent-ns.py` anchors agent user namespaces.
+- Published image (`ghcr.io/zer0dot/saturn`, `saturn-image.yml`): root `Dockerfile` (`COPY saturn/ …`, not build-context flags) plus `docker/{entrypoint.sh,agent-ns.py,Caddyfile}`.
+- `docker/entrypoint.sh` dispatches `$ROLE=stack|runtime`; `docker/agent-ns.py` anchors agent user namespaces.
 - `harness/`: third Cargo root: mock provider (`mockllm`), HTTP/SSE client and load driver (`saturnctl`), deterministic tests. It cannot boot the runtime. See `harness/README.md` and the `saturn-harness` skill.
 
 ## Key Design Decisions

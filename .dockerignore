@@ -2,7 +2,7 @@
 target/
 **/target/
 # …except the prebuilt dev runtime binary that scripts/docker-rebuild.sh stages
-# for saturn/Dockerfile. The root tenant Dockerfile builds in-image and never
+# for saturn/Dockerfile. The root Dockerfile builds in-image and never
 # uses it, but its `COPY saturn/` layer still picks the file up.
 !saturn/target/docker-bin/saturn
 

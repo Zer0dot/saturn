@@ -16,14 +16,14 @@ use crate::runtime::{
 };
 use crate::secrets::Secrets;
 
-/// Guest port Caddy listens on inside the tenant image.
+/// Guest port Caddy listens on inside the image.
 const GUEST_PORT: u16 = 8080;
 
 /// Codex OAuth callback port. Fixed by OpenAI's client registration, so the
 /// forward is host:1455 -> guest:1455 or the sign-in cannot work at all.
 pub(crate) const CODEX_CALLBACK_PORT: u16 = 1455;
 
-/// The boot spec; its env and entrypoint are the tenant image contract. The env
+/// The boot spec; its env and entrypoint are the image's contract. The env
 /// never rides argv/envp (libkrun puts both on the world-readable guest kernel
 /// cmdline): it is staged `0600` on [`VmSpec::boot_env`] and sourced by init.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
@@ -98,7 +98,6 @@ pub(crate) fn build_vm_spec_for(
             "PATH".into(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         ),
-        ("ROLE".into(), "tenant".into()),
         ("SATURN_SELFHOST__MANAGED_VM".into(), "true".into()),
     ];
     if std::env::var("SATURN_VERIFY_ISOLATION").as_deref() == Ok("1") {
@@ -263,7 +262,7 @@ fn build_net_spec(cfg: &Config, target_os: &str) -> NetSpec {
     }
 }
 
-/// The tenant image's `agent` uid/gid; must match the upper id in
+/// The image's `agent` uid/gid; must match the upper id in
 /// [`MOUNT_IDMAP`].
 const AGENT_UID: &str = "1001";
 
@@ -583,7 +582,7 @@ pub fn up(cfg: &Config) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     anyhow::ensure!(cfg.image_dir.join("usr/local/share/saturn-canvas-custody-v1").is_file(),
-        "tenant image does not support Linux data custody — install the paired image with `saturn update`");
+        "this image does not support Linux data custody — install the paired image with `saturn update`");
     #[cfg(target_os = "linux")]
     let data = crate::image_custody::boot(&cfg.data_dir, cfg.data_size_gib)?;
     #[cfg(not(target_os = "linux"))]
@@ -852,7 +851,7 @@ fn update_flow(
 
 fn install_command() -> String {
     format!(
-        "curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
+        "curl -fsSL https://raw.githubusercontent.com/{}/main/selfhost/package/install.sh | bash",
         crate::selfupdate::REPO
     )
 }

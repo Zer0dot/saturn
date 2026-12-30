@@ -228,7 +228,7 @@ fn layout_lives_under_the_data_dir_with_private_state() {
 }
 
 #[test]
-fn caddyfile_binds_loopback_and_routes_like_the_tenant() {
+fn caddyfile_binds_loopback_and_routes_like_the_image() {
     let web = Path::new("/opt/saturn bundle/web");
     let file = caddyfile(8080, Ipv4Addr::LOCALHOST, 3000, 3100, 3200, web).unwrap();
     assert!(file.contains(":8080 {\n\tbind 127.0.0.1\n"), "{file}");

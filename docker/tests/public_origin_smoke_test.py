@@ -164,7 +164,7 @@ if sys.argv[1] == 'logs': print('SATURN_ISOLATION_PROBE=PASS')
 """)
             launcher.chmod(0o700)
             result = subprocess.run(['bash', str(script), str(launcher),
-                                     'ghcr.io/zer0dot/saturn-tenant@sha256:' + 'b' * 64],
+                                     'ghcr.io/zer0dot/saturn@sha256:' + 'b' * 64],
                                     env={**os.environ, 'HOME': temp, 'CALLS': str(root / 'calls'),
                                          'DOCKER_CONFIG': str(root / 'host-auth'),
                                          'SATURN_ISOLATION_EVIDENCE_DIR': str(root / 'evidence'),

@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn renders_exact_export_lines() {
         let body = render_env_file(&env(&[
-            ("ROLE", "tenant"),
+            ("SATURN_SELFHOST__MANAGED_VM", "true"),
             ("SATURN_SESSION__SECRET", &"aa".repeat(32)),
             ("SATURN_DATABASE__PATH", "/data/state/saturn.db"),
         ]))
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                "export ROLE=tenant\n\
+                "export SATURN_SELFHOST__MANAGED_VM=true\n\
                  export SATURN_SESSION__SECRET={}\n\
                  export SATURN_DATABASE__PATH=/data/state/saturn.db\n",
                 "aa".repeat(32)
@@ -254,13 +254,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let dir = scratch().join("boot");
-        let path = stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        let path = stage(&dir, &env(&[("SATURN_SELFHOST__MANAGED_VM", "true")])).unwrap();
         assert_eq!(mode(&path), 0o600, "env file must be owner-only");
         assert_eq!(mode(&dir), 0o700, "boot dir must be owner-only");
         assert_eq!(path.file_name().unwrap(), ENV_FILE_NAME);
         let path = stage(
             &dir,
-            &env(&[("ROLE", "tenant"), ("VIZ_DB_PATH", "/data/state/viz.db")]),
+            &env(&[
+                ("SATURN_SELFHOST__MANAGED_VM", "true"),
+                ("VIZ_DB_PATH", "/data/state/viz.db"),
+            ]),
         )
         .unwrap();
         assert_eq!(mode(&path), 0o600, "rewrite must keep owner-only perms");

@@ -79,30 +79,24 @@ fn status_labels_map_running_and_health() {
 
 #[test]
 fn image_version_extracts_tag_not_port() {
-    assert_eq!(
-        image_version("ghcr.io/zer0dot/saturn-tenant:latest"),
-        "latest"
-    );
-    assert_eq!(
-        image_version("ghcr.io/zer0dot/saturn-tenant:v1.2.3"),
-        "v1.2.3"
-    );
+    assert_eq!(image_version("ghcr.io/zer0dot/saturn:latest"), "latest");
+    assert_eq!(image_version("ghcr.io/zer0dot/saturn:v1.2.3"), "v1.2.3");
     // A registry host:port with no tag must not report the port as a version.
     assert_eq!(
-        image_version("localhost:5000/saturn-tenant"),
-        "localhost:5000/saturn-tenant"
+        image_version("localhost:5000/saturn"),
+        "localhost:5000/saturn"
     );
     // Untagged → whole ref.
-    assert_eq!(image_version("saturn-tenant"), "saturn-tenant");
+    assert_eq!(image_version("saturn"), "saturn");
     // A digest-pinned ref has no tag; report the whole ref, never the digest
     // hex (which `rsplit_once(':')` would otherwise surface as a "version").
     assert_eq!(
-        image_version("ghcr.io/zer0dot/saturn-tenant@sha256:abc123"),
-        "ghcr.io/zer0dot/saturn-tenant@sha256:abc123"
+        image_version("ghcr.io/zer0dot/saturn@sha256:abc123"),
+        "ghcr.io/zer0dot/saturn@sha256:abc123"
     );
     assert_eq!(
-        image_version("localhost:5000/saturn-tenant@sha256:abc123"),
-        "localhost:5000/saturn-tenant@sha256:abc123"
+        image_version("localhost:5000/saturn@sha256:abc123"),
+        "localhost:5000/saturn@sha256:abc123"
     );
 }
 
@@ -111,7 +105,7 @@ fn recorded_version_beats_the_tag_proxy_in_status() {
     let dir = scratch();
     let mut cfg = test_cfg();
     cfg.image_dir = dir.join("rootfs");
-    cfg.image = "ghcr.io/zer0dot/saturn-tenant:latest".into();
+    cfg.image = "ghcr.io/zer0dot/saturn:latest".into();
     // No record yet → the tag proxy.
     assert_eq!(status_version(&cfg), "latest");
     std::fs::write(cfg.image_version_file(), "0.3.1\n").unwrap();
@@ -136,19 +130,21 @@ fn selfupdate_summary_covers_every_outcome_and_stays_nonfatal() {
         version: "0.2.18".into(),
     }));
     assert_eq!(s, "launcher 0.2.18 is current");
+    let installer = "curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn/main/\
+                     selfhost/package/install.sh | bash";
     let s = selfupdate_summary(&Ok(Outcome::Brew));
-    assert!(s.contains("install.sh | bash"), "{s}");
+    assert!(s.contains(installer), "{s}");
     assert!(s.contains("brew uninstall saturn"), "{s}");
     assert!(!s.contains("brew upgrade"), "{s}");
     let s = selfupdate_summary(&Ok(Outcome::ExtractAndRun));
     assert!(s.contains("extracted AppImage or archive"));
-    assert!(s.contains("install.sh"), "remedy must match the Err arm's");
+    assert!(s.contains(installer), "remedy must match the Err arm's");
     assert!(selfupdate_summary(&Ok(Outcome::Unmanaged)).contains("not a release install"));
     assert!(selfupdate_summary(&Ok(Outcome::UnsupportedPlatform)).contains("no launcher"));
     let s = selfupdate_summary(&Err(anyhow::anyhow!("dns broke")));
     assert!(s.starts_with("warning:"), "{s}");
     assert!(s.contains("dns broke"));
-    assert!(s.contains("install.sh"));
+    assert!(s.contains(installer));
 }
 
 #[test]

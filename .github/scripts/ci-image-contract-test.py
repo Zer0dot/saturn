@@ -13,15 +13,15 @@ class ImageContract(unittest.TestCase):
     def test_actual_docker_stage_graph_ships_the_built_binaries_by_default(self):
         image.check_stage_graph((Path(__file__).resolve().parents[2] / 'Dockerfile').read_text())
 
-    def test_extra_stage_tenant_build_or_lost_binary_is_rejected(self):
+    def test_extra_stage_stack_build_or_lost_binary_is_rejected(self):
         dockerfile = (Path(__file__).resolve().parents[2] / 'Dockerfile').read_text()
         mutations = {
-            'extra default stage': dockerfile + '\nFROM tenant AS extra\n',
-            'tenant independent of the builder': dockerfile.replace('COPY --from=builder', 'COPY'),
-            'tenant built on the toolchain image': dockerfile.replace('FROM ubuntu:24.04 AS tenant',
-                                                                      'FROM builder AS tenant'),
-            'tenant compiling its own binary': dockerfile + '\nRUN cargo build --release\n',
-            'tenant copying from another image': dockerfile + '\nCOPY --from=alpine /etc /etc\n',
+            'extra default stage': dockerfile + '\nFROM stack AS extra\n',
+            'stack independent of the builder': dockerfile.replace('COPY --from=builder', 'COPY'),
+            'stack built on the toolchain image': dockerfile.replace('FROM ubuntu:24.04 AS stack',
+                                                                     'FROM builder AS stack'),
+            'stack compiling its own binary': dockerfile + '\nRUN cargo build --release\n',
+            'stack copying from another image': dockerfile + '\nCOPY --from=alpine /etc /etc\n',
             'lost supervisor': dockerfile.replace('COPY --from=builder /usr/local/bin/saturn-supervisor',
                                                   'COPY --from=builder /usr/local/bin/other'),
             'lost license notices': dockerfile.replace('COPY --from=builder /licenses ', 'COPY --from=builder /other '),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Canvas isolation under the supervisor: what one canvas does, another never sees.
 
-Boots the tenant stack as shipped (default runtime, canvas supervisor, Caddy)
+Boots the stack as shipped (default runtime, canvas supervisor, Caddy)
 with a stand-in model and GitHub, creates canvases through the default API and
 drives their real runtimes through `/c/{id}`. Phases, each ending in a marker:
 
@@ -1124,7 +1124,7 @@ def main():
     (SITE / 'assets/probe.wasm').write_bytes(b'\0asm\1\0\0\0')
     upstream = ThreadingHTTPServer(('127.0.0.1', two.LLM_PORT), Upstream)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    env = {'PATH': os.environ['PATH'], 'ROLE': 'tenant', 'SATURN_SELFHOST__MANAGED_VM': 'true',
+    env = {'PATH': os.environ['PATH'], 'SATURN_SELFHOST__MANAGED_VM': 'true',
            'SATURN_DATABASE__VIZ_PATH': str(DEFAULT_VIZ),
            'SATURN_SELFHOST__OPERATOR_TOKEN': TOKEN, 'SATURN_SESSION__SECRET': secrets.token_hex(32),
            'SATURN_CREDENTIALS__KEY': secrets.token_hex(32), 'MOCK_API_KEY': 'not-a-real-key',

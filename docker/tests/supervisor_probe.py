@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The packaged stack with the canvas supervisor: real runtimes behind `/c/{id}`.
 
-Boots the tenant entrypoint as shipped (default runtime on :3000, supervisor on
+Boots the entrypoint as shipped (default runtime on :3000, supervisor on
 :3200), creates two canvases through the default API and drives them through
 the supervisor's router. The viz server is a stand-in that completes a
 WebSocket handshake and names the canvas it was started for.
@@ -242,7 +242,7 @@ def main():
     Path('/app').mkdir(exist_ok=True)
     Path('/app/saturn.toml').write_text(TOML)
     Path('/usr/local/bin/saturn-app-server').write_text(VIZ)
-    env = {'PATH': os.environ['PATH'], 'ROLE': 'tenant', 'SATURN_SELFHOST__MANAGED_VM': 'true',
+    env = {'PATH': os.environ['PATH'], 'SATURN_SELFHOST__MANAGED_VM': 'true',
            'SATURN_SELFHOST__OPERATOR_TOKEN': TOKEN, 'SATURN_SESSION__SECRET': secrets.token_hex(32),
            'SATURN_CREDENTIALS__KEY': secrets.token_hex(32)}
     log = open('/tmp/supervisor-stack.log', 'wb')

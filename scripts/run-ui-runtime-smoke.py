@@ -198,7 +198,6 @@ def main():
         assert image['Config']['Labels']['org.opencontainers.image.version'] == '0.2.36'
         assert any(IMAGE.removeprefix('ghcr.io/') in digest for digest in image['RepoDigests'])
         env = {
-            'ROLE': 'tenant',
             'SATURN_SELFHOST__MANAGED_VM': 'true',
             'SATURN_SELFHOST__OPERATOR_TOKEN': token,
             'SATURN_SESSION__SECRET': 'ui-regression-session-key-not-a-production-secret',

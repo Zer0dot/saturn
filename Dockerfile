@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
 #
-# Saturn-tenant image: runtime + visualizer behind Caddy. The final `tenant`
-# stage is the public image selfhosters pull; tenant-image.yml publishes it to
-# ghcr. docker/entrypoint.sh picks the processes to start from $ROLE. The
-# client ships both UIs: legacy by default, ?ui-production=1 opts in.
+# Saturn image: runtime + visualizer behind Caddy. The final `stack` stage is
+# the public image selfhosters pull; saturn-image.yml publishes it to ghcr.
+# docker/entrypoint.sh picks the processes to start from $ROLE. The client
+# ships both UIs: legacy by default, ?ui-production=1 opts in.
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust + dx WASM builder.
@@ -79,11 +79,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     selfhost/package/image-notices.sh /licenses
 
 # -----------------------------------------------------------------------------
-# Stage 2: tenant — Ubuntu 24.04 runtime (the public ghcr image).
+# Stage 2: stack — Ubuntu 24.04 runtime (the public ghcr image).
 # Isolated agent package root, gh + node + python toolchains, plus Caddy
-# for the tenant-role reverse proxy + static serving.
+# for the stack role's reverse proxy + static serving.
 # -----------------------------------------------------------------------------
-FROM ubuntu:24.04 AS tenant
+FROM ubuntu:24.04 AS stack
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -124,7 +124,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Caddy — used only in tenant role for /api → Saturn, its socket → viz-server,
+# Caddy — used only in stack role for /api → Saturn, its socket → viz-server,
 # /* → static WASM. Pinned to 2.8.4 (Aug 2024 release, stable). Arch comes from
 # `dpkg --print-architecture` (amd64|arm64, matching Caddy's release asset
 # naming) rather than the buildx TARGETARCH arg, so the download is
@@ -145,7 +145,7 @@ COPY --from=builder /usr/local/bin/saturn            /usr/local/bin/saturn
 COPY --from=builder /usr/local/bin/saturn-app-server /usr/local/bin/saturn-app-server
 COPY --from=builder /usr/local/bin/saturn-supervisor /usr/local/bin/saturn-supervisor
 
-# Static WASM bundle (served by Caddy in tenant role).
+# Static WASM bundle (served by Caddy in stack role).
 COPY --from=builder /app/static /app/static
 
 # Licenses of everything above that is not an Ubuntu or Node.js package, which

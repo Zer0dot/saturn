@@ -2,7 +2,7 @@
 	admin off
 }
 
-# Tenant-container Caddyfile.
+# The published image's Caddyfile.
 #
 # Caddy listens on :8080 (the container's exposed port) and splits paths:
 #   /health → Saturn runtime liveness (localhost:3000)

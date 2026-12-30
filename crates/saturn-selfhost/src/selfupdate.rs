@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-pub const REPO: &str = "Zer0dot/saturn-selfhost";
+pub const REPO: &str = "Zer0dot/saturn";
 pub(crate) const TAG_PREFIX: &str = "selfhost-v";
 /// Upper bound on a buffered asset download; real assets are ~15 MB.
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn tag_from_location_parses_and_flags_releaseless() {
-        let base = "https://github.com/Zer0dot/saturn-selfhost/releases";
+        let base = "https://github.com/Zer0dot/saturn/releases";
         assert_eq!(
             tag_from_location(&format!("{base}/tag/selfhost-v0.2.18")),
             Some("selfhost-v0.2.18")
@@ -706,6 +706,49 @@ mod tests {
         assert_eq!(tag_from_location(base), None);
         assert_eq!(tag_from_location(&format!("{base}/")), None);
         assert_eq!(tag_from_location(""), None);
+    }
+
+    #[test]
+    fn the_installer_fetches_the_releases_self_update_does() {
+        // curl prints its URL and saves nothing, so verification must stop the run.
+        const STUBBED: &str = r#"
+            curl() { echo "${@: -1}"; }
+            uname() { [ "$1" = -s ] && echo Linux || echo x86_64; }
+            . "$0"
+        "#;
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../selfhost/package/install.sh"
+        );
+        let home = tmp_scratch();
+        for (version, release) in [
+            ("", "latest/download".to_string()),
+            ("1.2.3", format!("download/{TAG_PREFIX}1.2.3")),
+        ] {
+            let out = std::process::Command::new("bash")
+                .args(["-c", STUBBED, script])
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &home)
+                .env("SATURN_INSTALL_DIR", &home)
+                .env("SATURN_FORCE_TARBALL", "1")
+                .env("SATURN_VERSION", version)
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "installed unverified files");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let fetched: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.starts_with("https://"))
+                .collect();
+            let base = format!("https://github.com/{REPO}/releases/{release}");
+            assert_eq!(
+                fetched,
+                [
+                    format!("{base}/saturn-x86_64.tar.gz"),
+                    format!("{base}/SHA256SUMS")
+                ]
+            );
+        }
     }
 
     #[test]

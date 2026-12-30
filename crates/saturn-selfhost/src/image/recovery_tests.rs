@@ -32,7 +32,7 @@ impl Registry {
         routes.insert("/v2/".into(), (200, b"{}".to_vec(), "application/json"));
         for reference in ["pinned", manifest_digest.as_str()] {
             routes.insert(
-                format!("/v2/fixture/tenant/manifests/{reference}"),
+                format!("/v2/fixture/saturn/manifests/{reference}"),
                 (
                     if failure == Some("manifest") {
                         503
@@ -108,9 +108,9 @@ impl Registry {
 
     fn image(&self, pinned_digest: bool) -> String {
         if pinned_digest {
-            format!("{}/fixture/tenant@{}", self.address, self.manifest_digest)
+            format!("{}/fixture/saturn@{}", self.address, self.manifest_digest)
         } else {
-            format!("{}/fixture/tenant:pinned", self.address)
+            format!("{}/fixture/saturn:pinned", self.address)
         }
     }
 
@@ -139,7 +139,7 @@ fn descriptor(bytes: &[u8], media: &str) -> serde_json::Value {
 }
 
 fn blob_path(bytes: &[u8]) -> String {
-    format!("/v2/fixture/tenant/blobs/{}", digest(bytes))
+    format!("/v2/fixture/saturn/blobs/{}", digest(bytes))
 }
 
 fn refresh(client: &Client, image: &str, parent: &Path, root: &Path) -> Result<()> {
@@ -191,7 +191,7 @@ fn legacy_unsealed_cache_is_refetched_verified_and_prepared_for_boot() {
         };
         assert_eq!(
             manifests,
-            [&format!("/v2/fixture/tenant/manifests/{expected}")]
+            [&format!("/v2/fixture/saturn/manifests/{expected}")]
         );
         let layers: Vec<_> = requests
             .iter()

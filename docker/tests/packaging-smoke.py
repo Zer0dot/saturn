@@ -73,16 +73,18 @@ def start_core_fixture(container, image):
     # and is removed with this fixture by `docker rm -v`; no host folder is bound.
     run('run', '-d', '--name', container, '--mount', 'type=volume,destination=/data', '--device', '/dev/net/tun:/dev/net/tun:rwm', '--cap-add', 'SYS_ADMIN', '--cap-add', 'SYS_PTRACE',
         '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined',
-        '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', '-e', 'ROLE=tenant', image)
+        '--tmpfs', '/run:mode=0755', '--tmpfs', '/tmp:mode=1777', image)
 
 def second_canvas(container, root=SECOND_ROOT):
     # A second runtime on the same data volume, beside the running default one.
+    # Older launchers send ROLE=tenant; it must still start the whole stack.
     run('exec', '-d', '-e', 'ROLE=tenant', '-e', f'SATURN_PATHS__DATA_ROOT={root}', container,
         '/usr/local/bin/entrypoint.sh')
     deadline = time.monotonic() + 180
-    while subprocess.run(['docker', 'exec', container, 'test', '-f', f'{root}/state/saturn-starts']).returncode:
-        assert time.monotonic() < deadline, 'second canvas runtime did not start'
-        time.sleep(1)
+    for name in ('saturn', 'viz', 'caddy'):
+        while subprocess.run(['docker', 'exec', container, 'test', '-f', f'{root}/state/{name}-starts']).returncode:
+            assert time.monotonic() < deadline, f'second canvas {name} did not start'
+            time.sleep(1)
     run('exec', container, '/usr/bin/python3', '/usr/local/bin/canvas-roots-probe.py', '/data', root)
     manifest = f'/run/saturn-agent-ns-{hashlib.sha256(root.encode()).hexdigest()[:12]}.pid'
     run('exec', '-e', f'SATURN_PATHS__DATA_ROOT={root}', '-e', f'SATURN_TOOLS__BASH__NAMESPACE_PID_FILE={manifest}',
@@ -104,7 +106,7 @@ def two_runtimes(container, image, binary):
 
 
 def supervised_canvases(container, image, runtime, supervisor):
-    # The tenant stack as shipped, with the real runtime and canvas supervisor.
+    # The stack as shipped, with the real runtime and canvas supervisor.
     if runtime is None or supervisor is None:
         return
     run('run', '-d', '--name', container, '--mount', 'type=volume,destination=/data',
@@ -119,7 +121,7 @@ def supervised_canvases(container, image, runtime, supervisor):
 
 
 def supervised_isolation(container, image, runtime, supervisor, app_server):
-    # Canvas isolation in the tenant stack as shipped, behind the real pinned Caddy
+    # Canvas isolation in the stack as shipped, behind the real pinned Caddy
     # and with the real viz server, so graph positions are this canvas's own.
     if runtime is None or supervisor is None:
         return

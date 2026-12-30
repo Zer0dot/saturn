@@ -1,14 +1,12 @@
-# Moves ghcr.io/zer0dot/saturn-tenant:latest (what `saturn update` pulls) to
-# the image of the release Zer0dot/saturn-selfhost marks Latest. selfhost-release
-# only builds :selfhost-v<version> and drafts the release; nothing reaches
-# installs until that draft is published. Idempotent: a matching :latest is
-# left alone.
+# Moves ghcr.io/zer0dot/saturn:latest (what `saturn update` pulls) to the image
+# of the published Latest release. selfhost-release only builds
+# :selfhost-v<version> and drafts the release; nothing reaches installs until
+# that draft is published. Idempotent: a matching :latest is left alone.
 #
 # Release procedure: `selfhost/publish-release.py X.Y.Z` publishes the draft,
 # dispatches this with version=X.Y.Z (it fails unless X.Y.Z is the published
 # Latest), waits for the run and checks the :latest digest. Re-running it after a
-# partial failure skips the publish. The release repo has no workflows, so a
-# publish cannot trigger this itself.
+# partial failure skips the publish.
 #
 # Never rolls :latest back to an older version label (e.g. while a newer
 # release is still unpublished) unless dispatched with allow_downgrade=true —
@@ -71,7 +69,7 @@ jobs:
         if: steps.plan.outputs.promote == 'true'
         env:
           SOURCE: ${{ steps.plan.outputs.source }}
-        run: docker buildx imagetools create -t ghcr.io/zer0dot/saturn-tenant:latest "${SOURCE}"
+        run: docker buildx imagetools create -t ghcr.io/zer0dot/saturn:latest "${SOURCE}"
       - name: Verify :latest
         if: steps.plan.outputs.promote == 'true'
         env:

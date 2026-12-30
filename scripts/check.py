@@ -101,9 +101,9 @@ CONSUMERS = (
     ('.github/scripts/ci-workflow-concurrency-test.py', PLAN_ONLY),
     ('.github/scripts/selfhost-promote.py', PLAN_ONLY),
     ('.github/scripts/test-ci-plan.py', PLAN_ONLY),
+    ('.github/scripts/test-image-ui-features.py', PLAN_ONLY),
     ('.github/scripts/test-prepare-isolation-runner.py', PLAN_ONLY),
     ('.github/scripts/test-selfhost-promote.py', PLAN_ONLY),
-    ('.github/scripts/test-tenant-ui-features.py', PLAN_ONLY),
     # Browser/UI tooling.
     ('scripts/ui-*', PLAN_ONLY),
     ('scripts/test-ui-*', PLAN_ONLY),
