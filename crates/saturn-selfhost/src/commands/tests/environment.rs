@@ -1,10 +1,11 @@
 use super::*;
 
 #[test]
-fn spec_carries_the_tenant_env_contract() {
+fn spec_carries_the_image_env_contract() {
     let env = env_of(&linux_spec(&test_cfg()));
 
-    assert_eq!(env["ROLE"], "tenant");
+    // Every image, older ones included, runs its whole stack when no role is set.
+    assert!(!env.contains_key("ROLE"));
     // runuser lives in /usr/sbin; without PATH the guest bash tool can't
     // resolve it and every command ENOENTs.
     assert_eq!(

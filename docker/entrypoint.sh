@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROLE="${ROLE:-tenant}"
+ROLE="${ROLE:-stack}"
 IMPORT_RESTART_CODE=75
 case "$ROLE" in
-  tenant|runtime) ;;
+  stack|runtime) ;;
+  tenant) ROLE=stack ;; # Sent by older launchers.
   *) echo "unknown ROLE=$ROLE" >&2; exit 2 ;;
 esac
 if [[ "${SATURN_AGENT_NS:-1}" != 1 ]]; then
@@ -148,7 +149,7 @@ if [[ "${SATURN_VERIFY_ISOLATION:-0}" == 1 ]]; then
   /usr/bin/python3 /usr/local/bin/isolation-probe.py
 fi
 cd /app
-if [[ "$ROLE" == tenant ]]; then
+if [[ "$ROLE" == stack ]]; then
   VIZ_SERVER_BIND=127.0.0.1:3100 /usr/local/bin/saturn-app-server &
   VIZ_PID=$!
   /usr/local/bin/caddy run --config /app/Caddyfile --adapter caddyfile &

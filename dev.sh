@@ -28,7 +28,7 @@ if [[ "$VM" == 1 ]]; then
   export SATURN_MODE=vm
   if [[ "$REBUILD" == 1 ]]; then
     if [[ -z "${SATURN_IMAGE:-}" ]]; then
-      echo "Set SATURN_IMAGE to your published candidate tenant image before --rebuild." >&2
+      echo "Set SATURN_IMAGE to your published candidate image before --rebuild." >&2
       exit 2
     fi
     "$LAUNCHER" down

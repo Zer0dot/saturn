@@ -1,4 +1,4 @@
-//! The microVM backend seam: one tenant OCI image booted through libkrun on
+//! The microVM backend seam: one Saturn OCI image booted through libkrun on
 //! KVM (Linux) or Hypervisor.framework (Apple Silicon). [`host_runtime`]
 //! builds the platform's runtime.
 
@@ -173,7 +173,7 @@ impl Runtime for HostRuntime {
         };
         anyhow::bail!(
             "this build has no libkrun backend — install the packaged release \
-             (https://github.com/Zer0dot/saturn-selfhost) or rebuild with \
+             (https://github.com/Zer0dot/saturn) or rebuild with \
              `--features libkrun` with {lib} and its headers available"
         )
     }

@@ -1,4 +1,4 @@
-# Prunes orphaned untagged saturn-tenant image versions from ghcr.io.
+# Prunes orphaned untagged saturn image versions from ghcr.io.
 #
 # Multi-arch images push each platform manifest UNTAGGED (by digest); only the
 # index carries the tags (:<sha>, :latest, release aliases). A cleanup that
@@ -8,9 +8,9 @@
 # NOT referenced by any tagged index, so index-referenced children are kept;
 # `validate` re-checks every multi-arch image has its children after cleanup.
 #
-# saturn-tenant is a USER-scoped package: repo github.token generally lacks
-# delete rights, so set GHCR_CLEANUP_TOKEN (PAT with delete:packages). Without
-# it the fallback token likely no-ops the prune — verify a run actually deleted.
+# The package is USER-scoped: repo github.token generally lacks delete rights,
+# so set GHCR_CLEANUP_TOKEN (PAT with delete:packages). Without it the fallback
+# token likely no-ops the prune — verify a run actually deleted.
 
 name: ghcr-cleanup
 
@@ -34,7 +34,7 @@ jobs:
         uses: dataaxiom/ghcr-cleanup-action@v1.2.2
         with:
           owner: zer0dot
-          package: saturn-tenant
+          package: saturn
           # Untagged here excludes platform children of tagged indices, so only
           # genuinely-orphaned manifests are eligible; keep a buffer so an
           # in-flight pull of a just-superseded digest doesn't 404. Tagged

@@ -248,9 +248,9 @@ PATH_MAP = {
     '.github/scripts/ci-workflow-concurrency-test.py': PLAN_ONLY,
     '.github/scripts/selfhost-promote.py': PLAN_ONLY,
     '.github/scripts/test-ci-plan.py': PLAN_ONLY,
+    '.github/scripts/test-image-ui-features.py': PLAN_ONLY,
     '.github/scripts/test-prepare-isolation-runner.py': PLAN_ONLY,
     '.github/scripts/test-selfhost-promote.py': PLAN_ONLY,
-    '.github/scripts/test-tenant-ui-features.py': PLAN_ONLY,
     'scripts/ui-production-smoke.cjs': PLAN_ONLY,
     'scripts/test-ui-runtime-paths.py': PLAN_ONLY,
     'scripts/test_ui_production_server.py': PLAN_ONLY,
@@ -313,7 +313,8 @@ class ReleaseNotes(unittest.TestCase):
         exported = set(re.findall(r'^\s*export (\w+)="', step, re.M))
         for names in re.findall(r'^\s*export ([\w ]+)$', step, re.M):
             exported |= set(names.split()) & (pinned | {'VERSION'})
-        self.assertLessEqual(used, exported)
+        # The runner exports GITHUB_SHA itself.
+        self.assertLessEqual(used, exported | {'GITHUB_SHA'})
 
 
 def cargo_path_dependencies():

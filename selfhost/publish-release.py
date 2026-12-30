@@ -3,12 +3,13 @@
 
     selfhost/publish-release.py X.Y.Z [--release-id N]
 
-Run it once selfhost-release.yml has drafted `selfhost-vX.Y.Z` on
-Zer0dot/saturn-selfhost and its notes are reviewed. It:
+Run it once selfhost-release.yml has drafted `selfhost-vX.Y.Z` and its notes
+are reviewed. It:
 
 1. publishes that draft (by release ID) as Latest, refusing anything but the
    expected draft: the one selfhost-v<X.Y.Z> draft with the release assets
-   (and, given --release-id, that exact release), not older than Latest;
+   (and, given --release-id, that exact release), not older than Latest, whose
+   image installs can pull;
 2. dispatches the strict selfhost-promote.yml for X.Y.Z on main and waits for
    the run;
 3. checks that ghcr :latest has the digest of :selfhost-vX.Y.Z, reading the
@@ -18,8 +19,7 @@ Any failure exits non-zero, naming the state things are left in and the exact
 command that retries the promote. It is safe to re-run after a partial
 failure: a release already published as Latest skips straight to the promote,
 and the promote leaves a :latest that already matches untouched. Needs `gh`
-logged in with rights to publish releases on Zer0dot/saturn-selfhost and to
-dispatch workflows on Zer0dot/saturn.
+logged in with rights to publish releases and dispatch workflows on the repo.
 """
 import importlib.util
 import json
@@ -29,8 +29,6 @@ import sys
 import time
 from pathlib import Path
 
-RELEASE_REPO = 'Zer0dot/saturn-selfhost'
-REPO = 'Zer0dot/saturn'
 WORKFLOW = 'selfhost-promote.yml'
 # The assets selfhost-release.yml attaches to the draft (`gh release create`).
 ASSETS = ('saturn-x86_64.AppImage', 'saturn-x86_64.tar.gz', 'saturn-aarch64-apple.tar.gz',
@@ -48,6 +46,7 @@ _spec = importlib.util.spec_from_file_location(
     'selfhost_promote', Path(__file__).resolve().parent.parent / '.github/scripts/selfhost-promote.py')
 promote = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(promote)
+REPO = promote.REPO
 
 
 class Failed(Exception):
@@ -80,7 +79,7 @@ class LookupFailed(Exception):
 
 def latest_tag():
     """The Latest release's tag; None only when GitHub answers 404 (no Latest release)."""
-    code, out = gh('api', f'repos/{RELEASE_REPO}/releases/latest', '--jq', '.tag_name')
+    code, out = gh('api', f'repos/{REPO}/releases/latest', '--jq', '.tag_name')
     if code == 0:
         return out.strip()
     try:  # on an HTTP error gh prints the JSON error body (not the --jq result) to stdout
@@ -92,20 +91,31 @@ def latest_tag():
     raise LookupFailed(f'gh exit {code}, HTTP status {status or "unknown"}')
 
 
+def require_public_image(tag):
+    """Fail unless the release image is readable anonymously, the way installs pull it."""
+    try:
+        found = promote.image(promote.registry_token(), tag)
+    except Exception as error:  # urllib/registry errors: report the state, not a traceback
+        raise Failed(f'{promote.IMAGE}:{tag} is not anonymously readable ({error}); if its ghcr '
+                     f'package is private, make it public, then re-run. Nothing was changed.') from None
+    if found is None:
+        raise Failed(f'{promote.IMAGE}:{tag} does not exist. Nothing was changed.')
+
+
 def publish(version, release_id=None, poll=2.0, attempts=15):
     """Publish the draft selfhost-v<version> as Latest; no-op if it already is."""
     tag = f'selfhost-v{version}'
-    code, out = gh('api', '--paginate', f'repos/{RELEASE_REPO}/releases',
+    code, out = gh('api', '--paginate', f'repos/{REPO}/releases',
                    '--jq', f'.[] | select(.tag_name == "{tag}")')
     if code != 0:
-        raise Failed(f'listing {RELEASE_REPO} releases failed (gh exit {code}). Nothing was changed.')
+        raise Failed(f'listing {REPO} releases failed (gh exit {code}). Nothing was changed.')
     releases = [json.loads(line) for line in out.splitlines() if line.strip()]
     if not releases:
-        raise Failed(f'{RELEASE_REPO} has no release or draft {tag}: run selfhost-release.yml '
+        raise Failed(f'{REPO} has no release or draft {tag}: run selfhost-release.yml '
                      f'with version={version} first. Nothing was changed.')
     if len(releases) > 1:
         ids = ', '.join(str(release['id']) for release in releases)
-        raise Failed(f'{RELEASE_REPO} has {len(releases)} releases named {tag} (IDs {ids}); '
+        raise Failed(f'{REPO} has {len(releases)} releases named {tag} (IDs {ids}); '
                      f'delete the stray drafts by hand, then re-run. Nothing was changed.')
     release = releases[0]
     if release_id is not None and release['id'] != release_id:
@@ -117,7 +127,7 @@ def publish(version, release_id=None, poll=2.0, attempts=15):
     try:
         current = latest_tag()
     except LookupFailed as error:
-        raise Failed(f'reading the Latest release of {RELEASE_REPO} failed ({error}); refusing to '
+        raise Failed(f'reading the Latest release of {REPO} failed ({error}); refusing to '
                      f'publish {tag} without knowing it. Nothing was changed.') from None
     if not release.get('draft'):
         if current != tag:
@@ -133,11 +143,12 @@ def publish(version, release_id=None, poll=2.0, attempts=15):
     if current_version and current_version > promote.semver(version):
         raise Failed(f'the Latest release is {current}, newer than {tag}; publishing would make an '
                      f'older release Latest. Nothing was changed.')
-    code, _ = gh('api', '-X', 'PATCH', f'repos/{RELEASE_REPO}/releases/{release["id"]}',
+    require_public_image(tag)
+    code, _ = gh('api', '-X', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
                  '-F', 'draft=false', '-f', 'make_latest=true')
     if code != 0:
         raise Failed(f'publishing draft {tag} (ID {release["id"]}) failed (gh exit {code}). Check '
-                     f'https://github.com/{RELEASE_REPO}/releases: if it is still a draft, nothing '
+                     f'https://github.com/{REPO}/releases: if it is still a draft, nothing '
                      f'changed; re-run `selfhost/publish-release.py {version}` either way.')
     for _ in range(attempts):
         try:
@@ -148,7 +159,7 @@ def publish(version, release_id=None, poll=2.0, attempts=15):
         time.sleep(poll)
     else:
         raise Failed(f'published {tag} (ID {release["id"]}), but could not confirm it is the Latest '
-                     f'release; check https://github.com/{RELEASE_REPO}/releases and mark it Latest '
+                     f'release; check https://github.com/{REPO}/releases and mark it Latest '
                      f'if needed. :latest is unchanged. Then: {retry(version)}')
     print(f'published {tag} (ID {release["id"]}) as Latest.')
 

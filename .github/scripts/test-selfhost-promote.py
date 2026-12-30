@@ -8,13 +8,15 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
 
+ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
     'promote', Path(__file__).with_name('selfhost-promote.py'))
 promote = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(promote)
 spec = importlib.util.spec_from_file_location(
-    'publish_release', Path(__file__).resolve().parents[2] / 'selfhost/publish-release.py')
+    'publish_release', ROOT / 'selfhost/publish-release.py')
 publish = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publish)
 
@@ -85,7 +87,7 @@ class PlanRun(unittest.TestCase):
         self.assertEqual((code, outputs['promote']), (0, 'false'))
         code, outputs = self.run_plan(registry)
         self.assertEqual((code, outputs['promote'], outputs['source']),
-                         (0, 'true', 'ghcr.io/zer0dot/saturn-tenant@sha256:47'))
+                         (0, 'true', 'ghcr.io/zer0dot/saturn@sha256:47'))
 
     def test_strict_dispatch_of_the_published_version_promotes(self):
         lagging = {'latest': ('sha256:46', '0.2.46'), 'selfhost-v0.2.47': IMAGE_47}
@@ -98,6 +100,26 @@ class PlanRun(unittest.TestCase):
     def test_dispatch_naming_an_unpublished_version_fails(self):
         registry = {'latest': IMAGE_48, 'selfhost-v0.2.47': IMAGE_47}
         self.assertEqual(self.run_plan(registry, VERSION='0.2.48', DRY_RUN='true')[0], 1)
+
+
+class ReleaseWorkflows(unittest.TestCase):
+    def test_workflows_build_retag_and_prune_the_promoted_image(self):
+        texts = {path.name: path.read_text() for path in (ROOT / '.github/workflows').glob('*.yml')}
+        named = {name: set(re.findall(r'ghcr\.io/[\w-]+/[\w-]+', text)) for name, text in texts.items()}
+        self.assertEqual({name: images for name, images in named.items() if images},
+                         {name: {promote.IMAGE} for name in
+                          ('saturn-image.yml', 'selfhost-promote.yml', 'selfhost-release.yml')})
+        owner, package = promote.REPOSITORY.split('/')
+        self.assertRegex(texts['ghcr-cleanup.yml'], rf'\n +owner: {owner}\n +package: {package}\n')
+
+    def test_update_checks_accept_a_repository_without_a_release(self):
+        message = 'no published releases found'
+        launcher = (ROOT / 'crates/saturn-selfhost/src/selfupdate.rs').read_text()
+        self.assertIn(f'"{message} for {{REPO}}"', launcher)
+        workflow = (ROOT / '.github/workflows/selfhost-release.yml').read_text()
+        mac = re.search(r'grep -E "([^"]+)" "\$RUNNER_TEMP/update\.log"', workflow)[1]
+        self.assertRegex(f'warning: launcher self-update failed: {message} for {promote.REPO}', mac)
+        self.assertIn(f'= releases ]; then want="{message}"', workflow)
 
 
 ASSETS = [{'name': name} for name in publish.assets('0.2.49')]
@@ -114,10 +136,11 @@ class FakeGh:
     """
 
     def __init__(self, releases, latest, registry, watch=0, run_url=True, promote_moves=True,
-                 latest_status=None):
+                 latest_status=None, private=False):
         self.releases, self.latest, self.registry = releases, latest, registry
         self.latest_status = latest_status  # an HTTP error status for the Latest lookup
         self.watch, self.run_url, self.promote_moves = watch, run_url, promote_moves
+        self.private = private  # the ghcr package refuses anonymous reads
         self.runs, self.calls = [7000], []
 
     def __call__(self, *args, capture=True):
@@ -125,7 +148,7 @@ class FakeGh:
         if args[:2] == ('api', '--paginate'):
             tag = re.search(r'tag_name == "([^"]+)"', args[-1])[1]
             return 0, ''.join(json.dumps(r) + '\n' for r in self.releases if r['tag_name'] == tag)
-        if args[:2] == ('api', f'repos/{publish.RELEASE_REPO}/releases/latest'):
+        if args[:2] == ('api', f'repos/{publish.REPO}/releases/latest'):
             if self.latest_status or not self.latest:
                 status = self.latest_status or '404'
                 return 1, json.dumps({'message': 'error', 'status': status})
@@ -148,6 +171,11 @@ class FakeGh:
             return self.watch, ''
         raise AssertionError(f'unexpected gh {args}')
 
+    def registry_token(self):
+        if self.private:
+            raise urllib.error.HTTPError(promote.REGISTRY, 403, 'Forbidden', {}, None)
+        return 'token'
+
     def made(self, *prefix):
         return [call for call in self.calls if call[:len(prefix)] == prefix]
 
@@ -156,7 +184,7 @@ class PublishRelease(unittest.TestCase):
     def run_script(self, fake, *options, version='0.2.49'):
         originals = publish.gh, publish.promote.registry_token, publish.promote.image
         publish.gh = fake
-        publish.promote.registry_token = lambda: 'token'
+        publish.promote.registry_token = fake.registry_token
         publish.promote.image = lambda token, reference: fake.registry.get(reference)
         out, err = io.StringIO(), io.StringIO()
         try:
@@ -178,7 +206,7 @@ class PublishRelease(unittest.TestCase):
                 code, out, err = self.run_script(fake)
                 self.assertEqual((code, err), (0, ''))
                 self.assertEqual(fake.made('api', '-X', 'PATCH'), [(
-                    'api', '-X', 'PATCH', f'repos/{publish.RELEASE_REPO}/releases/4900',
+                    'api', '-X', 'PATCH', f'repos/{publish.REPO}/releases/4900',
                     '-F', 'draft=false', '-f', 'make_latest=true')])
                 self.assertEqual(fake.made('workflow', 'run'), [(
                     'workflow', 'run', 'selfhost-promote.yml', '--repo', publish.REPO,
@@ -195,7 +223,7 @@ class PublishRelease(unittest.TestCase):
         code, out, err = self.run_script(fake, '--release-id', '4900')
         self.assertEqual((code, err), (0, ''))
         self.assertEqual(fake.made('api', '-X', 'PATCH')[0][3],
-                         f'repos/{publish.RELEASE_REPO}/releases/4900')
+                         f'repos/{publish.REPO}/releases/4900')
 
     def test_a_rerun_after_the_publish_skips_to_the_promote(self):
         fake = self.fake(dict(DRAFT_49, draft=False), latest='selfhost-v0.2.49')
@@ -251,13 +279,24 @@ class PublishRelease(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('2 releases named selfhost-v0.2.49 (IDs 4900, 4901)', err)
 
+    def test_an_image_installs_cannot_pull_is_refused_before_publishing(self):
+        absent = self.fake()
+        del absent.registry['selfhost-v0.2.49']
+        for fake, reason in [(self.fake(private=True), 'is not anonymously readable'), (absent, 'does not exist')]:
+            with self.subTest(reason):
+                code, out, err = self.run_script(fake)
+                self.assertEqual(code, 1)
+                self.assertIn(f'ghcr.io/zer0dot/saturn:selfhost-v0.2.49 {reason}', err)
+                self.assertIn('Nothing was changed.', err)
+                self.assertEqual(fake.made('api', '-X', 'PATCH') + fake.made('workflow', 'run'), [])
+
     def test_a_failed_latest_lookup_refuses_before_publishing(self):
         for status in ('502', '403'):
             with self.subTest(status=status):
                 fake = self.fake(latest='selfhost-v0.2.50', latest_status=status)
                 code, out, err = self.run_script(fake)
                 self.assertEqual(code, 1)
-                self.assertIn(f'reading the Latest release of {publish.RELEASE_REPO} failed', err)
+                self.assertIn(f'reading the Latest release of {publish.REPO} failed', err)
                 self.assertIn('Nothing was changed.', err)
                 self.assertEqual(fake.made('api', '-X', 'PATCH') + fake.made('workflow', 'run'), [])
 

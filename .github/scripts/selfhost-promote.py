@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Point ghcr saturn-tenant:latest at the published self-host release image.
+"""Point ghcr saturn:latest at the published self-host release image.
 
-`saturn update` pulls :latest, so it may only name the image of the release
-Zer0dot/saturn-selfhost marks Latest (published; never a draft or prerelease).
+`saturn update` pulls :latest, so it may only name the image of the Latest
+release (published; never a draft or prerelease).
 Registry reads are anonymous: exactly what installs see. :latest never moves to
 an older version label unless ALLOW_DOWNGRADE=true (an explicit rollback).
 
@@ -19,9 +19,10 @@ import sys
 import urllib.error
 import urllib.request
 
-RELEASE_API = 'https://api.github.com/repos/Zer0dot/saturn-selfhost/releases/latest'
+REPO = 'Zer0dot/saturn'
+RELEASE_API = f'https://api.github.com/repos/{REPO}/releases/latest'
 REGISTRY = 'https://ghcr.io'
-REPOSITORY = 'zer0dot/saturn-tenant'
+REPOSITORY = 'zer0dot/saturn'
 IMAGE = f'ghcr.io/{REPOSITORY}'
 VERSION_LABEL = 'org.opencontainers.image.version'
 MANIFEST_TYPES = ', '.join([
@@ -96,7 +97,7 @@ def latest_release():
                                 os.environ.get('GH_TOKEN')))
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            raise Refused('Zer0dot/saturn-selfhost has no published Latest release')
+            raise Refused(f'{REPO} has no published Latest release')
         raise
 
 

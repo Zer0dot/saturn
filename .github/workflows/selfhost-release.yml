@@ -3,16 +3,14 @@
 # native bundles (runtime, app server, web client, pinned Caddy) that native
 # `saturn up` downloads for its own version.
 #
-# One dispatch = the whole release: image (fresh saturn-tenant build, release
-# tag only) → test → build (in the pinned glibc-floor container) → smoke (boots
-# the real artifact against the NEW image on a KVM-capable runner) + changelog
+# One dispatch = the whole release: image (fresh build, release tag only) →
+# test → build (in the pinned glibc-floor container) → smoke (boots the real
+# artifact against the NEW image on a KVM-capable runner) + changelog
 # (git-cliff over commits since the last selfhost-v* tag) → publish.
-# Publishing creates a DRAFT GitHub Release on the separate release repo
-# (Zer0dot/saturn-selfhost) via the SELFHOST_RELEASE_PAT secret — review the
-# generated notes (edit them in the UI, but don't publish there), then publish
-# with selfhost/publish-release.py. The release repo carries install.sh +
-# assets; this repo gets tag selfhost-v<version> at publish — the next
-# changelog's anchor.
+# The publish job creates a DRAFT GitHub Release and tags the source commit
+# selfhost-v<version>, the next changelog's anchor. Review the generated notes
+# (edit them in the UI, but don't publish there), then publish with
+# selfhost/publish-release.py.
 #
 # This workflow never moves :latest (what `saturn update` pulls). One command
 # publishes the draft and moves :latest to the release image (the publish job
@@ -48,7 +46,7 @@ on:
       - "Cargo.lock"
       - "saturn/Cargo.lock"
       - ".github/workflows/selfhost-release.yml"
-      - ".github/workflows/tenant-image.yml"
+      - ".github/workflows/saturn-image.yml"
 
 # Serialize dispatches (queued, not cancelled) so two release runs can't race
 # past the publish existence guard; superseded PR pushes are cancelled. Label
@@ -62,8 +60,6 @@ permissions:
   packages: read
 
 jobs:
-  # The file also lives on main (dispatch registration) where the crate does
-  # not exist yet — skip the pipeline there instead of failing it.
   gate:
     # PR runs are opt-in; without the label every job (all need gate) skips.
     # Label events only count for release-check itself, not unrelated labels.
@@ -72,17 +68,8 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'release-check') &&
        (github.event.action != 'labeled' || github.event.label.name == 'release-check'))
     runs-on: ubuntu-latest
-    outputs:
-      present: ${{ steps.check.outputs.present }}
     steps:
       - uses: actions/checkout@v4
-      - id: check
-        run: |
-          if [ -d crates/saturn-selfhost ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
       # Fail fast before the ~30 min image build: bad version strings never
       # reach a tag, and a re-dispatched version dies here, not in publish.
       - name: Validate version
@@ -106,13 +93,13 @@ jobs:
   # :latest).
   image:
     needs: gate
-    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && needs.gate.outputs.present == 'true'
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
     # Caller permissions cap the called workflow's — packages:write must be
     # granted here (the workflow-level default is read-only).
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/tenant-image.yml
+    uses: ./.github/workflows/saturn-image.yml
     with:
       tag: selfhost-v${{ inputs.version }}
       version: ${{ inputs.version }}
@@ -120,7 +107,7 @@ jobs:
   test:
     # Dispatch-only: ci.yml already lints/tests the crate on PRs.
     needs: gate
-    if: github.event_name == 'workflow_dispatch' && needs.gate.outputs.present == 'true'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,7 +134,7 @@ jobs:
   build:
     # test is dispatch-only, so labeled-PR runs reach build with test skipped.
     needs: [gate, test]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     # Baked into the binary's `--version` so it reports the release, not the
     # shared workspace version (build.rs falls back to the crate version if unset).
@@ -202,7 +189,7 @@ jobs:
   # hypervisor entitlement. Runs on GitHub's arm64 macOS runner.
   build-mac:
     needs: [gate, test]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: macos-15
     # Baked into the binary's `--version` (see the `build` job note).
     env:
@@ -260,11 +247,12 @@ jobs:
           /bin/bash < selfhost/package/install.sh
           verify
           codesign --verify --strict "$HOME/Applications/Saturn.app"
-          # A release build is newer than Latest. A PR build is older: it swaps
-          # Latest in, or refuses it while Latest predates AppRun. The exit code
-          # is ignored: an unpublished version has no native bundle to fetch.
+          # A release build is newer than Latest; a PR build is older and swaps
+          # Latest in. The exit code is ignored: an unpublished version has no
+          # native bundle to fetch.
+          # TODO: drop the "no published releases" case after the first release.
           "$saturn" update 2>&1 | tee "$RUNNER_TEMP/update.log" || true
-          grep -E "launcher .* is current|launcher updated|lacks AppRun" "$RUNNER_TEMP/update.log"
+          grep -E "launcher .* is current|launcher updated|no published releases found" "$RUNNER_TEMP/update.log"
           verify
       - uses: actions/upload-artifact@v4
         with:
@@ -277,7 +265,7 @@ jobs:
   # arch-independent, so one build feeds every platform leg.
   native-web:
     needs: [gate, test]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -437,7 +425,7 @@ jobs:
     env:
       # Set only when the image job ran: smoke then boots the exact image the
       # release will pin, not whatever :latest currently points at.
-      RELEASE_IMAGE: ${{ needs.image.result == 'success' && format('ghcr.io/zer0dot/saturn-tenant:selfhost-v{0}', inputs.version) || '' }}
+      RELEASE_IMAGE: ${{ needs.image.result == 'success' && format('ghcr.io/zer0dot/saturn:selfhost-v{0}', inputs.version) || '' }}
       RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/download-artifact@v4
@@ -499,10 +487,15 @@ jobs:
           # Live self-update path, after down: update re-extracts the rootfs
           # the running guest is served from. This build outversions the
           # latest published release, so the flow must land on "is current".
+          # TODO: drop the "no published releases" case after the first release.
           # Capture-then-grep so update's own exit code isn't pipe-masked.
           if [ -n "${RELEASE_IMAGE}" ]; then
-            out=$(./saturn/AppRun update)
-            echo "${out}" | grep -F "launcher ${RELEASE_VERSION} is current"
+            latest=$(curl -fsS -o /dev/null -w '%{redirect_url}' \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/latest")
+            want="launcher ${RELEASE_VERSION} is current"
+            if [ "${latest##*/}" = releases ]; then want="no published releases found"; fi
+            out=$(./saturn/AppRun update 2>&1)
+            echo "${out}" | grep -F "${want}"
           fi
       - name: Guest console log
         if: always()
@@ -513,7 +506,6 @@ jobs:
   # and dry runs too — the artifact is the pre-release preview.
   changelog:
     needs: gate
-    if: needs.gate.outputs.present == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -546,13 +538,11 @@ jobs:
     # would evaluate true — the event check keeps PR runs from ever publishing.
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     runs-on: ubuntu-latest
-    # contents:write on THIS repo: publish pushes the selfhost-v<version>
-    # anchor tag here. Releases on the release repo go through the PAT.
+    # The draft release and the selfhost-v<version> tag.
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ secrets.SELFHOST_RELEASE_PAT }}
-      RELEASE_REPO: Zer0dot/saturn-selfhost
+      GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -590,11 +580,11 @@ jobs:
               { echo "::error::SHA256SUMS has no matching line for ${asset}"; exit 1; }
           done
       - name: Release must not already exist
-        # A draft leaves no tag behind, so `gh release create` alone would
-        # happily stack duplicate drafts — check first (view finds drafts too).
+        # `gh release create` would happily stack duplicate drafts — check
+        # first (view finds drafts too).
         run: |
-          if gh release view "selfhost-v${VERSION}" --repo "${RELEASE_REPO}" --json isDraft >/dev/null 2>&1; then
-            echo "::error::release selfhost-v${VERSION} already exists on ${RELEASE_REPO} (draft or published)"
+          if gh release view "selfhost-v${VERSION}" --json isDraft >/dev/null 2>&1; then
+            echo "::error::release selfhost-v${VERSION} already exists (draft or published)"
             exit 1
           fi
       - name: Render release notes
@@ -604,43 +594,26 @@ jobs:
           export PASST_VERSION PASST_SNAPSHOT_URL TYPE2_RUNTIME_VERSION E2FSPROGS_URL
           # versions.env pins the macOS build; Linux ships Ubuntu's package.
           export MAC_E2FSPROGS_VERSION="${E2FSPROGS_VERSION}"
-          export MONOREPO_SHA="${GITHUB_SHA}"
-          export IMAGE_REF="ghcr.io/zer0dot/saturn-tenant:selfhost-v${VERSION}"
+          export IMAGE_REF="ghcr.io/zer0dot/saturn:selfhost-v${VERSION}"
           export E2FSPROGS_VERSION="$(tar -xzOf dist/saturn-x86_64.tar.gz \
             saturn/usr/share/licenses/MANIFEST.txt | grep -oP 'e2fsprogs \K[^ ]+')"
           # Restrict expansion to our vars — a bare envsubst would also eat the
           # literal $USER in the `usermod -aG kvm $USER` install instruction.
-          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $CADDY_VERSION $E2FSPROGS_VERSION $MAC_E2FSPROGS_VERSION $E2FSPROGS_URL $PASST_VERSION $PASST_SNAPSHOT_URL $TYPE2_RUNTIME_VERSION' \
+          envsubst '$VERSION $IMAGE_REF $GITHUB_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $CADDY_VERSION $E2FSPROGS_VERSION $MAC_E2FSPROGS_VERSION $E2FSPROGS_URL $PASST_VERSION $PASST_SNAPSHOT_URL $TYPE2_RUNTIME_VERSION' \
             < selfhost/package/release-notes.md.tmpl > notes-rendered.md
           # Splice the generated changelog in at the template marker.
           awk -v f=changelog.md \
             '/<!-- WHATS-NEW -->/ { while ((getline line < f) > 0) print line; next } { print }' \
             notes-rendered.md > notes.md
           cat notes.md
-      - name: Stamp release commit
-        # The releases page sorts by tag-target commit date (ties broken
-        # reverse-lex by tag name, so v0.2.9 outsorts v0.2.12); stamping
-        # VERSION gives each release a fresh commit to tag via --target.
-        id: stamp
-        run: |
-          sha_arg=()
-          sha="$(gh api "/repos/${RELEASE_REPO}/contents/VERSION" --jq '.sha' 2>/dev/null || true)"
-          [ -n "${sha}" ] && sha_arg=(-f sha="${sha}")
-          commit="$(gh api -X PUT "/repos/${RELEASE_REPO}/contents/VERSION" \
-            -f message="release selfhost-v${VERSION}" \
-            -f content="$(printf '%s\n' "${VERSION}" | base64 -w0)" \
-            "${sha_arg[@]}" --jq '.commit.sha')"
-          [ -n "${commit}" ] || { echo "::error::VERSION stamp commit failed"; exit 1; }
-          echo "sha=${commit}" >> "$GITHUB_OUTPUT"
       - name: Create draft release
         # Draft: the generated notes are review material — polish in the UI,
-        # then publish (tag + latest are applied on publish).
+        # then publish (Latest is applied on publish).
         run: |
           gh release create "selfhost-v${VERSION}" \
-            --repo "${RELEASE_REPO}" \
             --title "Saturn self-host v${VERSION}" \
             --draft \
-            --target "${{ steps.stamp.outputs.sha }}" \
+            --target "${GITHUB_SHA}" \
             --notes-file notes.md \
             dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz \
             dist-mac/saturn-aarch64-apple.tar.gz dist-native/*.tar.gz SHA256SUMS
@@ -650,25 +623,10 @@ jobs:
         run: |
           git tag "selfhost-v${VERSION}"
           git push origin "selfhost-v${VERSION}"
-      - name: Sync install.sh
-        run: |
-          new="$(base64 -w0 selfhost/package/install.sh)"
-          cur="$(gh api "/repos/${RELEASE_REPO}/contents/install.sh" \
-            --jq '.content' 2>/dev/null | tr -d '\n' || true)"
-          if [ "${new}" = "${cur}" ]; then
-            echo "install.sh already current"
-            exit 0
-          fi
-          sha_arg=()
-          sha="$(gh api "/repos/${RELEASE_REPO}/contents/install.sh" --jq '.sha' 2>/dev/null || true)"
-          [ -n "${sha}" ] && sha_arg=(-f sha="${sha}")
-          gh api -X PUT "/repos/${RELEASE_REPO}/contents/install.sh" \
-            -f message="sync install.sh from selfhost-v${VERSION}" \
-            -f content="${new}" "${sha_arg[@]}"
       - name: Next steps
         run: |
           {
-            echo "Draft \`selfhost-v${VERSION}\` is on ${RELEASE_REPO}. Review its notes (edit, don't publish, in the UI), then publish it and move \`:latest\` with one command from a checkout of main:"
+            echo "Draft \`selfhost-v${VERSION}\` is ready. Review its notes (edit, don't publish, in the UI), then publish it and move \`:latest\` with one command from a checkout of main:"
             echo
             echo '```sh'
             echo "selfhost/publish-release.py ${VERSION}"

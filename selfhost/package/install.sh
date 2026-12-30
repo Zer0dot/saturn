@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Saturn self-host installer for Linux (x86_64) and macOS 14+ (Apple Silicon).
-#   curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn/main/selfhost/package/install.sh | bash
 #
 # Downloads the latest release, verifies its checksum, and installs the
 # `saturn` command for the current user (no sudo). `saturn up` runs natively
@@ -18,7 +18,7 @@ trap 'echo "ERROR: install.sh failed (exit $?): ${BASH_COMMAND}" >&2' ERR
 # An APPDIR inherited from another AppImage would redirect AppRun.
 unset APPDIR
 
-REPO="Zer0dot/saturn-selfhost"
+REPO="Zer0dot/saturn"
 INSTALL_DIR="${SATURN_INSTALL_DIR:-$HOME/.local/bin}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/saturn-selfhost"
 

@@ -52,7 +52,7 @@ jobs:
           python3 .github/scripts/test-ci-plan.py
           python3 .github/scripts/ci-image-contract-test.py
           python3 .github/scripts/ci-workflow-concurrency-test.py
-          python3 .github/scripts/test-tenant-ui-features.py
+          python3 .github/scripts/test-image-ui-features.py
           python3 .github/scripts/test-selfhost-promote.py
           python3 scripts/test-ui-runtime-paths.py
           python3 scripts/test_ui_production_server.py

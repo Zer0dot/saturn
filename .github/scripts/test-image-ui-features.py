@@ -12,14 +12,14 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = (ROOT / '.github/workflows/tenant-image.yml').read_text()
+WORKFLOW = (ROOT / '.github/workflows/saturn-image.yml').read_text()
 DOCKERFILE = (ROOT / 'Dockerfile').read_text()
 
 
-class TenantUiFeatures(unittest.TestCase):
+class ImageUiFeatures(unittest.TestCase):
     def test_both_architectures_build_the_same_dockerfile(self):
         self.assertIn('platforms: linux/${{ matrix.arch }}', WORKFLOW)
-        self.assertIn('target: tenant', WORKFLOW)
+        self.assertIn('target: stack', WORKFLOW)
 
     def test_actual_docker_shell_receives_both_features_in_one_argument(self):
         commands = re.findall(r'^\s*&& (dx build[^\n]*?)\s*\\\s*$', DOCKERFILE,
@@ -38,7 +38,7 @@ class TenantUiFeatures(unittest.TestCase):
     def test_feature_regression_is_run_by_required_workspace_ci(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         workspace = workflow[:workflow.index('\n  runtime:\n')]
-        self.assertIn('python3 .github/scripts/test-tenant-ui-features.py', workspace)
+        self.assertIn('python3 .github/scripts/test-image-ui-features.py', workspace)
 
 
 if __name__ == '__main__':

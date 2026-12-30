@@ -1,6 +1,6 @@
 # Bash output and RTK
 
-- Tenant and dev images include checksum-pinned RTK 0.51.0 (amd64, arm64); the selfhost VM uses them on Linux and macOS hosts.
+- The published and dev images include checksum-pinned RTK 0.51.0 (amd64, arm64); the selfhost VM uses them on Linux and macOS hosts.
 - Native mode bundles no RTK: without a host install at the [configured paths](#configuration), output stays raw.
 - Nothing is downloaded during a tool call.
 

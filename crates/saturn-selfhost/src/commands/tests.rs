@@ -17,7 +17,7 @@ fn test_cfg() -> Config {
         run_dir: PathBuf::from("/nonexistent/run/saturn-selfhost"),
         uid: 1000,
         image_dir: PathBuf::from("/home/u/.cache/saturn-selfhost/rootfs"),
-        image: "ghcr.io/zer0dot/saturn-tenant:latest".into(),
+        image: crate::config::DEFAULT_IMAGE.into(),
         cpus: 4,
         mem_mib: 4096,
         mounts: vec![],

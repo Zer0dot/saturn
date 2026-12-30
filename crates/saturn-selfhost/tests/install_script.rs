@@ -18,7 +18,7 @@ const MAC_APPRUN: &[u8] = include_bytes!("../../../selfhost/package/AppRun-macos
 const MAC_PLIST: &[u8] = include_bytes!("../../../selfhost/package/mac-window/Info.plist");
 const MAC_ASSET: &str = "saturn-aarch64-apple.tar.gz";
 const BAD_CHECKSUM: &str = "does not match its published checksum";
-const LATEST: &str = "https://github.com/Zer0dot/saturn-selfhost/releases/latest/download";
+const LATEST: &str = "https://github.com/Zer0dot/saturn/releases/latest/download";
 const APP: &str = ".local/share/saturn-selfhost/app";
 const ON_MAC: bool = cfg!(target_os = "macos");
 

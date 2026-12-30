@@ -48,7 +48,7 @@ COPY saturn/target/docker-bin/saturn /usr/local/bin/saturn
 # Sandbox off, API on 0.0.0.0; agent execution needs the namespace anchor.
 COPY saturn/saturn.docker.toml /app/saturn.toml
 
-# The tenant image's launcher; ROLE=runtime selects the single-process branch.
+# The published image's entrypoint; ROLE=runtime starts the runtime alone.
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/sqlite-temp.py /usr/local/bin/sqlite-temp.py
 COPY docker/agent-ns.py /usr/local/bin/agent-ns.py

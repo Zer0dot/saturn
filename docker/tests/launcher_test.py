@@ -541,6 +541,18 @@ class StackSmoke(unittest.TestCase):
             stack_smoke.Client('http://untrusted.test:19000')
 
 
+class EntrypointRole(unittest.TestCase):
+    def test_known_roles_and_the_older_launchers_role_are_accepted(self):
+        # Disabled isolation stops an accepted role right after the role check.
+        accepted = (1, 'agent isolation is mandatory\n')
+        for role, expected in [(None, accepted), ('stack', accepted), ('runtime', accepted), ('tenant', accepted),
+                               ('edge', (2, 'unknown ROLE=edge\n'))]:
+            env = {'PATH': os.environ['PATH'], 'SATURN_AGENT_NS': '0', **({'ROLE': role} if role else {})}
+            result = subprocess.run(['bash', str(ROOT / 'docker/entrypoint.sh')], env=env, capture_output=True, text=True)
+            with self.subTest(role=role):
+                self.assertEqual((result.returncode, result.stderr), expected)
+
+
 class BootProofHarness(unittest.TestCase):
     def run_probe(self, temp, fail=False, stack_fail=False):
         directory = Path(temp)
@@ -569,7 +581,7 @@ if sys.argv[1] in ('--version', '--launcher-version'): print('saturn-selfhost ca
                                                        ("FAIL (fixture)'" if stack_fail else "PASS'") +
                                                        ")\nsys.exit(" + ("9" if stack_fail else "0") + ")\n")
         result = subprocess.run(['bash', str(script),
-                                 str(launcher), 'ghcr.io/zer0dot/saturn-tenant@sha256:' + 'b' * 64],
+                                 str(launcher), 'ghcr.io/zer0dot/saturn@sha256:' + 'b' * 64],
                                 env=env, capture_output=True, text=True)
         assert (directory / 'calls').exists(), result.stderr
         calls = [json.loads(line) for line in (directory / 'calls').read_text().splitlines()]

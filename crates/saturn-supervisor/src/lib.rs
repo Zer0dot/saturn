@@ -1,5 +1,5 @@
 //! Process manager and `/c/{id}/*` router for the non-default canvases of one
-//! tenant container. The default runtime owns retirement intent in the user
+//! container. The default runtime owns retirement intent in the user
 //! store; the supervisor records completion only after durable quarantine.
 
 pub mod canvas;

@@ -1,4 +1,4 @@
-//! Pull the tenant OCI image and unpack it to a bootable rootfs.
+//! Pull the Saturn OCI image and unpack it to a bootable rootfs.
 //!
 //! Pulls layers directly via `oci-client` and applies them, in order and
 //! honoring overlay whiteouts, into a plain directory libkrun boots as root.

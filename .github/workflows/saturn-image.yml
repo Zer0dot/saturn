@@ -1,7 +1,7 @@
-# Builds the saturn-tenant image and publishes it to ghcr.io.
+# Builds the Saturn image and publishes it to ghcr.io.
 #
 # This is the self-host supply line: the self-host tooling pulls
-# ghcr.io/zer0dot/saturn-tenant:<tag> instead of requiring a local Docker
+# ghcr.io/zer0dot/saturn:<tag> instead of requiring a local Docker
 # build from source.
 #
 # On-demand only (manual dispatch, or called by selfhost-release.yml): image
@@ -17,7 +17,7 @@
 #
 # The ghcr package must stay PUBLIC: self-host installs pull it anonymously.
 
-name: tenant-image
+name: saturn-image
 
 on:
   workflow_dispatch:
@@ -45,7 +45,7 @@ on:
         default: ""
 
 env:
-  IMAGE: ghcr.io/zer0dot/saturn-tenant
+  IMAGE: ghcr.io/zer0dot/saturn
 
 jobs:
   # Per-arch legs push a digest only (no tag) so the two builds never race on a
@@ -82,7 +82,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          target: tenant
+          target: stack
           platforms: linux/${{ matrix.arch }}
           build-args: |
             SATURN_WASM_REVISION=${{ github.sha }}
@@ -92,8 +92,8 @@ jobs:
           # the self-host launcher records it at pull for `saturn -V`.
           labels: ${{ inputs.version != '' && format('org.opencontainers.image.version={0}', inputs.version) || '' }}
           # Per-arch cache keys — one arch's layers must never satisfy the other.
-          cache-from: type=gha,scope=tenant-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=tenant-${{ matrix.arch }}
+          cache-from: type=gha,scope=saturn-image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=saturn-image-${{ matrix.arch }}
 
       - name: Export digest
         run: |
@@ -104,7 +104,7 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v4
         with:
-          name: tenant-digest-${{ matrix.arch }}
+          name: image-digest-${{ matrix.arch }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -135,7 +135,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: /tmp/digests
-          pattern: tenant-digest-*
+          pattern: image-digest-*
           merge-multiple: true
 
       # SHA tag is the immutable handle a pinned self-host install pulls; the

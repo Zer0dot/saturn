@@ -13,7 +13,7 @@ hardware-isolated microVM.
 Linux x86_64, or macOS 14+ on Apple Silicon:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn/main/selfhost/package/install.sh | bash
 ~/.local/bin/saturn up
 ```
 
@@ -40,7 +40,7 @@ then `brew uninstall saturn`. Canvases and keys stay.
   `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`
 - `saturn up` tells you exactly what to fix if a requirement is missing.
 
-Boots image `${IMAGE_REF}` (built from `${MONOREPO_SHA}`).
+Boots image `${IMAGE_REF}` (built from `${GITHUB_SHA}`).
 
 ## Licenses & source
 
