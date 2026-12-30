@@ -1,13 +1,12 @@
-//! use_skill tool — the only entry point to invoke a procedural skill.
+//! use_skill tool — runs a procedural skill in a fork.
 //!
 //! `mode`: **contextual** (default) forks inheriting the caller's history,
 //! result as its turn output (like `ask_agent`); **isolated** forks with no
-//! history; **inline** runs the procedure in the caller's own turn.
+//! history. A caller's own turn follows a skill by reading it (`read_skill`).
 //! On the ephemeral deny-list — a skill fork can't invoke another skill.
 
 use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, MessageSender};
-use crate::events::{self, SystemEvent};
 use crate::skills::load::LoadError;
 use crate::skills::run::{SkillForkError, SkillForkParams};
 use crate::skills::sync_wait::{self, SkillBlockOutcome};
@@ -21,18 +20,17 @@ use tracing::{info, warn};
 pub fn tool() -> Tool {
     Tool::new("use_skill")
         .with_description(
-            "Invoke a procedural skill by name. `mode` picks how it runs:\n\
+            "Run a procedural skill in a fork, by name. To follow a skill in your own turn, read \
+             it with `read_skill` instead. `mode` picks the fork:\n\
              - \"contextual\" (default): a fork that inherits your current history runs the skill \
              and hands its result back to you. It can operate on what you've been doing (summarize \
              my work, review my code). Its execution doesn't clutter your history; only the result \
              returns. Bills for the inherited context, like delegating to a copy of yourself.\n\
              - \"isolated\": a bare fork that inherits NONE of your history runs the skill — a \
              clean room for self-contained skills that don't need your context.\n\
-             - \"inline\": loads the procedure into your OWN context and you run it this turn (no \
-             fork).\n\
-             The fork mode blocks this turn and returns the skill's result directly; set \
+             The fork blocks this turn and returns the skill's result directly; set \
              `background: true` to fire-and-forget instead.\n\
-             Browse skills with `browse_skills`; inspect one with `read_skill`. Pass inputs as a \
+             Browse skills with `browse_skills`. Pass inputs as a \
              JSON object — they substitute the skill's `$name` / `$ARGUMENTS` placeholders.",
         )
         .with_schema(json!({
@@ -48,12 +46,12 @@ pub fn tool() -> Tool {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["isolated", "contextual", "inline"],
-                    "description": "Default \"contextual\". contextual = a fork that inherits your history + the skill. isolated = a bare fork with no inherited history. inline = run the procedure in your own turn."
+                    "enum": ["isolated", "contextual"],
+                    "description": "Default \"contextual\". contextual = a fork that inherits your history + the skill. isolated = a bare fork with no inherited history."
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "Default false. When true the fork runs fire-and-forget instead of blocking this turn. Not allowed with `inline`."
+                    "description": "Default false. When true the fork runs fire-and-forget instead of blocking this turn."
                 }
             },
             "required": ["name"]
@@ -82,22 +80,8 @@ fn require_inputs_conflict(
     invoke::unmatched_inputs_error(skill_name, body, inputs)
 }
 
-/// `background: true` only applies to fork modes — `inline` has no fork to
-/// detach. Returns the rejection message when invalid, `None` otherwise.
-fn background_mode_conflict(mode: &str, background: bool) -> Option<String> {
-    if background && mode == "inline" {
-        Some(
-            "`background: true` is not valid with mode \"inline\" — inline runs in your own turn \
-             and has no fork to background. Use \"contextual\" or \"isolated\"."
-                .into(),
-        )
-    } else {
-        None
-    }
-}
-
-/// Resolves `mode`: default "contextual" (like `ask_agent`), "isolated"
-/// (no history), or "inline" (runs in caller's turn). Rejects unknown values.
+/// Resolves `mode`: default "contextual" (like `ask_agent`) or "isolated" (no
+/// history). "inline" passes for [`exec`] to refuse once the skill is known.
 fn resolve_mode(args: &Value) -> Result<&str, String> {
     let mode = args
         .get("mode")
@@ -107,7 +91,7 @@ fn resolve_mode(args: &Value) -> Result<&str, String> {
         Ok(mode)
     } else {
         Err(format!(
-            "Invalid mode '{}'. Use \"contextual\" (default), \"isolated\", or \"inline\".",
+            "Invalid mode '{}'. Use \"contextual\" (default) or \"isolated\".",
             mode
         ))
     }
@@ -123,9 +107,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
     let inputs = args.get("inputs").cloned().unwrap_or(Value::Null);
     let mode = resolve_mode(args)?;
     let background = args.bool_or("background", false);
-    if let Some(err) = background_mode_conflict(mode, background) {
-        return Err(err.into());
-    }
 
     let root = Path::new(&ctx.skills.dir);
     let (skill, parsed) = skills::load::load_parsed(ctx.pool, root, name)
@@ -147,6 +128,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
         )
         .into());
     }
+    // Conversations keep a tool list that offers "inline" until they compact.
+    if mode == "inline" {
+        return Err(format!(
+            "`use_skill` has no inline mode: using a skill inline is just reading it. Call \
+             `read_skill` with name \"{name}\", then follow its steps yourself in this turn."
+        )
+        .into());
+    }
     // Hint from the parsed file, not the DB row — same source as the body,
     // so an out-of-band SKILL.md edit can't make gate and render disagree.
     let hint = parsed.frontmatter.argument_hint.as_deref();
@@ -156,35 +145,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
 
     let rendered = invoke::render_body(&parsed.body, &inputs);
     let allowed = invoke::allowed_tools(&parsed.frontmatter);
-    if mode == "inline" {
-        events::emit(
-            ctx.events,
-            SystemEvent::SkillInvoked {
-                caller_id: ctx.agent_id.to_string(),
-                skill_name: name.to_string(),
-                ephemeral: false,
-                fork_id: None,
-            },
-        );
-        let now = chrono::Utc::now().timestamp();
-        if let Err(e) = db::bump_skill_usage(ctx.pool, ctx.agent_id, name, now).await {
-            warn!(skill = %name, error = %e, "skill usage bump failed");
-        }
-        let tools_note = if allowed.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n\n(This skill is intended to use: {}.)",
-                allowed.join(", ")
-            )
-        };
-        return Ok(json!({
-            "mode": "persistent",
-            "skill": name,
-            "procedure": format!("{}{}", rendered, tools_note),
-            "note": format!("Execute the procedure above inline in your current turn. {}", invoke::BLOCK_GUIDANCE)
-        }));
-    }
 
     let caller = db::get_agent(ctx.pool, ctx.agent_id)
         .await
@@ -381,7 +341,7 @@ mod tests {
         for needle in [
             "isolated",
             "contextual",
-            "inline",
+            "read_skill",
             "inherits your current history",
             "inherits NONE of your history",
             "browse_skills",
@@ -393,32 +353,16 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_contextual_and_background_needs_a_fork() {
+    fn mode_defaults_to_contextual() {
         for (args, mode) in [
             (json!({}), "contextual"),
             (json!({"name": "x"}), "contextual"),
             (json!({"mode": "contextual"}), "contextual"),
             (json!({"mode": "isolated"}), "isolated"),
-            (json!({"mode": "inline"}), "inline"),
         ] {
             assert_eq!(resolve_mode(&args).unwrap(), mode, "{args}");
         }
         assert!(resolve_mode(&json!({"mode": "bogus"})).is_err());
-        for (mode, background, rejected) in [
-            ("contextual", true, false),
-            ("isolated", true, false),
-            ("inline", true, true),
-            ("inline", false, false),
-            ("contextual", false, false),
-            ("isolated", false, false),
-        ] {
-            let conflict = background_mode_conflict(mode, background);
-            assert_eq!(
-                conflict.is_some(),
-                rejected,
-                "{mode} background={background}"
-            );
-        }
     }
 
     #[test]
@@ -484,15 +428,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_and_background_calls_return_without_waiting() {
+    async fn background_calls_return_without_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let (rig, caller) = rig_with_skill(dir.path()).await;
-
-        let args = json!({"name": "tidy", "mode": "inline"});
-        let inline = ok(rig.run(&caller, "use_skill", args).await);
-        assert_eq!(inline["mode"], "persistent");
-        assert_eq!(inline["skill"], "tidy");
-        assert_eq!(inline["procedure"], "Just tidy up.");
 
         for mode in ["contextual", "isolated"] {
             let args = json!({"name": "tidy", "mode": mode, "background": true});

@@ -1,8 +1,8 @@
 //! Skill tools as an agent sees them: registration and fork gating, the
-//! `use_skill` input gates and model-invocation flag, `browse_skills` search
-//! and the `read_skill` hint.
+//! `use_skill` input gates, inline refusal and model-invocation flag,
+//! `browse_skills` search, and what `read_skill` gives to follow a skill.
 
-use crate::common::{test_pool, ToolResultExt};
+use crate::common::{create_test_agent, scalar, test_pool, ToolResultExt};
 use crate::support::{fm, row, seed, write, SkillRig};
 use saturn::db;
 use saturn::skills::index::skill_row_from_parts;
@@ -10,6 +10,7 @@ use saturn::skills::models::{Frontmatter, SaturnSidecar};
 use saturn::skills::{invoke, storage};
 use saturn::tools::{self, ToolResult};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn skill_tools_are_registered_and_fork_gated() {
@@ -124,6 +125,189 @@ async fn browse_searches_and_use_skill_refuses_user_only_skills() {
         .run("agent-1", "use_skill", json!({"name": "user-only"}))
         .await
         .err();
+    assert!(refused.contains("user-invocation-only"), "{refused}");
+}
+
+#[tokio::test]
+async fn inline_use_is_refused_in_favour_of_read_skill() {
+    let pool = test_pool().await;
+    let rig = SkillRig::new(&pool, |_| {});
+    let root = rig.skills.path();
+    seed(&pool, root, "tidy", "Tidies.", "Sweep $area well.").await;
+    let caller = create_test_agent(&pool, "caller", None).await.id;
+    let forks = "SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id IS NOT NULL";
+    let mut events = rig.tools.events.subscribe();
+
+    for args in [
+        json!({"name": "tidy", "mode": "inline", "inputs": {"area": "it"}}),
+        json!({"name": "tidy", "mode": "inline"}),
+        json!({"name": "tidy", "mode": "inline", "background": true}),
+    ] {
+        let error = rig.run(&caller, "use_skill", args).await.err();
+        assert!(error.contains("read_skill"), "{error}");
+        assert!(error.contains("tidy"), "{error}");
+        assert!(!error.contains("Sweep"), "the procedure leaked: {error}");
+    }
+    assert!(events.try_recv().is_err(), "a refused call emits nothing");
+    assert_eq!(scalar::<i64>(&pool, forks, &[]).await, 0);
+    let skill = db::get_skill(&pool, "tidy").await.unwrap().unwrap();
+    assert_eq!(skill.last_used_at, None);
+
+    let args = json!({"name": "tidy", "inputs": {"area": "it"}, "background": true});
+    let run = rig.run(&caller, "use_skill", args).await.ok();
+    assert_eq!(run["mode"], "contextual");
+    assert_eq!(scalar::<i64>(&pool, forks, &[]).await, 1);
+}
+
+#[test]
+fn new_tool_lists_offer_no_inline_mode() {
+    let defs = tools::get_tool_definitions();
+    let tool = defs.iter().find(|d| d.name.as_str() == "use_skill");
+    let tool = tool.unwrap();
+    let mode = &tool.schema.as_ref().unwrap()["properties"]["mode"];
+    assert_eq!(mode["enum"], json!(["isolated", "contextual"]));
+    assert!(!json!(tool).to_string().contains("inline"));
+    assert!(tool.description.as_ref().unwrap().contains("read_skill"));
+}
+
+/// Indexes `name` from a hand-written SKILL.md.
+async fn seed_raw(rig: &SkillRig, name: &str, markdown: &str) {
+    let dir = rig.skills.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), markdown).unwrap();
+    let root = rig.skills.path();
+    saturn::skills::index::reindex_skills(&rig.tools.pool, root, "default")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn read_skill_gives_all_that_following_a_skill_takes() {
+    let pool = test_pool().await;
+    let rig = SkillRig::new(&pool, |_| {});
+    let markdown = "---\nname: report\ndescription: d\nallowed-tools: Bash\nmode: inline\n\
+                    context: inline\n---\nFill docs/form.md for $who.\n";
+    seed_raw(&rig, "report", markdown).await;
+    let root = rig.skills.path();
+    storage::write_supporting_file(root, "report", "docs/form.md", b"Dear $who,\n").unwrap();
+    let agent = create_test_agent(&pool, "reader", None).await.id;
+    let own = rig.workspace.path().join(".skill-report");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("mine.md"), "edited").unwrap();
+
+    let args = json!({"name": "report"});
+    let skill = rig.run(&agent, "read_skill", args).await.ok();
+    assert_eq!(skill["body"], "Fill docs/form.md for $who.\n");
+    assert_eq!(skill["frontmatter"]["allowed-tools"], "Bash");
+    assert_eq!(skill["files"][0]["path"], "docs/form.md");
+    let note = skill["note"].as_str().unwrap();
+    assert!(note.contains("`read_skill` and its `file` path"), "{note}");
+    assert!(note.contains("Auto Mode"), "{note}");
+    let args = json!({"name": "report", "file": skill["files"][0]["path"]});
+    let form = rig.run(&agent, "read_skill", args.clone()).await.ok();
+    let expected = json!({"name": "report", "file": "docs/form.md", "content": "Dear $who,\n"});
+    assert_eq!(form, expected);
+
+    // Reading writes nothing, and needs no workspace.
+    let left: Vec<_> = walk(rig.workspace.path());
+    assert_eq!(left, [own.clone(), own.join("mine.md")]);
+    assert_eq!(std::fs::read(own.join("mine.md")).unwrap(), b"edited");
+    let bare = rig.tools.run(&agent, "read_skill", args).await.ok();
+    assert_eq!(bare, expected);
+}
+
+/// Every path below `dir`, sorted.
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn read_skill_opens_only_listed_text_files_within_the_size_limit() {
+    let pool = test_pool().await;
+    let rig = SkillRig::new(&pool, |config| config.skills.max_skill_size_bytes = 200);
+    let root = rig.skills.path();
+    for name in ["report", "other"] {
+        seed(&pool, root, name, "d", "body").await;
+        storage::write_supporting_file(root, name, "a.md", b"secret").unwrap();
+    }
+    let dir = root.join("report");
+    std::fs::write(root.join("root.md"), "secret").unwrap();
+    std::fs::write(dir.join("full.md"), "x".repeat(200)).unwrap();
+    std::fs::write(dir.join("big.md"), "x".repeat(201)).unwrap();
+    std::fs::write(dir.join("latin.md"), b"caf\xe9").unwrap();
+    std::fs::write(dir.join("nul.md"), b"a\0b").unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), "secret").unwrap();
+    let link = |to: &Path, name: &str| std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
+    link(outside.path(), "outside.md");
+    link(&root.join("other/a.md"), "sibling.md");
+    link(&root.join("other"), "linked");
+    link(&dir.join("a.md"), "own.md");
+    let mut mkfifo = std::process::Command::new("mkfifo");
+    let made = mkfifo.arg(dir.join("pipe.md")).status().unwrap();
+    assert!(made.success());
+
+    let absolute = dir.join("a.md").display().to_string();
+    let none = "has no file";
+    for (file, said) in [
+        ("../root.md", none),
+        ("../other/a.md", none),
+        ("../report/a.md", none),
+        (&absolute, none),
+        ("outside.md", none),
+        ("sibling.md", none),
+        ("linked/a.md", none),
+        ("own.md", none),
+        ("pipe.md", none),
+        ("missing.md", none),
+        ("", none),
+        ("SKILL.md", none),
+        ("_saturn.yaml", none),
+        ("big.md", "201 bytes, over the 200-byte limit"),
+        ("latin.md", "is not a text file"),
+        ("nul.md", "is not a text file"),
+    ] {
+        let args = json!({"name": "report", "file": file});
+        let error = rig.run("agent-1", "read_skill", args).await.err();
+        assert!(error.contains(said), "{file}: {error}");
+        assert!(!error.contains("secret"), "{file}: {error}");
+    }
+    let args = json!({"name": "report", "file": "full.md"});
+    let full = rig.run("agent-1", "read_skill", args).await.ok();
+    assert_eq!(full["content"], "x".repeat(200));
+    let args = json!({"name": "nothing", "file": "a.md"});
+    let error = rig.run("agent-1", "read_skill", args).await.err();
+    assert!(error.contains("No skill named 'nothing'"), "{error}");
+}
+
+#[tokio::test]
+async fn read_skill_does_not_invite_an_agent_to_follow_a_user_only_skill() {
+    let pool = test_pool().await;
+    let rig = SkillRig::new(&pool, |_| {});
+    let markdown =
+        "---\nname: launch\ndescription: d\ndisable-model-invocation: true\n---\nLaunch.\n";
+    seed_raw(&rig, "launch", markdown).await;
+    storage::write_supporting_file(rig.skills.path(), "launch", "a.md", b"a").unwrap();
+    let agent = create_test_agent(&pool, "reader", None).await.id;
+
+    let args = json!({"name": "launch", "mode": "inline"});
+    let refused = rig.run(&agent, "use_skill", args.clone()).await.err();
+    assert!(refused.contains("user-invocation-only"), "{refused}");
+    assert!(!refused.contains("read_skill"), "{refused}");
+    let read = rig.run(&agent, "read_skill", args).await.ok();
+    assert_eq!(read["body"], "Launch.\n");
+    assert!(read.get("note").is_none());
+    let args = json!({"name": "launch", "file": "a.md"});
+    let refused = rig.run(&agent, "read_skill", args).await.err();
     assert!(refused.contains("user-invocation-only"), "{refused}");
 }
 

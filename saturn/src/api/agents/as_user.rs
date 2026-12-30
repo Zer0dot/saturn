@@ -18,7 +18,7 @@ pub(super) struct UseSkillRequest {
     name: String,
     #[serde(default)]
     inputs: serde_json::Value,
-    /// "contextual" (default) | "isolated" — "inline" needs a caller turn.
+    /// "contextual" (default) | "isolated".
     mode: Option<String>,
 }
 
@@ -44,12 +44,6 @@ pub(super) async fn use_skill_as_user(
     let mode = body.mode.as_deref().unwrap_or("contextual");
     match mode {
         "contextual" | "isolated" => {}
-        "inline" => {
-            return Err(ApiError::bad_request(
-                "invalid_mode",
-                "inline mode is agent-only (it runs in the caller's own turn). Use contextual or isolated.",
-            ));
-        }
         other => {
             return Err(ApiError::bad_request(
                 "invalid_mode",

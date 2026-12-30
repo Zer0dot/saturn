@@ -1,7 +1,8 @@
 //! The tool list is fixed for the epoch.
 
 use super::kit::{call, calls, search, text, Talk, Wire, World};
-use super::{told, verdict, WIRES};
+use super::rewind::rewind;
+use super::{pin_skill, told, verdict, WIRES};
 use crate::common::{
     agent_row, exec, fork, scalar, wait_until, Tap, ToolResultExt, ToolRig, WAIT_DEADLINE,
 };
@@ -625,5 +626,118 @@ async fn s07_a_late_http_tool_is_called_through_use_tool_as_itself() {
         exec(pool, "DELETE FROM agent_integrations", &[]).await;
         all(&both(&mut talk, "ping_board").await, "Unknown tool");
         assert_eq!(requests(&board).await.len(), 4);
+    }
+}
+
+/// Has `talk` start over with the skill tools listed as in builds that offered
+/// the inline mode, as it was before the upgrade: told of nothing newer.
+async fn begin_with_the_inline_mode(talk: &mut Talk) {
+    let pool = &talk.world.state.pool.clone();
+    talk.turn("hello", vec![text("hi")]).await;
+    let row = db::get_prefix(pool, &talk.id).await.unwrap().unwrap();
+    let mut body: Value = serde_json::from_str(&row.tools).unwrap();
+    for tool in body["tools"].as_array_mut().unwrap() {
+        if tool["name"] == "use_skill" {
+            let modes = json!(["isolated", "contextual", "inline"]);
+            tool["schema"]["properties"]["mode"]["enum"] = modes;
+            tool["description"] = json!("Runs a skill. \"inline\": in your OWN context.");
+        } else if tool["name"] == "read_skill" {
+            let inputs = tool["schema"]["properties"].as_object_mut().unwrap();
+            inputs.remove("file").unwrap();
+        }
+    }
+    let body = body.to_string();
+    let digest = format!("inline-{}", talk.id);
+    let sql = "INSERT INTO prefix_blobs VALUES (?, ?)";
+    exec(pool, sql, &[&digest, &body]).await;
+    let sql = "UPDATE agent_prefix SET tools_digest = ?, sent_adapter = NULL, sent_len = NULL,
+               sent_chain = NULL WHERE agent_id = ?";
+    exec(pool, sql, &[&digest, &talk.id]).await;
+
+    // What the newer build says of its tools, for the older one to know already.
+    talk.turn("probe", vec![text("ok")]).await;
+    let sql = "SELECT json_extract(notice, '$.value') FROM agent_history
+               WHERE agent_id = ? AND notice IS NOT NULL ORDER BY seq DESC LIMIT 1";
+    let known = scalar::<String>(pool, sql, &[&talk.id]).await;
+    let sql = "DELETE FROM agent_history WHERE agent_id = ?";
+    exec(pool, sql, &[&talk.id]).await;
+    let sql = "UPDATE agent_prefix SET baked = json_set(baked, '$.tools', json(?)),
+               sent_adapter = NULL, sent_len = NULL, sent_chain = NULL WHERE agent_id = ?";
+    exec(pool, sql, &[&known, &talk.id]).await;
+    talk.seen.clear();
+    talk.judged = 0;
+}
+
+#[tokio::test]
+async fn s66_a_conversation_that_lists_the_inline_mode_keeps_its_list_until_a_new_prompt() {
+    for wire in WIRES {
+        let world = World::new(wire).await;
+        let pool = &world.state.pool;
+        let mut talk = world.agent("Veteran").await;
+        pin_skill(pool, &talk.id, "tidy").await;
+        let dir = std::path::Path::new(&world.state.config.skills.dir).join("tidy");
+        std::fs::create_dir(&dir).unwrap();
+        let markdown = "---\nname: tidy\ndescription: d\n---\nSweep the floor.\n";
+        std::fs::write(dir.join("SKILL.md"), markdown).unwrap();
+        std::fs::write(dir.join("rooms.md"), "Kitchen first.").unwrap();
+        begin_with_the_inline_mode(&mut talk).await;
+        talk.turn("before the upgrade", vec![text("ok")]).await;
+        let listed = talk.canon().tools;
+        assert!(listed.to_string().contains("inline"), "{wire:?}");
+        told(&talk, &[], "Your tools changed", 0);
+
+        let sql = "UPDATE agent_prefix SET baked = json_remove(baked, '$.tools')
+                   WHERE agent_id = ?";
+        exec(pool, sql, &[&talk.id]).await;
+        world.restart();
+        let inline = call("use_skill", json!({"name":"tidy", "mode":"inline"}));
+        let read = call("read_skill", json!({"name":"tidy"}));
+        let open = call("read_skill", json!({"name":"tidy", "file":"rooms.md"}));
+        talk.turn("tidy up", vec![inline, text("oh")]).await;
+        let sent = talk.canon();
+        let refusal = sent.messages.last().unwrap().to_string();
+        assert!(refusal.contains("read_skill"), "{refusal}");
+        assert!(!refusal.contains("Sweep"), "{refusal}");
+        let asked = talk.seen.len();
+        let replies = vec![read, open, text("swept")];
+        talk.turn("then read it", replies).await;
+        let sent = talk.canon();
+        let steps = sent.text();
+        assert!(steps.contains("Sweep the floor."), "{steps}");
+        assert!(steps.contains("Kitchen first."), "{steps}");
+        let forks = "SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id = ?";
+        assert_eq!(scalar::<i64>(pool, forks, &[&talk.id]).await, 0);
+        assert_eq!(sent.tools, listed, "{wire:?}");
+        verdict(&mut talk, &[]);
+        for news in [
+            "Your tools changed",
+            "- `use_skill`: \"Run a procedural skill in a fork",
+            "- `read_skill`: \"Show a skill's full procedure",
+            "Return only this supporting file's text",
+        ] {
+            told(&talk, &[], news, 1);
+        }
+
+        let latest = db::get_latest_history_rowid(pool, &talk.id).await.unwrap();
+        let host = agent_row(pool, &talk.id).await;
+        let copy = fork(pool, "Veteran", &host, latest).await;
+        let mut copy = talk.continued_by(&copy.id);
+        copy.turn("carry on", vec![text("ok")]).await;
+        verdict(&mut copy, &[]);
+        told(&copy, &[], "Your tools changed", 1);
+        rewind(&mut talk, "then read it", asked).await;
+        talk.turn("read it later", vec![text("ok")]).await;
+        verdict(&mut talk, &[]);
+        told(&talk, &[], "Your tools changed", 1);
+        assert_eq!(talk.canon().tools, listed, "{wire:?}");
+
+        db::set_setting(pool, "system_prompt_addendum", "edited")
+            .await
+            .unwrap();
+        world.allow_new_prompt();
+        talk.turn("go on", vec![text("ok")]).await;
+        let offers = |tools: &Value| tools.to_string().contains("in your OWN context");
+        assert!(offers(&listed) && !offers(&talk.canon().tools), "{wire:?}");
+        verdict(&mut talk, &[]);
     }
 }

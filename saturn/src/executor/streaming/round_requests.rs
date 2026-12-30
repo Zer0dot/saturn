@@ -196,7 +196,7 @@ async fn multi_round_provider_requests_stay_byte_identical() {
 
 /// Digests of the normalized bodies; a mismatch means providers get new bytes.
 const PINNED: [&str; 3] = [
-    "cac11add19015dd1f3b4bad293e8cf6a8814c3c453ea8e01e764116a08ceb8ec",
-    "bc7e3d35abef133162e211fb1c8c888b5b8f62614a95d479d76fa62c3b21047f",
-    "f132022566d08690bd31ef79304bd91e179ec8747c3e885c51c493b536d49e70",
+    "444571da561c1e45dd48e5fc641fd6b3c44311aa25c1e58d392e308695e377d5",
+    "d61cbf813aecd84c867ebc64869c48494de1f9cd5b7457de1ca967505e52aaab",
+    "8f72789426453a4c3d9ba02604d7e04d79df94660d7d06798148e12895d90f0f",
 ];

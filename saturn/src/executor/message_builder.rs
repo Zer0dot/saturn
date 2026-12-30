@@ -29,8 +29,8 @@ pub(super) fn build_skills_section(attached: &[AttachedSkill]) -> String {
     let mut s = String::from(facts::SKILLS_SECTION);
     s.push_str(
         "\nSkills are reusable procedures written by agents and shared across the canvas. \
-         By default `use_skill` runs one in a fork and returns only its result, keeping your \
-         history clean. `read_skill` shows a skill's full steps.\n\n",
+         `use_skill` runs one in a fork and returns only its result, keeping your history clean. \
+         To use one in your own turn, read it with `read_skill` and follow its steps.\n\n",
     );
     if attached.is_empty() {
         s.push_str("You have no skills attached yet.\n");
@@ -1123,7 +1123,8 @@ mod tests {
         assert!(section.contains("When to use: After merging a release branch."));
         assert!(section.contains("Arguments: [diff]"));
         assert!(section.contains("`tidy` — Tidy up."));
-        assert!(section.contains("use_skill"));
+        assert!(section.contains("`use_skill` runs one in a fork"));
+        assert!(section.contains("read it with `read_skill` and follow its steps"));
         assert!(section.contains("detach_skill"));
         assert!(section.contains("create_skill"));
         assert!(

@@ -156,7 +156,7 @@ Types and enums: [models.md](models.md). Routes: [http.md](http.md).
 | `skill.created` | `agent_id, skill_name` | `agent_id` null for REST, author id for tools |
 | `skill.updated` | `agent_id, skill_name` | |
 | `skill.deleted` | `agent_id, skill_name` | Attachments cascade without `skill.detached` |
-| `skill.invoked` | `caller_id, skill_name, ephemeral, fork_id` | `caller_id`: agent id or `user:<id>`. Fork modes: `ephemeral: true` + `fork_id`; inline: `false` + `null` |
+| `skill.invoked` | `caller_id, skill_name, ephemeral, fork_id` | `use_skill` (agent tool or REST) started fork `fork_id`; `caller_id`: agent id or `user:<id>`; `ephemeral` is always `true`. `read_skill` emits nothing |
 | `skill.attached` | `agent_id, skill_name, attached_by` | `scout`, `self`, `user`; refetch `GET /agents/{id}/skills` |
 | `skill.detached` | `agent_id, skill_name, detached_by` | Skill still exists |
 | `skill_scout.ran` | `agent_id` | Scout fork dispatched; its actions emit skill events with the same `agent_id` |

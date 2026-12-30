@@ -481,9 +481,13 @@ Body:
 | Loadout | Only attached skills render in the agent's prompt (from its next compaction or instruction edit); invocation is never gated |
 | Attach, detach | Append a system history row and emit `skill.attached`/`skill.detached`; only DELETE removes `attached_by: "user"` rows |
 | `use_skill` | User invocation on host `{id}`; honours `user_invocable`, ignores `disable_model_invocation` |
-| `use_skill`: `mode` | `contextual` (inherits host history and system prompt) or `isolated`; `inline` → `invalid_mode` |
+| `use_skill`: `mode` | `contextual` (inherits host history and system prompt) or `isolated`; any other → `invalid_mode` |
 | `use_skill`: `inputs` | Fill `$k` and `$ARGUMENTS`; required when the skill takes arguments (`missing_inputs`); no matching key for a named-slot body → `unmatched_inputs` |
 | `use_skill`: events | `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`; answer → `user.callback_fulfilled` |
+| Agent tool `use_skill` | Only forks. `mode: "inline"` is an error that names `read_skill`; an unknown or `disable_model_invocation` skill fails with its own error first. Refusals start no fork and emit no `skill.invoked` |
+| Agent tool `read_skill` | How an agent follows a skill in its own turn: returns body, frontmatter, `files` and a `note` on following it. Writes nothing, emits no event, counts as no use |
+| `read_skill`: `file` | Returns only `{name, file, content}` for one path from `files`. Error: unlisted path (`..`, absolute, link, `SKILL.md`), over `max_skill_size_bytes`, not UTF-8 text |
+| `read_skill`: `disable_model_invocation` | Shows body and `files` without the `note`; `file` is an error |
 
 ## Integrations
 
