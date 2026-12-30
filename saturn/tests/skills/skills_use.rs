@@ -2,13 +2,13 @@
 //! `use_skill` input gates, inline refusal and model-invocation flag,
 //! `browse_skills` search, and what `read_skill` gives to follow a skill.
 
-use crate::common::{create_test_agent, scalar, test_pool, ToolResultExt};
+use crate::common::{create_test_agent, exec, scalar, test_pool, ToolResultExt};
 use crate::support::{fm, row, seed, write, SkillRig};
 use saturn::db;
 use saturn::skills::index::skill_row_from_parts;
 use saturn::skills::models::{Frontmatter, SaturnSidecar};
 use saturn::skills::{invoke, storage};
-use saturn::tools::{self, ToolResult};
+use saturn::tools::{self, execute_tool, ToolContext, ToolResult};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -309,6 +309,106 @@ async fn read_skill_does_not_invite_an_agent_to_follow_a_user_only_skill() {
     let args = json!({"name": "launch", "file": "a.md"});
     let refused = rig.run(&agent, "read_skill", args).await.err();
     assert!(refused.contains("user-invocation-only"), "{refused}");
+}
+
+/// `(use_count, attachment last use, canvas-wide last use)` of `name`.
+async fn usage(rig: &SkillRig, agent: &str, name: &str) -> (i64, Option<i64>, Option<i64>) {
+    let pool = &rig.tools.pool;
+    let meta = db::get_skill_attachment(pool, agent, name).await.unwrap();
+    let meta = meta.expect("attached");
+    let skill = db::get_skill(pool, name).await.unwrap().unwrap();
+    (meta.use_count, meta.last_used_at, skill.last_used_at)
+}
+
+/// A rig with `report` (plus `a.md`) and user-only `launch`, both attached to
+/// the returned agent.
+async fn attached_rig(pool: &sqlx::SqlitePool) -> (SkillRig, String) {
+    let rig = SkillRig::new(pool, |_| {});
+    let agent = create_test_agent(pool, "reader", None).await.id;
+    for (name, flag) in [
+        ("report", ""),
+        ("launch", "disable-model-invocation: true\n"),
+    ] {
+        let markdown = format!("---\nname: {name}\ndescription: d\n{flag}---\nDo it.\n");
+        seed_raw(&rig, name, &markdown).await;
+        storage::write_supporting_file(rig.skills.path(), name, "a.md", b"a").unwrap();
+        db::attach_skill(pool, &agent, name, db::AttachedBy::User, 1)
+            .await
+            .unwrap();
+    }
+    (rig, agent)
+}
+
+#[tokio::test]
+async fn each_body_read_counts_as_a_use_and_emits_nothing() {
+    let pool = test_pool().await;
+    let (rig, agent) = attached_rig(&pool).await;
+    let mut events = rig.tools.events.subscribe();
+    let start = chrono::Utc::now().timestamp();
+    for count in 1..=2 {
+        let args = json!({"name": "report"});
+        rig.run(&agent, "read_skill", args).await.ok();
+        let (uses, attachment, canvas) = usage(&rig, &agent, "report").await;
+        assert_eq!(uses, count);
+        assert!(attachment >= Some(start), "{attachment:?}");
+        assert!(canvas >= Some(start), "{canvas:?}");
+    }
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn file_failed_and_user_only_reads_are_not_uses() {
+    let pool = test_pool().await;
+    let (rig, agent) = attached_rig(&pool).await;
+    let read = async |args| rig.run(&agent, "read_skill", args).await;
+    read(json!({"name": "report", "file": "a.md"})).await.ok();
+    read(json!({"name": "launch"})).await.ok();
+    read(json!({"name": "report", "file": "no.md"})).await.err();
+    read(json!({"name": "launch", "file": "a.md"})).await.err();
+    read(json!({"name": "unknown"})).await.err();
+    std::fs::write(rig.skills.path().join("report/SKILL.md"), "---\nname: [").unwrap();
+    read(json!({"name": "report"})).await.err();
+    for name in ["report", "launch"] {
+        assert_eq!(usage(&rig, &agent, name).await, (0, None, None), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_skill_fork_reading_its_skill_is_not_a_second_use() {
+    let pool = test_pool().await;
+    let (rig, agent) = attached_rig(&pool).await;
+    let args = json!({"name": "report", "background": true});
+    let run = rig.run(&agent, "use_skill", args).await.ok();
+    assert_eq!(usage(&rig, &agent, "report").await.0, 1);
+    for sql in [
+        "UPDATE agent_skills SET last_used_at = 5",
+        "UPDATE skills SET last_used_at = 5",
+    ] {
+        exec(&pool, sql, &[]).await;
+    }
+
+    let fork = ToolContext {
+        ephemeral_parent_id: Some(&agent),
+        ..rig.ctx(run["fork_id"].as_str().unwrap())
+    };
+    let args = json!({"name": "report"});
+    let read = execute_tool(&fork, "read_skill", &args).await.ok();
+    assert_eq!(read["body"], "Do it.\n");
+    let unchanged = (1, Some(5), Some(5));
+    assert_eq!(usage(&rig, &agent, "report").await, unchanged);
+}
+
+#[tokio::test]
+async fn a_read_survives_a_failed_usage_record() {
+    let pool = test_pool().await;
+    let (rig, agent) = attached_rig(&pool).await;
+    let sql = "CREATE TRIGGER no_usage BEFORE UPDATE ON agent_skills \
+               BEGIN SELECT RAISE(ABORT, 'blocked'); END";
+    exec(&pool, sql, &[]).await;
+    let args = json!({"name": "report"});
+    let read = rig.run(&agent, "read_skill", args).await.ok();
+    assert_eq!(read["body"], "Do it.\n");
+    assert_eq!(usage(&rig, &agent, "report").await, (0, None, None));
 }
 
 #[test]

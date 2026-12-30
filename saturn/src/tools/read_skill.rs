@@ -1,6 +1,7 @@
 //! read_skill tool — a skill's full procedure (SKILL.md body, frontmatter,
 //! files, owner) or one of its files, to inspect it or to follow it in the
-//! caller's own turn. Read-only; ephemeral-safe.
+//! caller's own turn. A persistent agent's body read counts as a use of the
+//! skill; ephemeral-safe.
 
 use super::{Args, ToolContext, ToolOut};
 use crate::db::{self, Skill};
@@ -86,6 +87,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOut {
              `$name` / `$ARGUMENTS` inputs. Open a listed file with `read_skill` and its `file` \
              path. {BLOCK_GUIDANCE}"
         ));
+        // Forks can't invoke skills; a skill's own fork is counted at its spawn.
+        if ctx.ephemeral_parent_id.is_none() {
+            let now = chrono::Utc::now().timestamp();
+            if let Err(e) = db::bump_skill_usage(ctx.pool, ctx.agent_id, name, now).await {
+                tracing::warn!(skill = %name, error = %e, "skill usage bump failed");
+            }
+        }
     }
     Ok(shown)
 }

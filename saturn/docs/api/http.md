@@ -466,7 +466,7 @@ Body:
 | Name conflicts | `skill_exists`: name in the catalog, on any canvas. `already_exists`: leftover directory without an index row |
 | Multipart skill routes | 400 `multipart_error`; import also 400 `read_error` · `invalid_file_path` |
 | `SkillSummary` | `name, description, when_to_use, argument_hint, disable_model_invocation, user_invocable, model, effort, created_by_agent_id, created_at, updated_at, last_used_at, associations` |
-| `last_used_at` | Canvas-wide, any agent |
+| `last_used_at` | Canvas-wide, any agent. A use is a started `use_skill` fork or a counted `read_skill` |
 | `created_by_agent_id` | Null for REST-made skills |
 | `associations` | `[{agent_id, attached_by, attached_at, last_used_at, use_count}]`, terminated agents included. Filled by `GET /skills` and `GET /skills/{name}`, `[]` elsewhere |
 | `AttachedSkill` | `SkillSummary` without `associations`, plus `allowed_tools_json, source_dir, attached_at, attached_by, attachment_last_used_at, use_count` (the last two: this agent's uses) |
@@ -485,7 +485,8 @@ Body:
 | `use_skill`: `inputs` | Fill `$k` and `$ARGUMENTS`; required when the skill takes arguments (`missing_inputs`); no matching key for a named-slot body → `unmatched_inputs` |
 | `use_skill`: events | `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`; answer → `user.callback_fulfilled` |
 | Agent tool `use_skill` | Only forks. `mode: "inline"` is an error that names `read_skill`; an unknown or `disable_model_invocation` skill fails with its own error first. Refusals start no fork and emit no `skill.invoked` |
-| Agent tool `read_skill` | How an agent follows a skill in its own turn: returns body, frontmatter, `files` and a `note` on following it. Writes nothing, emits no event, counts as no use |
+| Agent tool `read_skill` | How an agent follows a skill in its own turn: returns body, frontmatter, `files` and a `note` on following it. Counts as a use by the agent (`last_used_at`, `use_count`); emits no event |
+| `read_skill`: not counted | Reads with `file`, failed reads, `disable_model_invocation` skills, and any read by an ephemeral fork (a `use_skill` fork is counted when it starts) |
 | `read_skill`: `file` | Returns only `{name, file, content}` for one path from `files`. Error: unlisted path (`..`, absolute, link, `SKILL.md`), over `max_skill_size_bytes`, not UTF-8 text |
 | `read_skill`: `disable_model_invocation` | Shows body and `files` without the `note`; `file` is an error |
 

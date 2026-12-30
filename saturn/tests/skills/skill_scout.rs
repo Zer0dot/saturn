@@ -604,6 +604,29 @@ async fn recent_use_and_residency_block_detach_but_old_use_is_not_immortal() {
 }
 
 #[tokio::test]
+async fn a_skill_the_agent_only_read_is_protected_from_detach() {
+    let h = Harness::new().await;
+    let create = json!({
+        "name": "followed", "description": "Followed in the agent's own turn.",
+        "body": "Do it.", "force": true
+    });
+    h.parent("create_skill", create).await.ok();
+    h.backdate("followed").await;
+    let name = json!({"name": "followed"});
+    let request = json!({"name": "followed", "rationale": "Never used"});
+
+    // The scout's own look at a skill is not a use of it.
+    h.scout("read_skill", name.clone()).await.ok();
+    let skill = db::get_skill(&h.pool, "followed").await.unwrap().unwrap();
+    assert_eq!(skill.last_used_at, None);
+
+    h.parent("read_skill", name).await.ok();
+    let error = h.scout("detach_skill", request).await.err();
+    assert!(error.contains("used recently"), "{error}");
+    assert!(h.attached("followed").await.is_some());
+}
+
+#[tokio::test]
 async fn recommendation_is_passive_and_does_not_pin_or_fabricate_missing_skills() {
     let h = Harness::new().await;
     let name = "verify-changes";
